@@ -112,7 +112,7 @@ source, so changing them does not roll back a review.
 
 Two outputs say how a run that did not end well ended
 ([why a run failed](workflow.md#why-a-run-failed)). `exit` is the run's exit
-state: 0, 1, 3, 4 or 124 ([exit states](interface.md#exit-states)). An error
+state: 0, 1, 3, 4, 5 or 124 ([exit states](interface.md#exit-states)). An error
 of `run` itself, such as a launch gate refusal before the agent starts,
 has `exit` 2 and no `failure-class`. The job log says why; retrying a gate
 refusal on the same host will fail again.
@@ -140,6 +140,15 @@ one to retry.
 For `control_unreachable`, the run step also fails with an error annotation
 that begins `agentic-job run ended with exit state 4 (control_unreachable):`.
 A scheduler can match that prefix to tell a run that never started.
+
+`exit` 5 is a [security-sensitive stop](safe-outputs.md#security-sensitive-stop):
+do not publish the handback or retry automatically. The run action and
+`agentic-job.yml` output `outcome`, `publish` or `stop`, empty when unknown;
+publish nothing of a run unless it is `publish`. `apply.yml` requires it of an
+agent job that ran, so an agent job of a caller's own must pass it on, as the
+[composition example](workflow.md#the-pieces-and-an-agent-job-of-your-own) does.
+This is not private execution and adds no workflow input or publication
+destination.
 
 ## The review workflow's dispatch
 

@@ -58,6 +58,54 @@ For a fixed comment target:
 Over 1 MiB or 1,000 nonblank request lines refuses the whole hand-back, patch
 included. `[commit] format = true` opts into Rust formatting without adding paths.
 
+### Security-sensitive stop
+
+Secret-pattern scanning cannot recognize a sensitive finding written in ordinary
+prose. To keep such material out of a patch, comment, evidence or fallback
+report, install the marker as soon as you recognize it and end the turn without
+explaining what you found. There is no private submission destination and no
+public fallback. This is a stop, not an output type; no caller setting is needed.
+
+The marker has one place: `out/security-sensitive-stop` in the agent's home, the
+absolute path the brief gives (`run --runner-home` resolved once, when the run
+is planned). It is a regular file containing only `security-sensitive-stop-v1`
+and a newline. Writing that file at the brief's path is the stop; a tool that
+changes `HOME` or scrubs the environment does not move it.
+`agentic-job handback stop` installs the same marker atomically, but only under
+the home `run` passes in `AGENTIC_JOB_HANDBACK_HOME`; without it the command
+refuses. Where it fails or is missing, write the file.
+
+Put no finding in the marker. An absent marker means no stop; a malformed,
+oversized, symlinked or unreadable marker, or an `out` that is a symbolic link or
+not a directory, also stops publication. Marker contents, handback filenames and
+agent-supplied reasons are not quoted. `run` is the only reader that decides
+publication (`handback check` also refuses a marked run, for the agent), and
+once it has seen a marker, removing or rewriting it does not clear the stop.
+`run` then stops the session, attempts the normal inference cleanup, publishes
+nothing more to `--out` and exits 5, whatever else ended the run, an error
+included. The stop deletes nothing there: results published before a late stop stay,
+and exit 5 alone says not to publish them. Do not retry exit 5 automatically.
+After the stop, condensed log lines and session bridge text are no longer sent.
+
+Publication is gated on a positive decision, not on the absence of a stop. The
+run action's `outcome` output is `publish` for any other exit state of `run`'s
+own, `stop` for exit 5, and empty when `run` started and did not decide, as when
+a signal or the step's timeout killed it. Every shipped job that publishes
+something of the run (check, apply and its conclusion, review submission and
+status) requires `publish`, so an empty outcome fails closed and posts no failure
+status either. Nothing after `run` looks for a marker. Direct CLI callers must
+likewise gate collection, check and apply on `run`'s exit state.
+
+This is **not** private runner mode or a confidentiality boundary against code
+running as the runner user. It does not retract logs, messages, comments or
+artifacts already sent, nor an earlier approval of the same head. Prompts and
+requests already sent to inference or tools, provider and host logs, and local
+work files are outside the gate. Caller-owned steps must not upload the work
+directory or publish failure details independently. A fresh runner or restarted
+workflow does not inherit the stop. Private intake and cross-runner retry
+coordination need a separate design; do not put known sensitive material into a
+public run in the first place.
+
 ## Without an agent
 
 Pass `proposals-artifact` to skip the agent but keep check and apply. Supply

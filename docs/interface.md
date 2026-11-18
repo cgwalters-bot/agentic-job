@@ -112,6 +112,7 @@ write-policy = true
 | `2` | Bad arguments, internal error, failed upload gate or failed cleanup. | Bad arguments or internal error. |
 | `3` | A request, task or spending limit stopped the agent, or it handed back after a turn error or with a token the proxy forgot. | — |
 | `4` | Startup failed before work began; it is safe to retry. | For `sandbox check`, only a control reaching outside the host failed. |
+| `5` | A [security-sensitive stop](safe-outputs.md#security-sensitive-stop): publish nothing of the run and do not retry automatically. | For `handback` commands other than `guide` and `stop`, a stop marker is present. |
 | `124` | The run timed out. | — |
 
 For `3` and `124`, read `summary.json` to see whether the agent handed back.
