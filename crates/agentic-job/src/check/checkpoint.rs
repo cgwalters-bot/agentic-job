@@ -15,6 +15,9 @@
 //! one of two, is refused rather than taken for complete work, which
 //! would open ready what the agent meant to leave a draft.
 
+use std::io::{Seek, Write};
+use std::process::{Command, Stdio};
+
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -105,12 +108,131 @@ pub fn find(text: &str) -> Result<Option<Checkpoint>> {
     Ok(found)
 }
 
+/// Read the push request before collection can truncate its checkpoint,
+/// framed as the collector frames it.
+pub(super) fn push_declares_open(outputs: &[u8]) -> Result<bool> {
+    for request in safe_outputs::decode::decode(outputs)? {
+        if request.kind.replace('-', "_") == crate::policy::PUSH_TO_PULL_REQUEST_BRANCH
+            && let Some(message) = request.object.get("message").and_then(|m| m.as_str())
+            && find(message)
+                .context("the original push request's checkpoint")?
+                .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The last commit's checkpoint after git separates the message from the diff.
+/// Only call on a series already bounded and validated by replacement check.
+pub(crate) fn replacement_head(content: &[u8]) -> Result<Option<Checkpoint>> {
+    let series: super::replacement::Replacement = serde_json::from_slice(content)?;
+    let mail = series.commits.last().context("empty replacement series")?;
+    let scratch = tempfile::tempdir()?;
+    let body = scratch.path().join("message");
+    let mut input = tempfile::tempfile()?;
+    input.write_all(mail.as_bytes())?;
+    input.rewind()?;
+    // Parse the same plain mail as git am, without importing a repository or
+    // applying the patch. A fence in the diff or diffstat is not a checkpoint.
+    let output = Command::new("git")
+        .args(["mailinfo", "--no-scissors", "--encoding=UTF-8"])
+        .arg(&body)
+        .arg("/dev/null")
+        .current_dir(scratch.path())
+        .env_clear()
+        .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .envs(
+            scratch
+                .path()
+                .parent()
+                .map(|p| ("GIT_CEILING_DIRECTORIES", p)),
+        )
+        .stdin(input)
+        .stderr(Stdio::null())
+        .output()
+        .context("running git mailinfo")?;
+    ensure!(
+        output.status.success(),
+        "git mailinfo failed ({})",
+        output.status
+    );
+    let headers = std::str::from_utf8(&output.stdout).context("mail metadata is not UTF-8")?;
+    let subject = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("Subject: "))
+        .unwrap_or_default();
+    let body = crate::files::read_regular(&body, mail.len() as u64)?;
+    ensure!(
+        !body.contains(&0) && !subject.contains('\0'),
+        "NUL in the commit message"
+    );
+    let body = std::str::from_utf8(&body).context("commit message is not UTF-8")?;
+    find(&format!("{subject}\n\n{body}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const GOOD: &str =
         r#"{"reason": "budget", "done": "the parser", "left": "tests", "next": "add tests"}"#;
+
+    #[test]
+    fn push_requests_are_framed_as_the_collector_frames_them() {
+        let line = |kind: &str, message: String| {
+            serde_json::json!({"type": kind, "message": message}).to_string()
+        };
+        let open = format!("Partial.\n\n{FENCE}\n{GOOD}\n```");
+        let cases: &[(&str, String, Result<bool, &str>)] = &[
+            (
+                "plain",
+                line("push_to_pull_request_branch", "Done.".into()),
+                Ok(false),
+            ),
+            (
+                "open",
+                line("push_to_pull_request_branch", open.clone()),
+                Ok(true),
+            ),
+            (
+                "dashed",
+                line("push-to-pull-request-branch", open.clone()),
+                Ok(true),
+            ),
+            (
+                "other type",
+                line("create_pull_request", open.clone()),
+                Ok(false),
+            ),
+            (
+                "leading BOM",
+                format!(
+                    "\u{feff}{}",
+                    line("push_to_pull_request_branch", open.clone())
+                ),
+                Ok(true),
+            ),
+            (
+                "malformed",
+                line("push_to_pull_request_branch", format!("{open}\n\n{open}")),
+                Err("more than one checkpoint"),
+            ),
+            ("not JSON", "{".into(), Err("not JSON")),
+        ];
+        for (name, outputs, want) in cases {
+            match (push_declares_open(format!("{outputs}\n").as_bytes()), want) {
+                (Ok(got), Ok(want)) => assert_eq!(got, *want, "{name}"),
+                (Err(err), Err(want)) => {
+                    assert!(format!("{err:#}").contains(want), "{name}: {err:#}");
+                }
+                (got, _) => panic!("{name}: {got:?}"),
+            }
+        }
+    }
 
     #[test]
     fn checkpoints_are_read_strictly() {

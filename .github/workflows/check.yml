@@ -1,7 +1,8 @@
 # Read-only validation on a machine the proposal producer never touched.
 # Trusted artifacts must come directly from policy, never through the producer:
 # their upload IDs and every setting are policy.yml's outputs, and only the
-# proposals' upload ID and digest come from the producer.
+# proposals' upload ID and digest, and the exit state apply is also given,
+# come from the producer.
 name: Check agentic-job proposals
 
 on:
@@ -19,6 +20,13 @@ on:
         default: ""
       safe-outputs-artifact-digest:
         description: The SHA-256, in hex, upload-artifact gave for that upload; required with it
+        type: string
+        default: ""
+      agent-exit:
+        description: >-
+          The agent job's `exit` output, the one apply is given. A stop at a limit (3 or 124) lets
+          a replacement series be checked for recovery without its last commit's checkpoint, since
+          apply publishes no push of such a run; a false value only makes check stricter
         type: string
         default: ""
     outputs:
@@ -282,12 +290,15 @@ jobs:
           COMMENT_TARGET: ${{ fromJSON(inputs.policy).comment-target }}
           EXPECT_REFUSAL: ${{ fromJSON(inputs.policy).expect-check-refusal }}
           CONTINUATION: ${{ fromJSON(inputs.policy).continuation-context }}
+          # As apply decides a partial run: only where it reads the exit state.
+          STOPPED: ${{ fromJSON(inputs.policy).proposals-artifact == '' && fromJSON(inputs.policy).external-run-id == '' && contains(fromJSON('["3", "124"]'), inputs.agent-exit) }}
         run: |
           destination=()
           case "$COMMENT_TARGET" in ''|'*') ;; *) destination=(--comment-repo "$COMMENT_REPO" --comment-target "$COMMENT_TARGET") ;; esac
           if [ -n "$CONTINUATION" ]; then
             destination+=(--continuation-context "$CONTINUATION" --run-attempt "$GITHUB_RUN_ATTEMPT")
           fi
+          if [ "$STOPPED" = true ]; then destination+=(--stopped); fi
           set +e
           "$JOB_DIR/agentic-job" check --policy "$JOB_DIR/policy.json" --outputs "$JOB_DIR/safe-outputs" \
             --base-secret-evidence "$JOB_DIR/public-base.json" \

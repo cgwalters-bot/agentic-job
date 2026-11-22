@@ -268,6 +268,13 @@ edits the text, keeping those markers.
 
 GitHub's `ready_when_complete` keeps checkpoints draft and marks completed work
 ready. A continuation still needs a verified push; `noop` cannot make it ready.
+A [replacement series](#replacing-the-complete-series) takes its checkpoint from
+the last commit's message, which a poller reads on the new head: if the push
+request has a checkpoint (including one copied from the outcome), check refuses
+the series unless that commit has a valid one too. Amend the last commit before
+running `agentic-job handback replace`. A run stopped at a limit has no turn
+left to amend it: by the exit state the caller gives check, its series is
+checked for recovery without one, and apply publishes no stopped run's push.
 
 ### A secondary pull request
 

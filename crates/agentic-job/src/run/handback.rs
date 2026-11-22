@@ -3006,6 +3006,43 @@ mod tests {
             check::check_run_outputs(&self.path("safe-outputs"), &collected, policy, RUN_ID)
                 .unwrap()
         }
+
+        /// What `check --stage` reports of the hand-back and the
+        /// `collected.json` beside it, with the caller's `--stopped`, and
+        /// the files it staged.
+        fn staged(&self, policy: &Policy, stopped: bool) -> (Value, Vec<String>) {
+            let stage = tempfile::tempdir().unwrap();
+            let policy_file = stage.path().join("policy.json");
+            std::fs::write(&policy_file, serde_json::to_vec(policy).unwrap()).unwrap();
+            let checked = stage.path().join("checked");
+            std::fs::create_dir(&checked).unwrap();
+            let report = stage.path().join("report.json");
+            check::run(&check::Args {
+                continuation_context: None,
+                run_attempt: None,
+                policy: policy_file,
+                outputs: self.path("safe-outputs"),
+                collected: self.path("collected.json"),
+                report: Some(report.clone()),
+                comment_repo: None,
+                comment_target: None,
+                review_head: None,
+                run_id: Some(RUN_ID.into()),
+                base_secret_evidence: None,
+                run_summary: None,
+                stage: Some(checked.clone()),
+                stopped,
+            })
+            .unwrap();
+            let mut files: Vec<_> = std::fs::read_dir(&checked)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name != "secondary")
+                .collect();
+            files.sort();
+            let report = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+            (report, files)
+        }
     }
 
     /// What counts as the output a run requires, for the reminder: a
@@ -4066,17 +4103,28 @@ mod tests {
             };
             assert_eq!(result.result.exit().code(), 124);
             assert!(result.stopped_by_provider().is_none());
-            for artifact in ["replacement", "patch", "missing", "invalid"] {
+            for artifact in ["replacement", "fenced", "patch", "missing", "invalid"] {
                 let (home, mut policy, mail) = replacement_home();
+                // Git takes this head, the checkpoint parser does not.
+                let mail = if artifact == "fenced" {
+                    let example = format!("\n\nFor example:\n\n{}\n\n---\n", checkpoint::FENCE);
+                    mail.replacen("\n\n---\n", &example, 1)
+                } else {
+                    mail
+                };
                 policy
                     .safe_outputs
                     .push_to_pull_request_branch
                     .as_mut()
                     .unwrap()
                     .ready_when_complete = true;
+                let checkpoint = json!({"complete": false, "done": "Edited the parser",
+                    "left": "Verify the final diff", "next": "Run the required checks"});
+                let outcome = json!({"stopped_early": null, "checkpoint": checkpoint});
+                // The last commit is plain: the stop left no turn to amend it.
                 let series = json!({"base_commit": home.checkout.base_commit, "commits": [mail]});
                 match artifact {
-                    "replacement" => {
+                    "replacement" | "fenced" => {
                         std::fs::write(home.path(REPLACEMENT_PATH), series.to_string()).unwrap();
                     }
                     "patch" => {}
@@ -4089,13 +4137,7 @@ mod tests {
                     }
                     _ => unreachable!(),
                 }
-                let checkpoint = json!({"complete": false, "done": "Edited the parser",
-                    "left": "Verify the final diff", "next": "Run the required checks"});
-                std::fs::write(
-                    home.path(AGENT_OUTCOME),
-                    json!({"stopped_early": null, "checkpoint": checkpoint}).to_string(),
-                )
-                .unwrap();
+                std::fs::write(home.path(AGENT_OUTCOME), outcome.to_string()).unwrap();
 
                 let change =
                     home.collect_with_harness(&policy, &config::Commit::default(), Some(&result));
@@ -4107,7 +4149,7 @@ mod tests {
                 );
                 assert_eq!(home.outcome()["checkpoint"], checkpoint, "{context}");
                 let files = match artifact {
-                    "replacement" => vec!["outputs.jsonl", "replacement.json"],
+                    "replacement" | "fenced" => vec!["outputs.jsonl", "replacement.json"],
                     "patch" => vec!["aw-agent-run-12.patch", "base.json", "outputs.jsonl"],
                     _ => vec![],
                 };
@@ -4126,20 +4168,122 @@ mod tests {
                 if files.is_empty() {
                     continue;
                 }
-                if artifact == "replacement" {
+                home.verdict(&policy);
+                if artifact != "patch" {
                     let captured: Value = serde_json::from_slice(
                         &std::fs::read(home.path("safe-outputs/replacement.json")).unwrap(),
                     )
                     .unwrap();
                     assert_eq!(captured, series, "{context}");
+                    // Without the caller's word that the run stopped, its
+                    // plain head would be published as complete.
+                    let (report, staged) = home.staged(&policy, false);
+                    assert_eq!(report["ok"], false, "{context}");
+                    let refusal = if artifact == "fenced" {
+                        "without its closing fence"
+                    } else {
+                        "last replacement commit does not"
+                    };
+                    assert!(
+                        report["errors"].to_string().contains(refusal),
+                        "{context}: {report}"
+                    );
+                    assert!(staged.is_empty(), "{context}: {staged:?}");
+                    // A series at the byte limit stays checked for recovery.
+                    policy.max_patch_bytes = Some(
+                        std::fs::metadata(home.path("safe-outputs/replacement.json"))
+                            .unwrap()
+                            .len(),
+                    );
                 }
-                let verdict = home.verdict(&policy);
-                assert!(verdict.ok, "{context}: {:?}", verdict.errors);
-                let checked = verdict.checkpoint.unwrap();
-                assert_eq!(checked.reason, "incomplete", "{context}");
-                assert_eq!(checked.next, "Run the required checks", "{context}");
+                let (report, staged) = home.staged(&policy, true);
+                assert_eq!(report["ok"], true, "{context}: {report}");
+                assert_eq!(report["checkpoint"]["reason"], "incomplete", "{context}");
+                assert_eq!(
+                    report["checkpoint"]["next"], "Run the required checks",
+                    "{context}"
+                );
+                let file = report["patch"]["file"].as_str().unwrap();
+                assert_eq!(staged, [file], "{context}");
             }
         }
+    }
+
+    #[test]
+    fn a_replacement_cannot_lose_the_outcomes_checkpoint_to_truncation() {
+        for kind in [PUSH_TO_PULL_REQUEST_BRANCH, "push-to-pull-request-branch"] {
+            // Collection drops the whole checkpoint, or cuts through it.
+            for length in [65_000, 64_970] {
+                for head_open in [false, true] {
+                    replacement_checkpoint_truncation(kind, length, head_open);
+                }
+            }
+        }
+    }
+
+    fn replacement_checkpoint_truncation(kind: &str, length: usize, head_open: bool) {
+        let case = format!("{kind}, {length}, head open: {head_open}");
+        let (home, mut policy, mail) = replacement_home();
+        policy
+            .safe_outputs
+            .push_to_pull_request_branch
+            .as_mut()
+            .unwrap()
+            .ready_when_complete = true;
+        let outcome = json!({"summary": "Partial.", "checkpoint":
+            {"complete": false, "done": "parser", "left": "tests", "next": "add tests"}});
+        let open = open_checkpoint(&object(outcome.clone())).unwrap();
+        let mail = if head_open {
+            mail.replacen("\n\n---\n", &format!("\n\n{}\n\n---\n", open.markdown()), 1)
+        } else {
+            mail
+        };
+        let series = json!({"base_commit": home.checkout.base_commit, "commits": [mail]});
+        std::fs::write(home.path(REPLACEMENT_PATH), series.to_string()).unwrap();
+        let item = json!({"type": kind, "message": "a".repeat(length)});
+        std::fs::write(home.path(AGENT_OUTPUTS), format!("{item}\n")).unwrap();
+        std::fs::write(home.path(AGENT_OUTCOME), outcome.to_string()).unwrap();
+
+        let change = home.collect(&policy, &config::Commit::default());
+        assert!(change.dropped.is_none(), "{case}: {:?}", change.dropped);
+        let collected = crate::collect::collect_dir(&home.path("safe-outputs"), &policy).unwrap();
+        let message = collected.items[0]["message"].as_str().unwrap();
+        if length == 65_000 {
+            assert!(!message.contains(checkpoint::FENCE), "{case}");
+        } else {
+            assert!(
+                message.contains(checkpoint::FENCE) && checkpoint::find(message).is_err(),
+                "{case}"
+            );
+        }
+        let collected_path = home.path("collected.json");
+        std::fs::write(&collected_path, serde_json::to_vec(&collected).unwrap()).unwrap();
+        let verdict =
+            check::check_run_outputs(&home.path("safe-outputs"), &collected_path, &policy, RUN_ID)
+                .unwrap();
+        if head_open {
+            assert!(verdict.ok, "{case}: {:?}", verdict.errors);
+            assert_eq!(verdict.checkpoint.as_ref(), Some(&open), "{case}");
+        } else {
+            assert!(!verdict.ok, "{case}");
+            assert!(
+                verdict
+                    .errors
+                    .iter()
+                    .any(|err| err.contains("last replacement commit does not")),
+                "{case}: {:?}",
+                verdict.errors
+            );
+        }
+        // A stopped run's series is never published: kept for recovery
+        // whatever collection made of the request's checkpoint.
+        let (report, staged) = home.staged(&policy, true);
+        assert_eq!(report["ok"], true, "{case}: {report}");
+        assert_eq!(
+            staged,
+            [crate::check::replacement::REPLACEMENT_FILE],
+            "{case}"
+        );
     }
 
     /// What `$(git format-patch ...)` leaves: the mail without its final

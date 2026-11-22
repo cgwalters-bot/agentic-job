@@ -637,6 +637,7 @@ mod tests {
             review_head: None,
             run_summary: None,
             stage: Some(checked.clone()),
+            stopped: false,
         };
         // Replay and staging take the bytes check read, not a patch
         // swapped in on disk once it has read them.

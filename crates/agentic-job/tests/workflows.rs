@@ -3085,6 +3085,7 @@ fn composed_agents_keep_policy_source_and_trusted_edges() {
                         "safe-outputs-artifact-digest",
                         "${{ needs.agent.outputs.safe-outputs-artifact-digest }}",
                     ),
+                    ("agent-exit", "${{ needs.agent.outputs.exit }}"),
                 ],
             ),
             (
@@ -6457,8 +6458,9 @@ fn workflow_shapes() {
         assert!(at.is_sorted(), "{file} {name}: {texts:?} at {at:?}");
     }
     assert!(root().join(".github/agentic-job/hosted.toml").is_file());
-    // Of check's inputs, only the proposals' upload ID and digest are not
-    // the policy call's: the producer chooses no binary, policy or target.
+    // Of check's inputs, only the proposals' upload ID and digest and the
+    // agent's exit state are not the policy call's: the producer chooses no
+    // binary, policy or target, and a stop it claims also stops apply's push.
     let text = workflow("check.yml");
     let doc = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
     let inputs: Vec<&str> = doc["on"]["workflow_call"]["inputs"]
@@ -6472,8 +6474,17 @@ fn workflow_shapes() {
         [
             "policy",
             "safe-outputs-artifact-id",
-            "safe-outputs-artifact-digest"
+            "safe-outputs-artifact-digest",
+            "agent-exit"
         ]
+    );
+    // Only where apply's "Mark what a partial run opens or posts" refuses
+    // the push: no claimed stop reaches a published replacement.
+    assert_eq!(
+        named_step(doc, "Check the outputs against the policy")["env"]["STOPPED"].as_str(),
+        Some(
+            "${{ fromJSON(inputs.policy).proposals-artifact == '' && fromJSON(inputs.policy).external-run-id == '' && contains(fromJSON('[\"3\", \"124\"]'), inputs.agent-exit) }}"
+        )
     );
 }
 

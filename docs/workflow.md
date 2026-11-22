@@ -554,6 +554,7 @@ jobs:
       policy: ${{ toJSON(needs.policy.outputs) }}
       safe-outputs-artifact-id: ${{ needs.agent.outputs.safe-outputs-artifact-id }}
       safe-outputs-artifact-digest: ${{ needs.agent.outputs.safe-outputs-artifact-digest }}
+      agent-exit: ${{ needs.agent.outputs.exit }}
 
   apply:
     needs: [policy, agent, check]
@@ -1994,6 +1995,10 @@ back nothing that can carry that marking is not applied. Apply also refuses
 partial `push_to_pull_request_branch` requests, including replacement series,
 even with the opt-in. A fix run can therefore have exit 124, an accepted
 checkpoint and checked outputs, and still correctly publish nothing.
+Check is given the same exit state as `agent-exit`, so a stopped run's
+replacement series is checked without the last commit's checkpoint that
+a published one needs; a caller that leaves `agent-exit` out gets the
+stricter check.
 
 For an authorized continuation, read `outcome.json` in the `agent-run`
 artifact for the checkpoint and what remains. Inspect the checked patch or
