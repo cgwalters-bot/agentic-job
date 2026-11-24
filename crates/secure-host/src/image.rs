@@ -25,6 +25,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Seek, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -47,10 +48,17 @@ const IMAGE_OBJECT: &str = "/world_write.bpf.o";
 /// call it (`agentic-job sandbox check`).
 pub const HOST_BINARY: &str = "/usr/local/bin/secure-host";
 pub const HOST_ALIAS: &str = "/usr/local/bin/agentic-job";
-const HOST_OBJECT_DIR: &str = "/usr/local/lib/agentic-job";
-const HOST_OBJECT: &str = "/usr/local/lib/agentic-job/world_write.bpf.o";
+const HOST_OBJECT_DIR: &str =
+    crate::runtime::name("/usr/local/lib/secure-host", "/usr/local/lib/agentic-job");
+const HOST_OBJECT: &str = crate::runtime::name(
+    "/usr/local/lib/secure-host/world_write.bpf.o",
+    "/usr/local/lib/agentic-job/world_write.bpf.o",
+);
 /// util-linux's, on Ubuntu and RHEL alike.
 const NSENTER: &str = "/usr/bin/nsenter";
+/// The host's init's mount namespace, from the host's /proc, as nsenter
+/// `--target 1 --mount` opens it.
+const HOST_MOUNT_NS: &str = "/proc/1/ns/mnt";
 /// Every namespace of the host's init but the user namespace, which a
 /// rootful `--privileged` container already shares, and the PID
 /// namespace, which `--pid=host` shares.
@@ -163,8 +171,8 @@ pub fn run(config: &Path) -> Result<()> {
     host_steps(config, &image, false)?;
     let mut binary = File::open(IMAGE_BINARY).with_context(|| format!("opening {IMAGE_BINARY}"))?;
     let mut object = File::open(IMAGE_OBJECT).with_context(|| format!("opening {IMAGE_OBJECT}"))?;
-    // The host's root, so that its paths and symbolic links resolve as on
-    // the host, and its nsenter finds its own libraries.
+    // The host's root, for its os-release and the /proc through which
+    // `refuse_prepared_host` enters the host's own mount namespace.
     rustix::process::chroot(HOST_ROOT)
         .with_context(|| format!("changing root to {HOST_ROOT}: run with -v /:{HOST_ROOT}"))?;
     rustix::process::chdir("/").context("entering the host's root")?;
@@ -173,9 +181,12 @@ pub fn run(config: &Path) -> Result<()> {
         platform::supported_file(Path::new(platform::OS_RELEASE)),
         platform::REFUSAL
     );
+    refuse_prepared_host()?;
     let steps = host_steps(config, &image, deny_runner_reads(config)?)?;
     install(&mut binary, HOST_BINARY, 0o755)?;
-    install(&mut binary, HOST_ALIAS, 0o755)?;
+    if cfg!(feature = "legacy-runtime") {
+        install(&mut binary, HOST_ALIAS, 0o755)?;
+    }
     fs::create_dir_all(HOST_OBJECT_DIR).with_context(|| format!("creating {HOST_OBJECT_DIR}"))?;
     install(&mut object, HOST_OBJECT, 0o644)?;
     for args in steps {
@@ -191,8 +202,28 @@ pub fn run(config: &Path) -> Result<()> {
             .with_context(|| format!("starting {NSENTER}"))?;
         ensure!(status.success(), "{NSENTER} {}: {status}", args.join(" "));
     }
-    println!("secure-host: the host is set up; {HOST_BINARY} and {HOST_ALIAS} are installed");
+    println!("secure-host: the host is set up; {HOST_BINARY} is installed");
     Ok(())
+}
+
+/// Enters the host's mount namespace, whose bpffs holds the pins, and
+/// refuses a host either layout prepared there, before the install over
+/// its binary: the loader and setup would refuse it only after that,
+/// leaving a binary that reads another layout's files. The lookup is the
+/// loader's own, so that what is checked is what the loader later finds,
+/// and the install that follows lands in that same view. Entering the
+/// namespace resets this process's root to the host's; it is still single
+/// threaded here, as `setns` requires.
+fn refuse_prepared_host() -> Result<()> {
+    let fresh = "cannot tell that this host is a fresh one";
+    let ns =
+        File::open(HOST_MOUNT_NS).with_context(|| format!("opening {HOST_MOUNT_NS}: {fresh}"))?;
+    rustix::thread::move_into_link_name_space(
+        ns.as_fd(),
+        Some(rustix::thread::LinkNameSpaceType::Mount),
+    )
+    .with_context(|| format!("entering {HOST_MOUNT_NS}: {fresh}"))?;
+    crate::runtime::refuse_prepared(crate::runtime::markers())
 }
 
 #[cfg(test)]

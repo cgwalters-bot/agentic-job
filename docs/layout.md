@@ -22,7 +22,9 @@ other.
 
 Releases publish all three binaries. `cargo tree -p secure-host` shows
 that secure-host stays free of agent code; a test resolves its manifest
-on its own. agentic-job re-exports both libraries' items at their old
+on its own. secure-host builds and tests as a standalone source tree;
+its [extraction instructions](../crates/secure-host/EXTRACTION.md)
+describe moving it out. agentic-job re-exports both libraries' items at their old
 module paths, such as `sandbox::setup` or `policy::Policy`.
 [safe-outputs.md](safe-outputs.md#library-boundary) lists what moved into
 the library and what stays.
@@ -97,7 +99,7 @@ adapter-specific requirements.
 | `job-container/` | A non-root [job container image](job-container.md) with nested rootless podman, and its privilege audit |
 | `prepare/`, `run/` | The composite actions that install the binary and inputs before setup, and run the agent on a locked host |
 | `workflow/` | Scripts and files the reusable workflows read |
-| `egress/` | The mitmproxy addon, its policy, hashed dependencies and Python tests; the default proxy is the Rust one in secure-host |
+| `crates/secure-host/egress/` | The mitmproxy addon, its policy, hashed dependencies and Python tests; the default proxy is the Rust one in secure-host |
 | `safe-outputs/` | Validation rules derived from gh-aw, their generator and fixtures |
 | `skills/` | The agents' [skills](skills.md) and subagents, embedded in the binary |
 | `specs/` | TLA+ models and their checker, and the run, session and GitLab-caller specs |
@@ -109,7 +111,7 @@ commands below.
 
 | What | Command |
 | --- | --- |
-| Ecosystem identifiers | `python3 egress/ecosystems.py GH_AW_CHECKOUT` |
+| Ecosystem identifiers | `python3 crates/secure-host/egress/ecosystems.py GH_AW_CHECKOUT` |
 | Validation rules | `node safe-outputs/validation.mjs GH_AW_CHECKOUT` |
 | `collect`'s parity fixtures | `just collect-fixtures GH_AW_JS` |
 | [Publication corpus](safe-outputs.md#the-publication-corpus) | `just publication-corpus` |

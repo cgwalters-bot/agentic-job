@@ -573,7 +573,7 @@ fn each_probe_fails_when_its_protection_is_removed() {
     );
     assert_eq!(again.status, 2, "{}", again.output);
     assert!(
-        again.output.contains("ran on this machine before"),
+        again.output.contains("this host was prepared before"),
         "{}",
         again.output
     );

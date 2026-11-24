@@ -182,6 +182,12 @@ one whose image the secure-host forwarder pins and which reads `[host]`
 `[sandbox]`. Removing the alias will be listed as a breaking change in the
 release notes first.
 
+Standalone secure-host builds use a neutral runtime layout. This workspace's
+consumer opts into `legacy-runtime` to match its digest-pinned deployed image;
+its root-owned paths and workflow interface do not change. See the
+[layout migration contract](../crates/secure-host/README.md#compatibility-and-publication)
+before building a replacement image or moving consumers to that layout.
+
 The keys of the removed sandbox user are refused by name
 ([removed keys](interface.md#removed-keys-and-runner-mode-refusals)).
 
