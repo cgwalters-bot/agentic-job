@@ -62,8 +62,8 @@ jobs:
       id: ${{ github.repository }}#digest
       task: >-
         Write a digest of this repository's activity in the last week: merged pull requests,
-        open issues that need attention, and notable changes on main. Hand it back as one
-        add_comment and nothing else.
+        open issues that need attention, and notable changes on main. Use `agentic-job handback
+        guide` to list your safe-output tools, then hand back the digest as a comment.
       # The calling repository, so that policy.yml admits it private; no
       # `output-repo` or `item-repo`, so the comment stays in it.
       repo: ${{ github.repository }}

@@ -4,6 +4,10 @@
 
 Dispatch a task against an existing issue or code change. The caller's
 [bounds](safe-outputs.md#the-bounds-and-the-policy), not task text, authorize outputs.
+When writing a task or standing prompt, don't restate the bounds (including
+allowed output types or counts): that text can drift. Instead, tell the agent
+to list its safe-output tools with `agentic-job handback guide`; the harness
+filters the list to what the bounds allow.
 
 | Forge | How to start | What to expect |
 | --- | --- | --- |

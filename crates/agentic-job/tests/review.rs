@@ -303,6 +303,7 @@ fn a_dispatched_review_is_held_to_its_requested_head_and_known_pool() {
     assert!(trusted.starts_with("# Pull request review task"));
     assert!(trusted.contains("## Merge policy"));
     assert!(trusted.contains("Answer each disputed history ID once"));
+    assert!(trusted.contains("Use `agentic-job handback guide` to list your safe-output tools"));
     assert!(!trusted.contains("R101.1"));
     let sha = "a".repeat(40);
     assert!(task.contains(&format!(

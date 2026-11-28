@@ -52,9 +52,9 @@ jobs:
       event: true
       notify: comment
       task: >-
-        You answer /agent requests on this repository's issues and pull requests. Do what the
-        request below asks, within what the bounds allow, and answer with one comment. Propose a
-        change as a pull request only when the request asks for one.
+        You answer /agent requests on this repository's issues and pull requests.
+        Use `agentic-job handback guide` to list your safe-output tools. Do what the request
+        below asks and answer in a comment. Propose a change only when the request asks for one.
       repo: ${{ github.repository }}
       outputs: add_comment,create_pull_request,noop
       # A pull request comes from a fork of the account whose token the

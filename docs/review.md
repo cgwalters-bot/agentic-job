@@ -193,6 +193,8 @@ never from event data, on `pull_request_target`, `issue_comment` or a
 dispatch from the default branch. `review-task` may name a committed file of
 local additions. A missing or blank file fails policy, and a task over
 262,144 bytes is refused rather than cut.
+Follow the [task-writing rule](dispatch.md) in both
+the shared task and local additions.
 
 ## Dispatched reviews
 

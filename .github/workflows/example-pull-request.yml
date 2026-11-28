@@ -50,9 +50,9 @@ jobs:
       # Comment-only: policy refuses pull request outputs and no patch is handed back.
       kind: analysis
       task: >-
-        Review the pull request named below: fetch its head, read the change against its base
-        branch, and answer with one comment that says what you found and what you would change.
-        Do not propose a change yourself.
+        Review the pull request named below: fetch its head and read the change against its base
+        branch. Use `agentic-job handback guide` to list your safe-output tools and report what
+        you found and what you would change in a comment. Do not propose a change yourself.
       repo: ${{ github.repository }}
       outputs: add_comment,noop
       allow: workflow/label-review.toml
