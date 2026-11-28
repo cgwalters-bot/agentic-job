@@ -223,6 +223,18 @@ push bound. Run `agentic-job handback replace --base BASE_SHA [RANGE]`. Every
 commit is checked, not just the final tree, and the push is leased to the old
 head to avoid overwriting another writer's changes.
 
+#### Pull request title and body
+
+A fix run never changes its pull request's title or body. GitHub's pull
+request update takes no precondition on the current text, so a write after
+apply's last read would overwrite a newer edit by a person, and a rewritten
+body could drop the hidden markers at its end that a rerun of the apply
+that opened it looks for. When only the text no longer matches the change,
+a caller's task can have the run describe the correction in its `noop`
+reason, which the status comment shows where the caller's `notify` posts
+one (see [what a run leaves](workflow.md#what-a-run-leaves)); a person then
+edits the text, keeping those markers.
+
 ### Ready or draft
 
 <a id="unchanged-completion-remains-unavailable"></a>
