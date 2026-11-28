@@ -9,7 +9,7 @@ are scripted: they do not interpret your task or need model credentials.
 | --- | --- |
 | [GitHub](#github) | Runs a scripted agent and proposes a one-file draft pull request from a bot's fork. |
 | [GitLab](#gitlab) | Checks and posts one fixed issue note. No agent or inference. |
-| [Forgejo](#forgejo) | Checks a one-file patch and draft pull request request without publishing. No agent or inference. |
+| [Forgejo](#forgejo) | Checks a one-file patch and draft pull request request, and publishes it only once you set up a publisher. No agent or inference. |
 
 ## Check a local hand-back
 
@@ -217,22 +217,28 @@ substitute a provider key; GitLab has no supported inference registration path.
    Admit one `create_pull_request` and one patch file; omit `allow_http` for
    HTTPS. Do not give the dispatch repository or
    its runners a publishing PAT: a runner label does not authorize a workflow
-   or ref. Do not add remote actions to this job: Forgejo's automatic token can
-   write to the dispatch repository.
+   or ref. Do not add remote actions to these jobs: Forgejo's automatic token can
+   write to the dispatch repository. To publish, set up the
+   [publisher](dispatch.md#forgejo-trial-publisher) and its own runner on
+   Forgejo 17 or later.
 3. In Actions, dispatch `dispatch` on the default branch with `kind=implement`,
    `repo` set to the public target and `base` to its admitted branch. Fill in
    `task`, `item` and `pool` (for example `say hello`, `1` and `trial`). Check
-   should admit one draft request and patch. Read the check step's log for
-   the verdict, request type, and patch size and SHA-256. The report and
-   checked patch stay in the runner's temporary directory unless the runner
-   [retains them](dispatch.md#retained-forgejo-evidence); no artifact is uploaded.
+   should admit one draft request and patch. Read the check job's log for
+   the verdict, request type, and patch size and SHA-256. With a publisher,
+   the publish job's log links the draft pull request opened from the bot's
+   fork. Otherwise the report and checked patch stay in the runner's temporary
+   directory unless the runner [retains them](dispatch.md#retained-forgejo-evidence);
+   no artifact is uploaded.
 
 A trial on an Actions runner over HTTPS remains unverified. The trial does not
-publish or run a model. A [fixture](../crates/agentic-job/tests/forgejo.rs) tests
-[standalone Forgejo apply](safe-outputs.md#publishing-to-forgejo) separately on a
-disposable instance, not through Actions. The fixture also uses `run`'s Git
-command to clone over HTTPS through a loopback TLS front, with bounds that omit
-`allow_http`.
+run a model. A [fixture](../crates/agentic-job/tests/forgejo.rs) runs the trial
+workflow on a disposable Forgejo 17 with a forgejo-runner over plain HTTP on
+loopback. Publishing there opens a draft, and the fixture's negative controls
+are refused: another workflow file, another ref, and a job without OIDC. It
+also tests [standalone Forgejo apply](safe-outputs.md#publishing-to-forgejo) on
+the LTS release, and it uses `run`'s Git command to clone over HTTPS through
+a loopback TLS front, with bounds that omit `allow_http`.
 
 ### Plain HTTP inside a cluster
 
@@ -250,6 +256,8 @@ Use this only if the entire path stays on a network you trust. Anyone on that
 path can read or alter the clone, including the base the agent sees, and can
 read a private target's read token if one is sent. For an address reached over
 the internet, give Forgejo an HTTPS name the runner can resolve instead.
+This covers only the anonymous clone. The [publisher](dispatch.md#forgejo-trial-publisher)
+sends its token only to Forgejo's own HTTPS address, never to this one.
 
 Only listed hosts can be configured as plain-HTTP clone targets. `allow_http`
 cannot name `github.com` or its subdomains. If organization bounds also apply,

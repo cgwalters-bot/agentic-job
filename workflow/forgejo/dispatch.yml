@@ -2,9 +2,10 @@
 # (#2399). A caller copies it to .forgejo/workflows/dispatch.yml in its own
 # repository; it lives here rather than in this repository's
 # .forgejo/workflows/ so that a Forgejo mirror of this repository keeps
-# running .github/workflows/. The opt-in scripted trial ends at check and
-# publishes nothing: no runner serving this repository should have a
-# publishing credential.
+# running .github/workflows/. The opt-in scripted trial produces a
+# hand-back, checks it in a job of its own and, only where the caller has
+# set up an authorized integration for this workflow and ref, publishes the
+# checked draft from a third job: no runner holds a publishing credential.
 # docs/dispatch.md#forgejo-actions-caller says what it needs and what is
 # still open.
 #
@@ -52,13 +53,19 @@ concurrency:
   group: dispatch-${{ inputs.kind }}-${{ inputs.repo }}-${{ inputs.item }}
   cancel-in-progress: false
 
+# Jobs with no `uses:` step: Forgejo's automatic job token can write to this
+# repository whatever `permissions` says, so no action code runs here and
+# the bounds come from the runner, not a checkout. Jobs hand files on as
+# base64 job outputs, one per fixed name, rather than as an archive or an
+# artifact: there is no path to unpack and no uploader beside the token.
 jobs:
-  # One job with no `uses:` step: Forgejo's automatic job token can write to
-  # this repository whatever `permissions` says, so no action code runs here
-  # and the bounds come from the runner, not a checkout.
-  trial:
+  produce:
     runs-on: ${{ fromJSON(vars.TRIAL_RUNNER) }}
     timeout-minutes: 5
+    outputs:
+      base: ${{ steps.produce.outputs.base }}
+      outputs: ${{ steps.produce.outputs.outputs }}
+      patch: ${{ steps.produce.outputs.patch }}
     steps:
       - name: Refuse unless this is an opted-in trial from the default branch
         id: admit
@@ -112,17 +119,53 @@ jobs:
             printf '%s\n' "diff --git a/$file b/$file" 'new file mode 100644' \
               '--- /dev/null' "+++ b/$file" '@@ -0,0 +1 @@' '+Forgejo caller trial.'
           } > "$handback/aw-$branch.patch"
+          # The runner logs each output; mask it so that the log publishes
+          # nothing check has not admitted.
+          hand_off() { local value; value=$(base64 -w0 < "$2"); echo "::add-mask::$value"; printf '%s=%s\n' "$1" "$value" >> "$FORGEJO_OUTPUT"; }
+          hand_off base "$handback/base.json"
+          hand_off outputs "$handback/outputs.jsonl"
+          hand_off patch "$handback/aw-$branch.patch"
+
+  check:
+    needs: produce
+    runs-on: ${{ fromJSON(vars.TRIAL_RUNNER) }}
+    timeout-minutes: 5
+    outputs:
+      policy: ${{ steps.verify.outputs.policy }}
+      report: ${{ steps.verify.outputs.report }}
+      patch: ${{ steps.verify.outputs.patch }}
+    steps:
       - name: Check the hand-back against caller bounds
         id: verify
         shell: bash
+        env:
+          HANDBACK_BASE: ${{ needs.produce.outputs.base }}
+          HANDBACK_OUTPUTS: ${{ needs.produce.outputs.outputs }}
+          HANDBACK_PATCH: ${{ needs.produce.outputs.patch }}
         run: |
+          [[ "$FORGEJO_RUN_ID" =~ ^[0-9]+$ ]]
+          patch="aw-agent-run-$FORGEJO_RUN_ID.patch"
           handback="$RUNNER_TEMP/handback"
           checked="$RUNNER_TEMP/checked"
-          mkdir -- "$checked"
-          cp -- "$RUNNER_TEMP/policy.json" "$checked/"
+          mkdir -- "$handback" "$checked"
+          # Linux refuses to start a step with an environment variable over
+          # 128 KiB, and Forgejo drops an output over 1 MiB, so a hand-back
+          # too large for either fails this job.
+          base64 -d <<< "$HANDBACK_BASE" > "$handback/base.json"
+          base64 -d <<< "$HANDBACK_OUTPUTS" > "$handback/outputs.jsonl"
+          base64 -d <<< "$HANDBACK_PATCH" > "$handback/$patch"
+          # The policy comes from the runner's bounds, not the producer.
+          agentic-job policy --allow "$AGENT_BOUNDS" ${AGENT_BOUNDS_SHA256:+--allow-sha256 "$AGENT_BOUNDS_SHA256"} \
+            --repo "$TARGET_REPO" --base "$TARGET_BASE" \
+            --clone-url "${FORGEJO_URL%/}/$TARGET_REPO" --kind branch --outputs create_pull_request --max-outputs 1 > "$checked/policy.json"
           agentic-job collect --policy "$checked/policy.json" --outputs "$handback" --collected "$RUNNER_TEMP/collected.json"
           agentic-job check --policy "$checked/policy.json" --outputs "$handback" --collected "$RUNNER_TEMP/collected.json" \
             --report "$checked/report.json" --run-id "$FORGEJO_RUN_ID" --stage "$checked"
+          # Masked as in produce.
+          hand_off() { local value; value=$(base64 -w0 < "$2"); echo "::add-mask::$value"; printf '%s=%s\n' "$1" "$value" >> "$FORGEJO_OUTPUT"; }
+          hand_off policy "$checked/policy.json"
+          hand_off report "$checked/report.json"
+          hand_off patch "$checked/$patch"
       # Runner files disappear at teardown, and an upload action would run
       # with the job's write token. AGENT_RETAIN_DIR, when the runner's
       # `runner.envs` sets it, names a directory the runner operator keeps;
@@ -153,3 +196,50 @@ jobs:
           done
           mv -T -- "$partial" "$retained"
           echo "Retained the checked report and patch in $retained"
+
+  # Off unless the caller names its authorized integration's audience. The
+  # only job that may request an OIDC token: the integration, not a runner
+  # label or secret, admits this workflow file, ref and event alone, and
+  # lets the token act as the bot on its fork and the target. It runs on a
+  # runner of its own, so that nothing produce or check leave on a host
+  # reaches it.
+  publish:
+    needs: check
+    if: ${{ vars.TRIAL_PUBLISH_AUDIENCE != '' }}
+    runs-on: ${{ fromJSON(vars.TRIAL_PUBLISHER) }}
+    timeout-minutes: 5
+    enable-openid-connect: true
+    steps:
+      - name: Publish the checked draft from the bot's fork
+        id: publish
+        shell: bash
+        env:
+          AUDIENCE: ${{ vars.TRIAL_PUBLISH_AUDIENCE }}
+          CHECKED_POLICY: ${{ needs.check.outputs.policy }}
+          CHECKED_REPORT: ${{ needs.check.outputs.report }}
+          CHECKED_PATCH: ${{ needs.check.outputs.patch }}
+        run: |
+          [[ "$FORGEJO_RUN_ID" =~ ^[0-9]+$ ]]
+          checked="$RUNNER_TEMP/checked"
+          mkdir -- "$checked"
+          base64 -d <<< "$CHECKED_POLICY" > "$checked/policy.json"
+          base64 -d <<< "$CHECKED_REPORT" > "$checked/report.json"
+          base64 -d <<< "$CHECKED_PATCH" > "$checked/aw-agent-run-$FORGEJO_RUN_ID.patch"
+          push_repo=$(jq -er '.push_repo | strings | select(length > 0)' "$checked/policy.json")
+          # Both tokens go only to the Forgejo that issues them, at its own
+          # address over HTTPS (plain HTTP on literal loopback alone, for a
+          # disposable fixture), never to TRIAL_FORGEJO_URL: bounds may
+          # admit that for anonymous plain-HTTP clones.
+          server=${FORGEJO_SERVER_URL%/}
+          if [[ ! "$server" =~ ^(https://[^/@?#[:space:]]+|http://(127\.0\.0\.1|\[::1\])(:[0-9]+)?)(/[^@?#[:space:]]*)?$ \
+            || "$ACTIONS_ID_TOKEN_REQUEST_URL" != "$server/api/actions/"* ]]; then
+            echo '::error::Publishing needs the Forgejo server URL over HTTPS, and the ID token request URL under it'
+            exit 1
+          fi
+          # No curlrc; apply runs git without system or global configuration.
+          id_token=$(curl -q -fsS --proto '=https,http' -G --data-urlencode "audience=$AUDIENCE" \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" -- "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -er '.value')
+          echo "::add-mask::$id_token"
+          FORGEJO_TOKEN="$id_token" agentic-job apply --forge forgejo --server "$server" --repo "$TARGET_REPO" \
+            --policy "$checked/policy.json" --checked "$checked" --push-repo "$push_repo" \
+            --run-url "$server/$FORGEJO_REPOSITORY/actions/runs/$FORGEJO_RUN_NUMBER"

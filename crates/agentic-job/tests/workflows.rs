@@ -9015,8 +9015,8 @@ const FORGEJO_DISPATCH: &str = "workflow/forgejo/dispatch.yml";
 /// The Forgejo caller takes agent-board's job plan as strings, names runs
 /// as its in-flight listing matches them, never cancels or shares a
 /// concurrency group across items, and takes runners and configuration
-/// only from the caller's variables. Its one job runs no action, as
-/// Forgejo's automatic token can write to the caller's repository.
+/// only from the caller's variables. Its jobs run in order and no action,
+/// as Forgejo's automatic token can write to the caller's repository.
 #[test]
 fn forgejo_dispatch_takes_agent_boards_plan() {
     let doc = definition(FORGEJO_DISPATCH);
@@ -9037,16 +9037,26 @@ fn forgejo_dispatch_takes_agent_boards_plan() {
         assert!(group.contains(part), "{group}");
     }
     let jobs = doc["jobs"].as_hash().unwrap();
-    assert_eq!(jobs.len(), 1);
-    let job = &doc["jobs"]["trial"];
-    assert!(job["concurrency"].is_badvalue(), "own group");
-    assert_eq!(
-        job["runs-on"].as_str(),
-        Some("${{ fromJSON(vars.TRIAL_RUNNER) }}")
-    );
-    for step in job["steps"].as_vec().unwrap() {
-        assert!(step["uses"].is_badvalue(), "{step:?}");
-        assert!(step["run"].as_str().is_some(), "{step:?}");
+    let names: Vec<&str> = jobs.keys().map(|k| k.as_str().unwrap()).collect();
+    assert_eq!(names, ["produce", "check", "publish"]);
+    // The publisher has a runner of its own.
+    for (name, needs, runner) in [
+        ("produce", None, "TRIAL_RUNNER"),
+        ("check", Some("produce"), "TRIAL_RUNNER"),
+        ("publish", Some("check"), "TRIAL_PUBLISHER"),
+    ] {
+        let job = &doc["jobs"][name];
+        assert_eq!(job["needs"].as_str(), needs, "{name}");
+        assert!(job["concurrency"].is_badvalue(), "{name}: own group");
+        assert_eq!(
+            job["runs-on"].as_str(),
+            Some(format!("${{{{ fromJSON(vars.{runner}) }}}}").as_str()),
+            "{name}"
+        );
+        for step in job["steps"].as_vec().unwrap() {
+            assert!(step["uses"].is_badvalue(), "{step:?}");
+            assert!(step["run"].as_str().is_some(), "{step:?}");
+        }
     }
 }
 
@@ -9055,7 +9065,7 @@ fn forgejo_dispatch_takes_agent_boards_plan() {
 #[test]
 fn forgejo_dispatch_refuses_before_anything_runs() {
     let doc = definition(FORGEJO_DISPATCH);
-    let first = &doc["jobs"]["trial"]["steps"][0];
+    let first = &doc["jobs"]["produce"]["steps"][0];
     assert_eq!(first["id"].as_str(), Some("admit"));
     let env = &first["env"];
     assert_eq!(env["SCRIPTED"].as_str(), Some("${{ vars.TRIAL_SCRIPTED }}"));

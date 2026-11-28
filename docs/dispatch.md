@@ -13,7 +13,7 @@ filters the list to what the bounds allow.
 | --- | --- | --- |
 | GitHub | [Run the dispatch workflow](#run-the-dispatch-workflow) from Actions or `gh`. | Scripted by default; supports real agents and publication. |
 | GitLab | [Run the deterministic pipeline](quickstart.md#gitlab) on the protected default branch. | Posts a fixed issue note without an agent. |
-| Forgejo | [Run the Actions trial](#forgejo-actions-caller) on the default branch. | Checks a scripted patch; no agent or publication. |
+| Forgejo | [Run the Actions trial](#forgejo-actions-caller) on the default branch. | Checks a scripted patch and, [if set up](#forgejo-trial-publisher), proposes it as a draft; no agent. |
 
 ## Run the dispatch workflow
 
@@ -187,7 +187,8 @@ Validation is not proof a test ran, and missing evidence does not block a draft.
 Use the [scripted Forgejo trial](quickstart.md#forgejo) with a dispatch repository
 distinct from both the public target and publisher's fork. Do not put a
 publishing token on any runner available to the dispatch repository: the
-automatic job token already has write access to that repository.
+automatic job token already has write access to that repository. To publish,
+use an [authorized integration](#forgejo-trial-publisher) instead.
 
 ### Scripted Forgejo trial
 
@@ -197,6 +198,8 @@ automatic job token already has write access to that repository.
 | `TRIAL_RUNNER` | JSON labels for a trusted, isolated runner with the [trial job image prerequisites](#forgejo-trial-job-image). |
 | `TRIAL_FORGEJO_URL` | Forgejo instance URL. |
 | `AGENT_BOUNDS` | Absolute path to the [runner-owned bounds file](#forgejo-trial-bounds), not writable by jobs. The runner may also [pin its digest](#bounds-the-runner-pins). |
+| `TRIAL_PUBLISH_AUDIENCE` | Optional: the audience of the bot's [authorized integration](#forgejo-trial-publisher). Unset, the trial ends at check. |
+| `TRIAL_PUBLISHER` | With `TRIAL_PUBLISH_AUDIENCE`: JSON labels for the [publisher's own runner](#forgejo-trial-publisher). |
 
 Example bounds for a public HTTPS target (replace the host, repository,
 base and fork with your own):
@@ -216,8 +219,8 @@ push_repo = "example-bot/target"
 create_pull_request = { max = 1 }
 ```
 
-Success means the one-file patch and draft request passed check, not that
-a pull request was opened.
+Without a publisher, success means the one-file patch and draft request
+passed check, not that a pull request was opened.
 
 #### Forgejo trial bounds
 
@@ -245,8 +248,59 @@ create_pull_request = { max = 1 }
 
 Put a pinned `agentic-job` binary compatible with your runner-owned bounds
 file on the job's `PATH` when preparing the image. The workflow uses that
-binary without downloading a replacement. The image also needs Bash, Git
-and `jq`; install `jq` from the image's package repository if it is missing.
+binary without downloading a replacement. The image also needs Bash, Git,
+`jq` and, for the publisher, curl; install them from the image's package
+repository if they are missing.
+
+#### Forgejo trial publisher
+
+The `produce` job writes the hand-back, `check` checks it against bounds
+it reads from the runner, and `publish` applies what check accepted. Each
+job hands its files to the next as masked base64 job outputs. Each output
+reaches the next job as one environment variable, which Linux caps at
+128 KiB, so keep `max_patch_bytes` under 96 KiB (for example `98000`). A larger
+patch fails the job that receives it, and nothing is published.
+
+Only `publish` sets `enable-openid-connect`, so only it can get an OIDC
+token. On Forgejo 17 or later, an authorized integration the bot owns lets
+that token act as the bot. Forgejo, not a runner label or a secret, then
+decides which workflow file, ref and event may publish. A token from any
+other file, ref or event is refused, and a job without OIDC gets no ID
+token. Run `publish` on a runner of its own: set `TRIAL_PUBLISHER` to labels
+that no other runner serves. Make that runner ephemeral, or give each job a
+fresh container, so that no job leaves files or processes behind for
+`publish`. That includes a job that a pushed branch's workflow schedules
+there. Forgejo hands a job to whichever runner declares its labels, so a job
+that can read its runner's registration file (`.runner`) could claim the
+publisher's labels and take `publish`. Run every job in a container that
+cannot read its runner's files, never on a host-mode runner. Create the integration as the bot under **Settings → Authorized
+Integrations**, using the Forgejo Actions (Local) type with filters for the
+dispatch repository, workflow file, default branch and `workflow_dispatch`.
+Grant `write:repository` on the fork and the target. A Forgejo admin can do
+the same from the server's CLI (replace the names with your own):
+
+```sh
+forgejo admin user create-authorized-integration --username bot --name dispatch \
+  --issuer urn:forgejo:authorized-integrations:actions \
+  --claim-eq repository=example/dispatch \
+  --claim-eq workflow_ref=example/dispatch/.forgejo/workflows/dispatch.yml@refs/heads/main \
+  --claim-eq event_name=workflow_dispatch \
+  --scope write:repository --repo bot/target --repo example/target
+```
+
+Set `TRIAL_PUBLISH_AUDIENCE` to the audience the integration reports. The
+integration trusts whatever that workflow file on the default branch says,
+so protect the branch. Forgejo's automatic job token can push to an
+unprotected branch, and Forgejo 17 always reports `ref_protected` as false,
+so a claim rule cannot check protection.
+
+`publish` never sends a token to `TRIAL_FORGEJO_URL`, which bounds may admit
+over plain HTTP for anonymous clones. It publishes only through Forgejo's own
+address (`ROOT_URL`, which jobs see as `FORGEJO_SERVER_URL`), and refuses
+before it asks for a token unless that address is HTTPS and the ID token
+request URL is under it. Plain HTTP is allowed only on a literal loopback
+address, for disposable fixtures. The publisher's runner must reach
+Forgejo at that HTTPS address.
 
 #### Retained Forgejo evidence
 

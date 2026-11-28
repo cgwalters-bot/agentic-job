@@ -69,4 +69,4 @@ does not replace those controls or review before merge.
 | --- | --- |
 | GitHub | Use the [reusable workflow](workflow.md) for agent runs and separate check and apply jobs. |
 | GitLab | The [deterministic pipeline](quickstart.md#gitlab) shows policy, check and apply. Model-backed runs are not supported. |
-| Forgejo | The [scripted trial](quickstart.md#forgejo) checks proposals but does not publish or run a model. Standalone publication is separate; do not give the dispatch job a publishing credential. |
+| Forgejo | The [scripted trial](quickstart.md#forgejo) checks proposals in a job of its own and runs no model. It publishes only from its publish job, through an [authorized integration](dispatch.md#forgejo-trial-publisher) that admits that workflow and ref; do not give the dispatch repository or its runners a publishing credential. |
