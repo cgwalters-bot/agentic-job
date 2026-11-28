@@ -246,11 +246,45 @@ create_pull_request = { max = 1 }
 
 #### Forgejo trial job image
 
-Put a pinned `agentic-job` binary compatible with your runner-owned bounds
-file on the job's `PATH` when preparing the image. The workflow uses that
-binary without downloading a replacement. The image also needs Bash, Git,
-`jq` and, for the publisher, curl; install them from the image's package
-repository if they are missing.
+The `produce` and `check` jobs need a stock Linux x86-64 image with Bash,
+Git, curl, `jq` and coreutils' `sha256sum`; install `jq` from the image's
+package repository if it is missing. Their install step refuses any other
+architecture before downloading, since the release has no other binary.
+The image needs no `agentic-job`: the install step downloads the release
+the workflow's `RELEASE_URL` names, currently v0.6.18's
+`agentic-job-x86_64-unknown-linux-musl`, refuses it unless it is at most
+`MAX_BYTES` and its SHA-256 equals `AGENTIC_JOB_SHA256`, and runs it from
+a directory the step creates. An `agentic-job` on the image's `PATH` is
+not used. The pin is `.sha256["agentic-job"]` of the release's
+`release.json`, read only after
+[verifying its attestation](gitlab.md#pinned-release-binaries); move
+`RELEASE_URL` and `AGENTIC_JOB_SHA256` together. The opt-in
+[publisher](#forgejo-trial-publisher) still runs the `agentic-job` on its
+image's `PATH`; make it the pinned release, since `apply` reads what
+`check` wrote and those files may change in any release.
+
+Check that the pinned release accepts your bounds before relying on it, by
+running its `policy` with the workflow's arguments against your bounds
+file, adding `--allow-sha256` with your digest if the runner pins one:
+
+```sh
+./agentic-job-x86_64-unknown-linux-musl policy --allow bounds.toml \
+  --repo example/target --base main --clone-url https://forge.example/example/target \
+  --kind branch --outputs create_pull_request --max-outputs 1
+```
+
+Checked this way, v0.6.18 accepts bounds that omit `max_patch_bytes`, and
+v0.6.16 rejects them. Keep the pin at v0.6.18 or later: earlier releases
+lack `--allow-sha256` and do not log the checked patch's SHA-256.
+v0.6.18 predates [`--allow-read-only`](#bounds-the-runner-pins), so
+adding that to the trial's `policy` needs a newer pin.
+
+Without egress to GitHub, upload the binary to your forge's releases or
+package registry, and keep this workflow file from the same reviewed
+revision there too if the dispatch repository cannot fetch it from GitHub.
+In the dispatch repository's copy, change only `RELEASE_URL` to the
+mirror's download URL. Keep `AGENTIC_JOB_SHA256` as released, so a mirror
+that serves anything else is refused before it runs.
 
 #### Forgejo trial publisher
 
@@ -372,8 +406,9 @@ same-named project variable overrides it
 ([gitlab#428513](https://gitlab.com/gitlab-org/gitlab/-/work_items/428513)).
 For the [Forgejo trial](#scripted-forgejo-trial) with an image that holds the bounds at `/etc/agentic-job/bounds.toml`, set
 `AGENT_BOUNDS` to that path, `TRIAL_RUNNER` to `["agentic-job"]`, and
-configure the runner with the image pinned by digest, since it also
-supplies the `agentic-job` that checks the pin:
+configure the runner with the image pinned by digest, since it supplies
+the bounds; the workflow [installs](#forgejo-trial-job-image) the
+`agentic-job` that checks the pin:
 
 ```yaml
 runner:

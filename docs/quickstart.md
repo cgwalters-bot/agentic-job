@@ -200,12 +200,17 @@ substitute a provider key; GitLab has no supported inference registration path.
 1. Use a dedicated Forgejo Actions dispatch repository, a separate public
    target with an initialized base branch, and a bot fork distinct from the
    dispatch repository. Use a trusted, isolated runner with the
-   [job image prerequisites](dispatch.md#forgejo-trial-job-image), including a
-   pinned `agentic-job` binary and `jq`. It must reach Forgejo directly over HTTPS or
+   [job image prerequisites](dispatch.md#forgejo-trial-job-image): Linux
+   x86-64 with Bash, Git, curl, `jq` and coreutils' `sha256sum`. The workflow
+   installs the `agentic-job` release it pins (v0.6.18) and checks its
+   SHA-256 before running it; without egress to GitHub,
+   [mirror it](dispatch.md#forgejo-trial-job-image) and keep the digest.
+   It must reach Forgejo directly over HTTPS or
    [plain HTTP inside a cluster](#plain-http-inside-a-cluster); the trial
    reads the base anonymously without a proxy or redirects.
-2. Pin the binary and the [trial workflow](../workflow/forgejo/dispatch.yml)
-   from the same reviewed revision, then copy the workflow to
+2. Take the [trial workflow](../workflow/forgejo/dispatch.yml), with its
+   release pin, from a reviewed revision, check the pinned release
+   [accepts your bounds](dispatch.md#forgejo-trial-job-image), then copy the workflow to
    `.forgejo/workflows/dispatch.yml` on the dispatch repository's protected
    default branch. Set `TRIAL_RUNNER` to its runner labels as JSON (for example
    `["agentic-job"]`), `TRIAL_FORGEJO_URL` to the instance URL, `AGENT_BOUNDS`

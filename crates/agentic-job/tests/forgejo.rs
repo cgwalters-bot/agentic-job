@@ -89,6 +89,43 @@ fn step<'a>(doc: &'a Yaml, job: &str, id: &str) -> &'a Yaml {
         .unwrap()
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The workflow's release pin, as its install steps read it, for this
+/// checkout's binary served from URL: a debug build is larger than a
+/// release, so the cap is exactly its size.
+fn release(url: &str) -> [(&'static str, String); 3] {
+    static PIN: std::sync::LazyLock<(String, usize)> = std::sync::LazyLock::new(|| {
+        let binary = std::fs::read(BIN).unwrap();
+        (sha256_hex(&binary), binary.len())
+    });
+    [
+        ("RELEASE_URL", url.to_owned()),
+        ("AGENTIC_JOB_SHA256", PIN.0.clone()),
+        ("MAX_BYTES", PIN.1.to_string()),
+    ]
+}
+
+/// The workflow SOURCE with its release pin replaced by [`release`]'s for
+/// URL, for a runner to run.
+fn pinned_to(source: &str, url: &str) -> String {
+    let mut pinned = source.to_owned();
+    for (name, value) in release(url) {
+        let line = regex::Regex::new(&format!(r"(?m)^  {name}: .*$")).unwrap();
+        assert_eq!(line.find_iter(&pinned).count(), 1, "{name}");
+        pinned = line
+            .replace(&pinned, regex::NoExpand(&format!("  {name}: \"{value}\"")))
+            .into_owned();
+    }
+    pinned
+}
+
 /// What step ID of the caller's JOB wrote to `FORGEJO_OUTPUT`, by name.
 type Outputs = HashMap<String, String>;
 
@@ -281,7 +318,7 @@ create_pull_request = { max = 1 }
     )
     .unwrap();
     // Stub only the remote base lookup; policy, collect and check use the
-    // checkout binary exactly as they would a runner-provided binary.
+    // checkout binary as the install steps install a release.
     let stub = temp.path().join("stub");
     std::fs::create_dir(&stub).unwrap();
     let git = stub.join("git");
@@ -290,7 +327,7 @@ create_pull_request = { max = 1 }
     let path = std::env::var_os("PATH").unwrap();
     let path =
         std::env::join_paths([stub].into_iter().chain(std::env::split_paths(&path))).unwrap();
-    let env = [
+    let mut env = vec![
         ("PATH", path.into_string().unwrap()),
         ("AGENT_BOUNDS", bounds.to_str().unwrap().to_owned()),
         ("FORGEJO_URL", "https://forge.example".to_owned()),
@@ -303,6 +340,40 @@ create_pull_request = { max = 1 }
         ("DEFAULT_BRANCH", "main".to_owned()),
         ("FORGEJO_REF", "refs/heads/main".to_owned()),
     ];
+    env.extend(release(&format!("file://{BIN}")));
+    // Both jobs install the release the same way.
+    assert_eq!(
+        step(&doc, "produce", "install"),
+        step(&doc, "check", "install")
+    );
+    // What the dispatched trials run is pinned as the steps here are.
+    let mirror = "file:///srv/mirror/agentic-job";
+    let pinned = dispatch(&pinned_to(&dispatch_source(), mirror));
+    for (name, value) in release(mirror) {
+        assert_eq!(pinned["env"][name].as_str(), Some(value.as_str()), "{name}");
+    }
+    // A download that is not the pinned release, or too large, never
+    // becomes the binary the later steps run. Depending on its version,
+    // curl or the step's own size check refuses the oversized download.
+    let refusals = temp.path().join("refusals");
+    for (name, value, error) in [
+        ("AGENTIC_JOB_SHA256", "0".repeat(64), "does not match"),
+        ("MAX_BYTES", "4096".to_owned(), "exceed"),
+    ] {
+        std::fs::create_dir(&refusals).unwrap();
+        let mut env = env.clone();
+        env.push((name, value));
+        let (refused, _) = run_step(&doc, "produce", "install", &refusals, &env);
+        assert!(!refused.status.success(), "{name}: {refused:?}");
+        let output = [refused.stdout, refused.stderr].concat();
+        let output = String::from_utf8_lossy(&output).to_lowercase();
+        assert!(output.contains(error), "{name}: {output}");
+        assert!(
+            !refusals.join("agentic-job-bin/agentic-job").exists(),
+            "{name}"
+        );
+        std::fs::remove_dir_all(&refusals).unwrap();
+    }
     // Each job has a temporary directory of its own.
     let produce = temp.path().join("produce");
     let check = temp.path().join("check");
@@ -310,7 +381,9 @@ create_pull_request = { max = 1 }
     let mut logs = HashMap::new();
     for (job, id, temp) in [
         ("produce", "admit", &produce),
+        ("produce", "install", &produce),
         ("produce", "produce", &produce),
+        ("check", "install", &check),
         ("check", "verify", &check),
     ] {
         std::fs::create_dir_all(temp).unwrap();
@@ -1037,7 +1110,7 @@ fn scripted_dispatch(forge: &Forge, dir: &Path) {
     let check = dir.join("check");
     std::fs::create_dir(&temp).unwrap();
 
-    let caller = [
+    let mut caller = vec![
         ("FORGEJO_URL", forge.server.clone()),
         (
             "AGENT_BOUNDS",
@@ -1048,6 +1121,7 @@ fn scripted_dispatch(forge: &Forge, dir: &Path) {
         ("FORGEJO_RUN_ID", "450".to_owned()),
         ("FORGEJO_REPOSITORY", "example/dispatch".to_owned()),
     ];
+    caller.extend(release(&format!("file://{BIN}")));
     let with = |extra: &[(&str, String)]| -> Vec<(String, String)> {
         caller
             .iter()
@@ -1059,9 +1133,15 @@ fn scripted_dispatch(forge: &Forge, dir: &Path) {
         run_step(&doc, "produce", id, &temp, &borrowed(&with(inherited)))
     };
     let run = |id: &str| run_with(id, &[]).0;
+    assert_success("Forgejo install", &run("install"));
     // The check job, given the hand-off HANDBACK.
     let verify = |handback: &Outputs| {
         std::fs::create_dir(&check).unwrap();
+        let env = with(&[]);
+        assert_success(
+            "Forgejo check install",
+            &run_step(&doc, "check", "install", &check, &borrowed(&env)).0,
+        );
         let written = HashMap::from([("produce".to_owned(), handback.clone())]);
         let needed = needs_env(&doc, "check", "verify", &written);
         let env = with(&borrowed(&needed));
@@ -1280,6 +1360,9 @@ const TRIAL_IMAGE: &str = "agentic-job-trial:test";
 /// Where the job image holds the bounds, as docs/dispatch.md has it.
 const TRIAL_BOUNDS: &str = "/etc/agentic-job/bounds.toml";
 
+/// Where the job image mirrors the release, off `PATH`.
+const TRIAL_RELEASE: &str = "/srv/mirror/agentic-job-x86_64-unknown-linux-musl";
+
 /// The trial dispatched through Forgejo Actions to a Docker job container
 /// whose image holds the bounds, on a runner whose `runner.envs` pins
 /// their digest (docs/dispatch.md#bounds-the-runner-pins): accepted with
@@ -1294,10 +1377,13 @@ fn runner_dispatch(forge: &Forge, dir: &Path) {
         "/user/repos",
         &json!({"name": DISPATCH, "auto_init": true, "default_branch": "main"}),
     );
+    // A stock image: the jobs install the checkout's binary as the
+    // release, from a mirror off `PATH`.
+    let pinned = pinned_to(&dispatch_source(), &format!("file://{TRIAL_RELEASE}"));
     forge.post(
         &admin,
         &format!("/repos/{repo}/contents/.forgejo/workflows/dispatch.yml"),
-        &json!({"content": STANDARD.encode(dispatch_source()), "branch": "main"}),
+        &json!({"content": STANDARD.encode(pinned), "branch": "main"}),
     );
     let trial = dir.join("runner");
     let image = trial.join("image");
@@ -1309,9 +1395,9 @@ fn runner_dispatch(forge: &Forge, dir: &Path) {
         image.join("Containerfile"),
         format!(
             "FROM {TRIAL_BASE_IMAGE}\n\
-             RUN apt-get update && apt-get install -y --no-install-recommends git jq \
+             RUN apt-get update && apt-get install -y --no-install-recommends curl git jq \
              && rm -rf /var/lib/apt/lists/*\n\
-             COPY agentic-job /usr/local/bin/agentic-job\n\
+             COPY agentic-job {TRIAL_RELEASE}\n\
              COPY bounds.toml {TRIAL_BOUNDS}\n"
         ),
     )
@@ -1994,7 +2080,10 @@ fn dispatch_publishes_only_from_its_publish_job() {
     );
 
     let workflow = ".forgejo/workflows/dispatch.yml";
-    put_file(&forge, workflow, &dispatch_source(), "main");
+    // Produce and check install the checkout's binary as the release; the
+    // publisher's host runner finds it on `PATH`.
+    let pinned = pinned_to(&dispatch_source(), &format!("file://{BIN}"));
+    put_file(&forge, workflow, &pinned, "main");
     put_file(&forge, ".forgejo/workflows/probe.yml", PROBE, "main");
     // The caller's workflow file on a branch the integration does not name.
     put_file(&forge, workflow, PROBE, "other");

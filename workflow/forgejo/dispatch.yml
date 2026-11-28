@@ -47,6 +47,14 @@ env:
   AGENT_BOUNDS: ${{ vars.AGENT_BOUNDS }}
   TARGET_REPO: ${{ inputs.repo }}
   TARGET_BASE: ${{ inputs.base }}
+  # The agentic-job release that produce and check install and run only if
+  # its SHA-256 is this one, so a changed download or mirror cannot
+  # substitute other code. Move RELEASE_URL and AGENTIC_JOB_SHA256 together,
+  # from the release's release.json (`.sha256["agentic-job"]`); a mirror
+  # changes only the URL. The release binary is about 21 MiB.
+  RELEASE_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.18/agentic-job-x86_64-unknown-linux-musl
+  AGENTIC_JOB_SHA256: dac057ebc2c246e675312c5ade48b8edf4460ed375a3c772fea1ef399f6e3f39
+  MAX_BYTES: "67108864"
 # One run at a time per kind and item; a second dispatch for the same item
 # waits rather than cancelling the first. No group is shared across items.
 concurrency:
@@ -79,16 +87,44 @@ jobs:
             echo '::error::Only an opted-in implement trial on the default branch is supported; agent sessions are not wired'
             exit 1
           fi
+      # The job image needs no agentic-job of its own. Check has an
+      # identical copy of this step; keep them the same.
+      - name: Install the pinned agentic-job release
+        id: install
+        shell: bash
+        run: |
+          # The release has a binary for Linux x86-64 alone.
+          if [[ "$(uname -sm)" != "Linux x86_64" ]]; then
+            echo "::error::The trial needs a Linux x86-64 job image, not $(uname -sm)"
+            exit 1
+          fi
+          command -v curl >/dev/null || { echo '::error::The trial job image must provide curl'; exit 1; }
+          # Created here, so nothing an earlier step left can stand in for it.
+          bin="$RUNNER_TEMP/agentic-job-bin"
+          mkdir -m 0700 -- "$bin"
+          curl --fail --silent --show-error --location --max-time 300 --max-filesize "$MAX_BYTES" -- "$RELEASE_URL" \
+            | head -c "$((MAX_BYTES + 1))" > "$bin/download"
+          if (( $(stat -c %s -- "$bin/download") > MAX_BYTES )); then
+            echo "::error::The agentic-job download exceeds $MAX_BYTES bytes"
+            exit 1
+          fi
+          if ! printf '%s  %s\n' "$AGENTIC_JOB_SHA256" "$bin/download" | sha256sum --check --strict --quiet -; then
+            echo '::error::The agentic-job download does not match AGENTIC_JOB_SHA256'
+            exit 1
+          fi
+          chmod 0500 -- "$bin/download"
+          mv -- "$bin/download" "$bin/agentic-job"
       - name: Produce a deterministic hand-back
         id: produce
         shell: bash
         run: |
           command -v jq >/dev/null || { echo '::error::The trial job image must provide jq'; exit 1; }
+          agentic_job="$RUNNER_TEMP/agentic-job-bin/agentic-job"
           clone_url="${FORGEJO_URL%/}/$TARGET_REPO"
           # AGENT_BOUNDS_SHA256, when the runner's `runner.envs` sets it, holds
           # the bounds file to the runner operator's digest. Set but empty, it
           # is still passed, and policy refuses it rather than run unpinned.
-          agentic-job policy --allow "$AGENT_BOUNDS" ${AGENT_BOUNDS_SHA256+--allow-sha256 "$AGENT_BOUNDS_SHA256"} \
+          "$agentic_job" policy --allow "$AGENT_BOUNDS" ${AGENT_BOUNDS_SHA256+--allow-sha256 "$AGENT_BOUNDS_SHA256"} \
             --repo "$TARGET_REPO" --base "$TARGET_BASE" \
             --clone-url "$clone_url" --kind branch --outputs create_pull_request --max-outputs 1 > "$RUNNER_TEMP/policy.json"
           # Forgejo's automatic job credential can write to the dispatch repository.
@@ -136,6 +172,31 @@ jobs:
       report: ${{ steps.verify.outputs.report }}
       patch: ${{ steps.verify.outputs.patch }}
     steps:
+      - name: Install the pinned agentic-job release
+        id: install
+        shell: bash
+        run: |
+          # The release has a binary for Linux x86-64 alone.
+          if [[ "$(uname -sm)" != "Linux x86_64" ]]; then
+            echo "::error::The trial needs a Linux x86-64 job image, not $(uname -sm)"
+            exit 1
+          fi
+          command -v curl >/dev/null || { echo '::error::The trial job image must provide curl'; exit 1; }
+          # Created here, so nothing an earlier step left can stand in for it.
+          bin="$RUNNER_TEMP/agentic-job-bin"
+          mkdir -m 0700 -- "$bin"
+          curl --fail --silent --show-error --location --max-time 300 --max-filesize "$MAX_BYTES" -- "$RELEASE_URL" \
+            | head -c "$((MAX_BYTES + 1))" > "$bin/download"
+          if (( $(stat -c %s -- "$bin/download") > MAX_BYTES )); then
+            echo "::error::The agentic-job download exceeds $MAX_BYTES bytes"
+            exit 1
+          fi
+          if ! printf '%s  %s\n' "$AGENTIC_JOB_SHA256" "$bin/download" | sha256sum --check --strict --quiet -; then
+            echo '::error::The agentic-job download does not match AGENTIC_JOB_SHA256'
+            exit 1
+          fi
+          chmod 0500 -- "$bin/download"
+          mv -- "$bin/download" "$bin/agentic-job"
       - name: Check the hand-back against caller bounds
         id: verify
         shell: bash
@@ -145,6 +206,7 @@ jobs:
           HANDBACK_PATCH: ${{ needs.produce.outputs.patch }}
         run: |
           [[ "$FORGEJO_RUN_ID" =~ ^[0-9]+$ ]]
+          agentic_job="$RUNNER_TEMP/agentic-job-bin/agentic-job"
           patch="aw-agent-run-$FORGEJO_RUN_ID.patch"
           handback="$RUNNER_TEMP/handback"
           checked="$RUNNER_TEMP/checked"
@@ -157,11 +219,11 @@ jobs:
           base64 -d <<< "$HANDBACK_PATCH" > "$handback/$patch"
           # The policy comes from the runner's bounds, not the producer, and
           # an empty pin is refused as in produce.
-          agentic-job policy --allow "$AGENT_BOUNDS" ${AGENT_BOUNDS_SHA256+--allow-sha256 "$AGENT_BOUNDS_SHA256"} \
+          "$agentic_job" policy --allow "$AGENT_BOUNDS" ${AGENT_BOUNDS_SHA256+--allow-sha256 "$AGENT_BOUNDS_SHA256"} \
             --repo "$TARGET_REPO" --base "$TARGET_BASE" \
             --clone-url "${FORGEJO_URL%/}/$TARGET_REPO" --kind branch --outputs create_pull_request --max-outputs 1 > "$checked/policy.json"
-          agentic-job collect --policy "$checked/policy.json" --outputs "$handback" --collected "$RUNNER_TEMP/collected.json"
-          agentic-job check --policy "$checked/policy.json" --outputs "$handback" --collected "$RUNNER_TEMP/collected.json" \
+          "$agentic_job" collect --policy "$checked/policy.json" --outputs "$handback" --collected "$RUNNER_TEMP/collected.json"
+          "$agentic_job" check --policy "$checked/policy.json" --outputs "$handback" --collected "$RUNNER_TEMP/collected.json" \
             --report "$checked/report.json" --run-id "$FORGEJO_RUN_ID" --stage "$checked"
           # Masked as in produce.
           hand_off() { local value; value=$(base64 -w0 < "$2"); echo "::add-mask::$value"; printf '%s=%s\n' "$1" "$value" >> "$FORGEJO_OUTPUT"; }
@@ -204,7 +266,8 @@ jobs:
   # label or secret, admits this workflow file, ref and event alone, and
   # lets the token act as the bot on its fork and the target. It runs on a
   # runner of its own, so that nothing produce or check leave on a host
-  # reaches it.
+  # reaches it. It runs the agentic-job its runner's image provides, which
+  # should be the pinned release.
   publish:
     needs: check
     if: ${{ vars.TRIAL_PUBLISH_AUDIENCE != '' }}
