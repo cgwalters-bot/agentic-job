@@ -90,6 +90,12 @@ static INDEX_RE: LazyLock<Regex> =
 /// reads the rest loosely (`apply.c`), so the start alone decides.
 const MODE_CHANGES: &[&str] = &["old mode ", "new mode "];
 
+/// The one mode change admitted, read in full: a regular file made
+/// executable or not, which gives an agent nothing it could not already do
+/// by editing a script that CI runs.
+static MODE_CHANGE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(old|new) mode (100644|100755)$").expect("a valid pattern"));
+
 /// Those that say where a file came from. Patches are made without
 /// renames, so none is expected.
 const RENAMES: &[&str] = &[
@@ -224,6 +230,9 @@ struct Reader {
     /// What the header of the file being read said it does to the file,
     /// once it has stated a mode.
     change: Option<Change>,
+    /// The `old mode` the header of the file being read gave, until its
+    /// `new mode` follows.
+    old_mode: Option<String>,
     /// The mail headers read so far, by name.
     headers: BTreeSet<String>,
     /// The `From:` header's value, unfolded, once read.
@@ -379,6 +388,7 @@ impl Reader {
         if old != new {
             self.problem(format!("a header naming two paths: {}", quoted(line)));
         }
+        self.mode_change_over();
         self.change = None;
         State::File {
             path: new.to_owned(),
@@ -449,6 +459,7 @@ impl Reader {
             if side != old_side {
                 self.problem(format!("{} under the header of {path:?}", quoted(line)));
             }
+            self.mode_change_over();
             // Without a mode in the header git takes the one the file has,
             // which may be a link's or a submodule's. With one, git refuses
             // a file of another type, so the mode read here is the file's.
@@ -464,31 +475,31 @@ impl Reader {
             self.problem("a binary file");
             return State::Lost;
         }
-        if starts_with_any(line, MODE_CHANGES) {
-            self.problem(format!("mode change ({line})"));
+        if let Some(found) = MODE_CHANGE_RE.captures(line) {
+            self.mode_change(&found[1], &found[2], &path);
+        } else if starts_with_any(line, MODE_CHANGES) {
+            self.problem(format!(
+                "mode change other than between {PLAIN_MODE} and {EXECUTABLE_MODE} ({line})"
+            ));
         } else if starts_with_any(line, RENAMES) {
             self.problem(format!(
                 "a rename or copy ({line}); patches are made without them"
             ));
         } else if let Some(found) = FILE_MODE_RE.captures(line) {
-            // A new file is plain. One that is changed or deleted keeps the
-            // mode it had (an executable is no new executable), but is
-            // never a link or a submodule.
+            // A file is regular, executable or not: never a link, a
+            // submodule or anything else.
             let (what, mode) = (&found[1], &found[2]);
             let change = match what {
                 NEW_FILE => Change::Added,
                 DELETED_FILE => Change::Deleted,
                 _ => Change::Edited,
             };
-            if self.change.replace(change).is_some() {
+            if self.change.replace(change).is_some() || self.old_mode.is_some() {
                 self.problem(format!("two modes in the header of {path:?}"));
             }
-            if what == NEW_FILE && mode != PLAIN_MODE {
-                self.problem(format!(
-                    "a new symlink, submodule, executable or special file ({line})"
-                ));
-            } else if ![PLAIN_MODE, EXECUTABLE_MODE].contains(&mode) {
-                self.problem(format!("symlink, submodule or special file ({line})"));
+            if ![PLAIN_MODE, EXECUTABLE_MODE].contains(&mode) {
+                let new = if what == NEW_FILE { "a new " } else { "" };
+                self.problem(format!("{new}symlink, submodule or special file ({line})"));
             }
         } else if starts_with_any(line, FILE_MODES) {
             if !INDEX_RE.is_match(line) {
@@ -496,12 +507,41 @@ impl Reader {
             }
         } else {
             // Nothing git reads as the header: it is over, as for an empty
-            // file, which has no more than this.
+            // file or a mode change, which have no more than this.
+            self.mode_change_over();
             return self.between(line);
         }
         State::File {
             path,
             stage: Stage::Extended,
+        }
+    }
+
+    /// An `old mode` or `new mode` line of a regular file's mode. git takes
+    /// the mode a file has for the side a header leaves out, so both have
+    /// to be there, in git's order, and differ.
+    fn mode_change(&mut self, side: &str, mode: &str, path: &str) {
+        if side == "old" {
+            if self.change.is_some() || self.old_mode.replace(mode.to_owned()).is_some() {
+                self.problem(format!("two modes in the header of {path:?}"));
+            }
+            return;
+        }
+        match self.old_mode.take() {
+            Some(old) if old != mode && self.change.is_none() => {
+                self.change = Some(Change::Edited);
+            }
+            _ => self.problem(format!(
+                "a new mode in the header of {path:?} without a different old mode before it"
+            )),
+        }
+    }
+
+    /// Where a file's header is over: an `old mode` without its `new mode`
+    /// is a problem.
+    fn mode_change_over(&mut self) {
+        if let Some(old) = self.old_mode.take() {
+            self.problem(format!("old mode {old} without a new mode"));
         }
     }
 
@@ -662,6 +702,7 @@ pub fn read_patch(patch: &str, rules: &PatchRules<'_>, base_commit: &str) -> Pat
     let end = lines.fold(State::Mail { folds: false }, |state, line| {
         reader.line(state, line)
     });
+    reader.mode_change_over();
     match end {
         State::Hunk { .. } => reader.problem("the patch ends inside a hunk"),
         State::File {
@@ -772,6 +813,9 @@ mod tests {
              --- a/{path}\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
         )
     }
+
+    /// A file made executable, with no other change.
+    const MODE: &str = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n";
 
     fn problems(patch: &str) -> Vec<String> {
         let rules = policy().safe_outputs.create_pull_request.unwrap();
@@ -899,6 +943,15 @@ mod tests {
                 "the deletion of an executable",
                 head() + &remove("gone.sh", "100755"),
             ),
+            ("a new executable", head() + &add("run.sh", "100755")),
+            ("a file made executable", head() + MODE + &edit("a.rs")),
+            ("a file made executable, last", head() + MODE),
+            (
+                "an executable made plain and edited",
+                head()
+                    + "diff --git a/run.sh b/run.sh\nold mode 100755\nnew mode 100644\n\
+                       index f328e4d..a83147c\n--- a/run.sh\n+++ b/run.sh\n@@ -1 +1 @@\n-a\n+b\n",
+            ),
             ("content that looks like headers", head() + dashes),
             // No README is protected, at any depth (#537).
             (
@@ -941,7 +994,6 @@ mod tests {
         let binary = "diff --git a/blob.bin b/blob.bin\nnew file mode 100644\n\
             index 0000000..1d27b5e\nGIT binary patch\nliteral 5\nMcmZQzWMT#Y01f~L\n\nliteral 0\n\
             HcmV?d00001\n\n";
-        let mode = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n";
         let rename = "diff --git a/a.rs b/a.rs\nsimilarity index 100%\nrename from a.rs\n\
             rename to b.rs\n";
         // A change with no `diff --git` line, which `git apply` takes all
@@ -1121,19 +1173,14 @@ mod tests {
                 "naming two paths",
             ),
             (
-                "a new executable",
-                head() + &add("run.sh", "100755"),
-                "new symlink, submodule, executable",
-            ),
-            (
                 "a symlink",
                 head() + &add("link", "120000"),
-                "new symlink, submodule, executable",
+                "a new symlink, submodule or special file",
             ),
             (
                 "a submodule",
                 head() + &add("sub", "160000"),
-                "new symlink, submodule, executable",
+                "a new symlink, submodule or special file",
             ),
             (
                 "the deletion of a symlink",
@@ -1146,9 +1193,14 @@ mod tests {
                 "symlink, submodule or special file",
             ),
             (
-                "a mode change",
-                head() + mode,
-                "mode change (old mode 100644)",
+                "a file made a symlink",
+                head() + &MODE.replace("100755", "120000"),
+                "mode change other than between 100644 and 100755 (new mode 120000)",
+            ),
+            (
+                "a group-writable mode",
+                head() + &MODE.replace("100755", "100664"),
+                "mode change other than between 100644 and 100755 (new mode 100664)",
             ),
             ("a binary file", head() + binary, "a binary file"),
             (
@@ -1158,13 +1210,56 @@ mod tests {
             ),
             (
                 "a mode change with a space after it",
-                head() + &mode.replace("100755\n", "100755 \n"),
-                "mode change (new mode 100755 )",
+                head() + &MODE.replace("100755\n", "100755 \n"),
+                "mode change other than between 100644 and 100755 (new mode 100755 )",
             ),
             (
                 "a mode change after a damaged line",
-                head() + &mode.replace("old mode", "index zz\nold mode"),
-                "mode change (old mode 100644)",
+                head() + &MODE.replace("old mode", "index zz\nold mode 120000\nold mode"),
+                "(old mode 120000)",
+            ),
+            // git takes the mode the file has for a side the header leaves
+            // out, which may be a link's.
+            (
+                "a new mode alone",
+                head() + &MODE.replace("old mode 100644\n", ""),
+                "a new mode in the header of \"run.sh\" without a different old mode",
+            ),
+            (
+                "an old mode alone",
+                head() + &MODE.replace("new mode 100755\n", ""),
+                "old mode 100644 without a new mode",
+            ),
+            (
+                "an old mode alone before hunks",
+                head()
+                    + &edit("run.sh").replace(
+                        "index f328e4d..a83147c 100644",
+                        "old mode 100644\nindex f328e4d..a83147c",
+                    ),
+                "old mode 100644 without a new mode",
+            ),
+            (
+                "a mode change in the wrong order",
+                head() + "diff --git a/run.sh b/run.sh\nnew mode 100755\nold mode 100644\n",
+                "without a different old mode",
+            ),
+            (
+                "a mode change to the same mode",
+                head() + &MODE.replace("100755", "100644"),
+                "without a different old mode",
+            ),
+            (
+                "a mode change and a mode",
+                head() + MODE + "index f328e4d..a83147c 100755\n",
+                "two modes in the header of \"run.sh\"",
+            ),
+            (
+                "a new file with a mode change",
+                head()
+                    + &add("run.sh", "100644")
+                        .replace("index", "old mode 100644\nnew mode 100755\nindex"),
+                "two modes in the header of \"run.sh\"",
             ),
             (
                 "a damaged index line",

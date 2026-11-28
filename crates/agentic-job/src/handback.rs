@@ -300,11 +300,12 @@ const FIXES: &[(&str, &str)] = &[
     ),
     (
         "mode change",
-        "restore the file's mode (`chmod`), and add no executable",
+        "restore the file's mode (`chmod`): a file may be made executable (755) or not (644), \
+         nothing else",
     ),
     (
         "special file",
-        "make it a regular file that is not executable, or restore it",
+        "make it a regular file, executable or not, or restore it",
     ),
     (
         "private key",
@@ -1619,6 +1620,11 @@ mod tests {
         };
         let cases = [
             case("clean", "echo two >> a.txt", pull("Why.")),
+            case(
+                "executables",
+                "chmod +x a.txt && echo x > run.sh && chmod +x run.sh",
+                pull("Why."),
+            ),
             Case {
                 want: Some("exceeds 1000 nonblank lines"),
                 ..case(
@@ -1669,12 +1675,8 @@ mod tests {
                 )
             },
             Case {
-                want: Some("a new symlink, submodule, executable or special file"),
-                ..case(
-                    "an executable",
-                    "echo x > run.sh && chmod +x run.sh",
-                    pull("Why."),
-                )
+                want: Some("a new symlink, submodule or special file"),
+                ..case("a symlink", "ln -s a.txt link", pull("Why."))
             },
             Case {
                 want: Some("Line 1: Unexpected output type 'add_labels'. Expected one of: "),

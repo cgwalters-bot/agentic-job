@@ -9,7 +9,8 @@
 //! many ways (a seeded generator, so a run is repeatable), and each
 //! mutant is given to both readers: whenever the reader finds nothing
 //! wrong and `git am` applies it, git must have changed no path the
-//! reader did not name, none that is protected, and no file's mode.
+//! reader did not name, none that is protected, and none that is not a
+//! regular file, executable or not, on either side.
 //! That the reader refuses what git takes is expected, and only counted.
 
 // clippy.toml lets test functions unwrap, but not the helpers they share.
@@ -369,25 +370,21 @@ fn cases() -> Vec<Case> {
         case("a series", EDIT, Refused("that is no part of one"))
             .then(&[Write("src/added.rs", b"fn a() {}\n")])
             .series(),
-        case(
-            "a mode change",
-            &[Executable("a.txt")],
-            Refused("mode change (old mode 100644)"),
-        ),
+        case("a mode change", &[Executable("a.txt")], Accepted),
         case(
             "a mode change with an edit",
             &[Write("a.txt", b"one\n"), Executable("a.txt")],
-            Refused("mode change (old mode 100644)"),
+            Accepted,
         ),
         case(
             "a new executable",
             &[Write("new.sh", b"#!/bin/sh\n"), Executable("new.sh")],
-            Refused("a new symlink, submodule, executable or special file (new file mode 100755)"),
+            Accepted,
         ),
         case(
             "a new symlink",
             &[Link("new-link", "/etc/passwd")],
-            Refused("a new symlink, submodule, executable or special file (new file mode 120000)"),
+            Refused("a new symlink, submodule or special file (new file mode 120000)"),
         ),
         case(
             "a symlink pointed elsewhere",
@@ -402,7 +399,7 @@ fn cases() -> Vec<Case> {
         case(
             "a file that becomes a symlink",
             &[Remove("gone.txt"), Link("gone.txt", "a.txt")],
-            Refused("a new symlink, submodule, executable or special file (new file mode 120000)"),
+            Refused("a new symlink, submodule or special file (new file mode 120000)"),
         ),
         case(
             "a new binary file",
@@ -1615,11 +1612,6 @@ fn disagreements(reading: &PatchReading, changed: &[Changed]) -> Vec<String> {
             if !FILE_MODES.contains(&mode.as_str()) {
                 found.push(format!("git changed {path:?}, which is of mode {mode}"));
             }
-        }
-        // A new file is plain, and a file keeps the mode it had.
-        let kept = new_mode == NO_MODE || old_mode == new_mode;
-        if !(kept || (old_mode == NO_MODE && new_mode == PLAIN_MODE)) {
-            found.push(format!("git made {path:?} {new_mode}, from {old_mode}"));
         }
     }
     found

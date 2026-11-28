@@ -32,8 +32,9 @@ const ALWAYS_PROTECTED: &str = "any file or directory whose name starts with `.g
                                 `.vscode/`, `.pre-commit-config.yaml`, `.travis.yml`)";
 
 /// What `check` refuses of a change's files whatever their names.
-const REFUSED_KINDS: &str = "adds an executable, adds, changes or deletes a symbolic link, a \
-                             submodule or a binary file, changes a file's mode, or has a path \
+const REFUSED_KINDS: &str = "adds, changes or deletes a symbolic link, a submodule or a binary \
+                             file, changes a file's mode other than making it executable (755) \
+                             or not (644), or has a path \
                              with a character other than ASCII letters, digits and `_.+@=,-` in \
                              it (no spaces, brackets or parentheses) or a part that starts with \
                              `-`";
@@ -937,7 +938,7 @@ mod tests {
                 "A change is refused whole",
                 "name starts with `.git`",
                 "`.envrc`",
-                "adds an executable, adds, changes or deletes a symbolic link",
+                "adds, changes or deletes a symbolic link",
                 "digits and `_.+@=,-`",
                 "`CODEOWNERS`",
                 "`.github/agentic-job/merge.toml`",

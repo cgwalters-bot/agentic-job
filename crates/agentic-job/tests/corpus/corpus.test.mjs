@@ -283,11 +283,24 @@ test("check: exact .gitignore filenames are no longer protected by default", asy
   }
 });
 
+test("check: new executables and 644/755 mode changes are no longer refused", async () => {
+  const { was, now } = bothPolicies();
+  for (const [name, patch, path] of [
+    ["a new executable", patchOf((d) => { write(d, { "run.sh": "#!/bin/sh\n" }); chmodSync(join(d, "run.sh"), 0o755); }), "run.sh"],
+    ["a file made executable", patchOf((d) => chmodSync(join(d, "src/lib.rs"), 0o755)), "src/lib.rs"],
+    ["an executable made plain", patchOf((d) => chmodSync(join(d, "run.sh"), 0o644), ...EXECUTABLES), "run.sh"],
+  ]) {
+    const dir = handback(withPatch(patch));
+    const oldVerdict = await old.checkOutputs(dir, was);
+    assert.equal(oldVerdict.ok, false, name);
+    assert.match(oldVerdict.errors.join("\n"), /new symlink, submodule, executable|mode change/, name);
+    const newVerdict = newCheck(dir, now);
+    assert.equal(newVerdict.ok, true, `${name}: ${JSON.stringify(newVerdict.errors)}`);
+    assert.deepEqual(newVerdict.patch.files, [path]);
+  }
+});
+
 test("check: what both refuse", async () => {
-  const executable = patchOf((d) => {
-    write(d, { "run.sh": "#!/bin/sh\n" });
-    chmodSync(join(d, "run.sh"), 0o755);
-  });
   // A repository within the repository, which git adds as a submodule.
   const submodule = (d) => {
     const sub = join(d, "sub");
@@ -318,7 +331,6 @@ test("check: what both refuse", async () => {
     ["a nested git file", withPatch(bad({ "sub/.gitattributes": "* -diff\n" })), /protected path/],
     ["submodule configuration", withPatch(bad({ ".gitmodules": "# submodules\n" })), /protected path/],
     ["a path with a space", withPatch(bad({ "a b.rs": "x\n" })), /not a plain relative path/],
-    ["a new executable", withPatch(executable), /new symlink, submodule, executable/],
     ["a symlink", withPatch(patchOf((d) => symlinkSync("/etc/passwd", join(d, "link")))), /symlink|special/],
     ["a binary file", withPatch(patchOf((d) => writeFileSync(join(d, "blob.bin"), Buffer.from([0, 1, 2, 255, 0])))), /binary/],
     ["a secret in the patch", withPatch(bad({ "src/k.rs": `const K: &str = "${TOKEN}";\n` })), /secret-shaped string in aw-/],
@@ -327,7 +339,6 @@ test("check: what both refuse", async () => {
     ["an AWS key id", { lines: [{ type: "noop", message: `AKIA${"A1B2".repeat(4)}` }], base: null }, /secret-shaped string/],
     ["more files than allowed", withPatch(patchOf((d) => write(d, Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`f/${i}.rs`, "x\n"]))))), /101 files/],
     // And more.
-    ["a file made executable", withPatch(patchOf((d) => chmodSync(join(d, "src/lib.rs"), 0o755))), /mode change/],
     ["a submodule", withPatch(patchOf(submodule)), /symlink, submodule/],
     ["a name that is not ASCII", withPatch(bad({ "é.rs": "x\n" })), /not a plain relative path|unparseable header/],
     ["a name with a quote", withPatch(bad({ 'a"b.rs': "x\n" })), /not a plain relative path|unparseable header/],
