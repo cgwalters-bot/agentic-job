@@ -1138,9 +1138,8 @@ fn run_action_forwards_summary_cost_without_inventing_unknown_cost() {
 /// trial of the run's own patch, which takes the one `check` reported,
 /// never applies it. Its request is left to `secondary-pull-request`, out
 /// of the handlers' file, which would otherwise fail it. check writes the
-/// patches itself (`--stage`), whatever the policy, and the staging step
-/// copies none from the outputs: `check`'s own tests swap and remove files
-/// there after its read and run this step.
+/// patches itself; `tests/external.rs` exercises that step with the real
+/// binary. The publication-preparation step copies none from the outputs.
 #[test]
 fn the_secondary_patch_is_handed_on_apart() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1166,12 +1165,6 @@ fn the_secondary_patch_is_handed_on_apart() {
         assert!(uploaded.contains(&format!("${{{{ env.GH_AW_TMP }}}}/{file}\n")));
     }
     let checked = step("Check the outputs against the policy");
-    assert!(
-        checked["run"]
-            .as_str()
-            .unwrap()
-            .contains(r#"--stage "$GH_AW_TMP""#)
-    );
     assert!(checked["if"].is_badvalue());
     let staging = step("Put the patch beside the ingested outputs");
     assert!(staging["env"].is_badvalue());

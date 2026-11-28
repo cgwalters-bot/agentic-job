@@ -31,6 +31,12 @@ give publication credentials only to the apply job. See the
 | Validate a hand-back | `collect`, then `check` | `collect` sanitizes requests; `check` verifies the trusted `--collected` file and patch against policy. Apply from the accepted report, trusted requests and `check --stage` files, never directly from agent artifacts. See [the two-part check](safe-outputs.md#the-check-in-two-halves). |
 | Check workflow definitions | `workflows check` | Reports workflow files, jobs and steps that violate the [workflow checks](workflows-check.md). |
 
+For `check --stage DIR`, create a fresh, private directory with no `secondary/`
+or files that check would stage. Require exit 0 and `ok: true` in the report
+before using any staged files. The report records validation, not staging:
+a staging error exits 2 even if the report says `ok: true`. Discard partial
+staging on any error.
+
 | Forge | Publish checked results |
 | --- | --- |
 | GitHub | Use the [apply workflow](workflow.md#running-apply-again). On retries, `applied` skips outputs it can identify as already published. |

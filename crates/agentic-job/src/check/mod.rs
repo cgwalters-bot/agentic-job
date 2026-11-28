@@ -108,7 +108,10 @@ pub struct Args {
     pub run_summary: Option<PathBuf>,
     /// Write an accepted hand-back's patch, its secondary patch (in
     /// `secondary/`) and its test evidence into DIR, for upload: the bytes
-    /// check verified, each a new file
+    /// check verified, each a new file. Use a fresh, existing private
+    /// directory with no `secondary/`. Require exit 0 as well as `ok: true`
+    /// in the report. A staging error exits 2 even if the report says
+    /// `ok: true`, and may leave partial staging; discard it
     #[arg(long, value_name = "DIR")]
     pub stage: Option<PathBuf>,
 }
@@ -3936,26 +3939,15 @@ mod tests {
         }
     }
 
-    /// check.yml uploads what `check --stage` wrote from the bytes check
-    /// verified, and its staging step copies nothing of the outputs: a
-    /// patch swapped or a log removed there after check's read changes
-    /// nothing uploaded, for a hosted policy or one with an external
-    /// receipt, whether or not the workflow's envelope names an external run.
+    /// `check --stage` writes the bytes check verified: a patch swapped or
+    /// a log removed in the outputs after check's read changes nothing
+    /// staged, for a hosted policy or one with an external receipt. The
+    /// real binary's staging is tested in tests/external.rs; this hook
+    /// times the swap between check's read and its use of the bytes.
     #[test]
     fn the_upload_is_staged_from_the_bytes_check_verified() {
         use test_evidence::tests::{manifest, rules};
         const LOG: &str = "test-evidence-2.log";
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let workflow = std::fs::read_to_string(root.join(".github/workflows/check.yml")).unwrap();
-        let doc = &yaml_rust2::YamlLoader::load_from_str(&workflow).unwrap()[0];
-        let script = doc["jobs"]["check"]["steps"]
-            .as_vec()
-            .unwrap()
-            .iter()
-            .find(|step| step["name"].as_str() == Some("Put the patch beside the ingested outputs"))
-            .unwrap()["run"]
-            .as_str()
-            .unwrap();
         let tested = Handback::pull_request()
             .with(
                 test_evidence::TEST_EVIDENCE_FILE,
@@ -4006,88 +3998,66 @@ mod tests {
             ("receipted", tested.clone(), receipted(&tested)),
             ("secondary", both(), secondary_policy()),
         ];
-        for (case, handback, policy) in &cases {
-            for envelope in ["", RUN_ID] {
-                let what = format!("{case}, envelope run {envelope:?}");
-                let dir = tempfile::tempdir().unwrap();
-                let (out, collected) = handback.write(dir.path());
-                if policy.external.is_some() {
-                    let outputs = std::fs::read_to_string(out.join(OUTPUTS_FILE)).unwrap();
-                    let result = crate::collect::collect_text(&outputs, policy).unwrap();
-                    std::fs::write(&collected, serde_json::to_vec(&result).unwrap()).unwrap();
-                }
-                let original = |name: &str| {
-                    let (_, content) = handback
-                        .files
-                        .iter()
-                        .find(|(file, _)| *file == name)
-                        .unwrap();
-                    content.clone()
-                };
-                AFTER_READ.set(Some(Box::new({
-                    let out = out.clone();
-                    move || {
-                        std::fs::write(out.join(PATCH_NAME), patch_of("src/swapped.rs")).unwrap();
-                        std::fs::remove_file(out.join(LOG)).ok();
-                    }
-                })));
-                let public = PublicAddresses::default();
-                let (verdict, contents) =
-                    verdict_of(&out, &collected, policy, None, Some(RUN_ID), None, &public)
-                        .unwrap();
-                assert!(verdict.ok, "{what}: {:?}", verdict.errors);
-                let job = dir.path().join("job");
-                let tmp = dir.path().join("gh-aw");
-                std::fs::create_dir(&job).unwrap();
-                std::fs::create_dir(&tmp).unwrap();
-                stage(&tmp, &verdict, &contents).unwrap();
-                std::fs::write(job.join("policy.json"), serde_json::to_vec(policy).unwrap())
-                    .unwrap();
-                std::fs::write(
-                    tmp.join("report.json"),
-                    serde_json::to_vec(&verdict).unwrap(),
-                )
-                .unwrap();
-                // The step once held the files to the receipt only where
-                // the envelope named an external run; now it reads neither.
-                let output = std::process::Command::new("bash")
-                    .args(["-e", "-c", script])
-                    .env("JOB_DIR", &job)
-                    .env("GH_AW_TMP", &tmp)
-                    .env("RUNNER_TEMP", dir.path())
-                    .env("EXTERNAL_RUN", envelope)
-                    .output()
-                    .unwrap();
-                assert!(output.status.success(), "{what}: {output:?}");
-                let read = |path: &Path| std::fs::read_to_string(path).unwrap();
-                assert_eq!(read(&tmp.join(PATCH_NAME)), original(PATCH_NAME), "{what}");
-                if *case == "secondary" {
-                    let staged = tmp.join(SECONDARY_DIR).join(TOOL_PATCH);
-                    assert_eq!(read(&staged), original(TOOL_PATCH), "{what}");
-                    assert!(!tmp.join(TOOL_PATCH).exists(), "{what}");
-                    assert!(
-                        !tmp.join(test_evidence::TEST_EVIDENCE_FILE).exists(),
-                        "{what}"
-                    );
-                } else {
-                    for name in [test_evidence::TEST_EVIDENCE_FILE, LOG] {
-                        assert_eq!(read(&tmp.join(name)), original(name), "{what}: {name}");
-                    }
-                }
-                // Nothing is written over, and nothing check did not read
-                // is staged.
-                let again = dir.path().join("again");
-                std::fs::create_dir(&again).unwrap();
-                std::fs::write(again.join(PATCH_NAME), "").unwrap();
-                assert!(stage(&again, &verdict, &contents).is_err(), "{what}");
-                let mut unread = contents.clone();
-                unread.remove(PATCH_NAME);
-                let error = stage(&dir.path().join("job"), &verdict, &unread).unwrap_err();
-                assert!(
-                    format!("{error:#}").contains("not read by check"),
-                    "{what}: {error:#}"
-                );
+        for (what, handback, policy) in &cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (out, collected) = handback.write(dir.path());
+            if policy.external.is_some() {
+                let outputs = std::fs::read_to_string(out.join(OUTPUTS_FILE)).unwrap();
+                let result = crate::collect::collect_text(&outputs, policy).unwrap();
+                std::fs::write(&collected, serde_json::to_vec(&result).unwrap()).unwrap();
             }
+            let original = |name: &str| {
+                let (_, content) = handback
+                    .files
+                    .iter()
+                    .find(|(file, _)| *file == name)
+                    .unwrap();
+                content.clone()
+            };
+            AFTER_READ.set(Some(Box::new({
+                let out = out.clone();
+                move || {
+                    std::fs::write(out.join(PATCH_NAME), patch_of("src/swapped.rs")).unwrap();
+                    std::fs::remove_file(out.join(LOG)).ok();
+                }
+            })));
+            let public = PublicAddresses::default();
+            let (verdict, contents) =
+                verdict_of(&out, &collected, policy, None, Some(RUN_ID), None, &public).unwrap();
+            assert!(verdict.ok, "{what}: {:?}", verdict.errors);
+            let tmp = dir.path().join("gh-aw");
+            std::fs::create_dir(&tmp).unwrap();
+            stage(&tmp, &verdict, &contents).unwrap();
+            let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+            assert_eq!(read(&tmp.join(PATCH_NAME)), original(PATCH_NAME), "{what}");
+            if *what == "secondary" {
+                let staged = tmp.join(SECONDARY_DIR).join(TOOL_PATCH);
+                assert_eq!(read(&staged), original(TOOL_PATCH), "{what}");
+                assert!(!tmp.join(TOOL_PATCH).exists(), "{what}");
+                assert!(
+                    !tmp.join(test_evidence::TEST_EVIDENCE_FILE).exists(),
+                    "{what}"
+                );
+            } else {
+                for name in [test_evidence::TEST_EVIDENCE_FILE, LOG] {
+                    assert_eq!(read(&tmp.join(name)), original(name), "{what}: {name}");
+                }
+            }
+            // Nothing is written over, and nothing check did not read is
+            // staged.
+            let again = dir.path().join("again");
+            std::fs::create_dir(&again).unwrap();
+            std::fs::write(again.join(PATCH_NAME), "").unwrap();
+            assert!(stage(&again, &verdict, &contents).is_err(), "{what}");
+            let mut unread = contents.clone();
+            unread.remove(PATCH_NAME);
+            let fresh = dir.path().join("fresh");
+            std::fs::create_dir(&fresh).unwrap();
+            let error = stage(&fresh, &verdict, &unread).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("not read by check"),
+                "{what}: {error:#}"
+            );
         }
         // A log already missing when check reads is refused, so nothing is
         // staged without it.
