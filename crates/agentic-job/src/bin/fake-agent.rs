@@ -426,8 +426,12 @@ fn serve(conn: &mut Conn, mode: &Mode) -> Result<()> {
                     continue;
                 }
                 let http = !matches!(mode, Mode::NoMcp(_));
-                let child_updates = matches!(mode, Mode::Script(first, later) if first.iter().chain(later).any(|step| {
-                    matches!(step, Step::ChildStatus { .. } | Step::ChildUpdate(_))
+                // As native OpenCode 2.x does for a script that delegates,
+                // even through a call rejected before any child starts.
+                let child_updates = matches!(mode, Mode::Script(first, later) if first.iter().chain(later).any(|step| match step {
+                    Step::ChildStatus { .. } | Step::ChildUpdate(_) => true,
+                    Step::Update(update) => update["title"] == "subagent",
+                    _ => false,
                 }));
                 ensure!(
                     !child_updates

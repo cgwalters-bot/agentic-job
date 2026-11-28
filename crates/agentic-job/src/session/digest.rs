@@ -548,11 +548,15 @@ impl Digest {
         // A child that finished before this answer can still have its
         // report processed after it, so either order detaches the turn. A
         // child's first status can also follow the answer: the parent's
-        // `subagent` call says one was started.
+        // `subagent` call says one was started, unless it failed with no
+        // child seen, as a call rejected before launch does.
         if method == "session/prompt"
             && (self.children_seen
                 || (self.child_updates_enabled
-                    && self.calls.iter().any(|call| call.opencode_subagent)))
+                    && self
+                        .calls
+                        .iter()
+                        .any(|call| call.opencode_subagent && call.error != Some(true))))
         {
             self.detached_turn = true;
         }

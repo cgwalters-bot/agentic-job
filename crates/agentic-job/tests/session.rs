@@ -3336,6 +3336,30 @@ fn opencode_subagent_call_detaches_before_any_child_status() {
 }
 
 #[test]
+fn opencode_rejected_subagent_call_does_not_detach() {
+    // Rejected before launch, with no child update; the parent recovers.
+    const SCRIPT: &str = r#"[
+      {"update": {"sessionUpdate": "tool_call", "toolCallId": "one", "title": "subagent",
+        "kind": "think", "status": "pending", "rawInput": {"agent": "nonexistent"}}},
+      {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "one", "status": "failed",
+        "content": [{"type": "content", "content": {"type": "text", "text": "Unknown agent"}}]}},
+      {"execute": {"title": "noop", "command": "echo noop > required"}}
+    ]"#;
+    let r = run(
+        SCRIPT_MODE,
+        Setup {
+            files: &[("script.json", SCRIPT)],
+            timeout_s: 60,
+            max_tasks: Some(2),
+            output: Some("work/required"),
+            ..Setup::default()
+        },
+    );
+    assert_result(&r, 0, "success");
+    assert_eq!(r.result["reminded"], false);
+}
+
+#[test]
 fn opencode_detached_child_does_not_outlive_a_task_run() {
     const SCRIPT: &str = r#"[
       {"execute": {"title": "child process", "command": "sleep 60 >/dev/null 2>&1 </dev/null & echo $! > child-pid"}},
