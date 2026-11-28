@@ -137,8 +137,13 @@ create_pull_request = { max = 1 }
         .chain(std::env::split_paths(&path)),
     )
     .unwrap();
-    for id in ["admit", "produce", "verify"] {
-        let output = Command::new("bash")
+    let run = |id: &str, retain: Option<&Path>| {
+        let mut command = Command::new("bash");
+        command.env_remove("AGENT_RETAIN_DIR");
+        if let Some(retain) = retain {
+            command.env("AGENT_RETAIN_DIR", retain);
+        }
+        command
             .args([
                 "-eo",
                 "pipefail",
@@ -158,15 +163,69 @@ create_pull_request = { max = 1 }
             .env("DEFAULT_BRANCH", "main")
             .env("FORGEJO_REF", "refs/heads/main")
             .output()
-            .unwrap();
-        assert_success(id, &output);
+            .unwrap()
+    };
+    for id in ["admit", "produce"] {
+        assert_success(id, &run(id, None));
     }
+    let verified = run("verify", None);
+    assert_success("verify", &verified);
     let checked = temp.path().join("checked");
     let report: Value =
         serde_json::from_slice(&std::fs::read(checked.join("report.json")).unwrap()).unwrap();
     assert_eq!(report["ok"], true, "{report}");
     assert_eq!(report["items"][0]["draft"], true, "{report}");
     assert!(checked.join("aw-agent-run-451.patch").is_file());
+
+    // Retention is off unless the runner names a directory.
+    let retain = temp.path().join("retain");
+    let unset = run("retain", None);
+    assert_success("retain unset", &unset);
+    assert!(unset.stdout.is_empty(), "{unset:?}");
+    std::fs::create_dir(&retain).unwrap();
+    for bad in [Path::new("retain"), &temp.path().join("missing")] {
+        let refused = run("retain", Some(bad));
+        assert!(!refused.status.success(), "{bad:?}: {refused:?}");
+    }
+    assert_success("retain", &run("retain", Some(&retain)));
+    let retained = retain.join("run-451");
+    let mut names: Vec<_> = std::fs::read_dir(&retained)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["aw-agent-run-451.patch", "report.json"]);
+    for name in &names {
+        assert_eq!(
+            std::fs::read(retained.join(name)).unwrap(),
+            std::fs::read(checked.join(name)).unwrap(),
+            "{name}"
+        );
+    }
+    // The retained patch is the one whose digest check logged.
+    let digest: String = ring::digest::digest(
+        &ring::digest::SHA256,
+        &std::fs::read(retained.join("aw-agent-run-451.patch")).unwrap(),
+    )
+    .as_ref()
+    .iter()
+    .map(|b| format!("{b:02x}"))
+    .collect();
+    let log = String::from_utf8_lossy(&verified.stdout);
+    assert!(
+        log.lines()
+            .any(|line| line == format!("- patch `aw-agent-run-451.patch` digest: sha256:{digest}")),
+        "{log}"
+    );
+    // A later run with the same ID never overwrites what was kept.
+    std::fs::write(retained.join("report.json"), "kept").unwrap();
+    let refused = run("retain", Some(&retain));
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(
+        std::fs::read_to_string(retained.join("report.json")).unwrap(),
+        "kept"
+    );
+    assert_eq!(std::fs::read_dir(&retain).unwrap().count(), 1);
 }
 
 /// One user's way in to the API.

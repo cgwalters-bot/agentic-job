@@ -91,7 +91,7 @@ staged patch is written from the bytes check verified.
 | --- | --- |
 | GitHub | The reusable check workflow's artifact, named `checked-outputs` by default. |
 | GitLab | The check job's `artifacts: paths` includes `checked/` in the [GitLab example](gitlab.md#minimal-deterministic-pipeline). |
-| Forgejo | The [scripted trial](quickstart.md#forgejo) records log evidence only; it does not upload an artifact. |
+| Forgejo | The [scripted trial](quickstart.md#forgejo) uploads no artifact; a runner operator can [retain](dispatch.md#retained-forgejo-evidence) the checked files on the runner. |
 
 Where artifacts are unavailable, use the check log. Its summary identifies
 accepted patches by name, size and SHA-256 of the checked bytes; it does not

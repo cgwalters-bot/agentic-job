@@ -123,3 +123,33 @@ jobs:
           agentic-job collect --policy "$checked/policy.json" --outputs "$handback" --collected "$RUNNER_TEMP/collected.json"
           agentic-job check --policy "$checked/policy.json" --outputs "$handback" --collected "$RUNNER_TEMP/collected.json" \
             --report "$checked/report.json" --run-id "$FORGEJO_RUN_ID" --stage "$checked"
+      # Runner files disappear at teardown, and an upload action would run
+      # with the job's write token. AGENT_RETAIN_DIR, when the runner's
+      # `runner.envs` sets it, names a directory the runner operator keeps;
+      # the job copies only the checked report and staged patch there.
+      - name: Retain the checked report and patch
+        id: retain
+        shell: bash
+        run: |
+          [[ -n "${AGENT_RETAIN_DIR:-}" ]] || exit 0
+          checked="$RUNNER_TEMP/checked"
+          patch="aw-agent-run-$FORGEJO_RUN_ID.patch"
+          if [[ "$AGENT_RETAIN_DIR" != /* || ! -d "$AGENT_RETAIN_DIR" ]]; then
+            echo '::error::AGENT_RETAIN_DIR must name an existing absolute directory'
+            exit 1
+          fi
+          [[ "$FORGEJO_RUN_ID" =~ ^[0-9]+$ ]]
+          # A new directory per run, never overwriting what an earlier run
+          # kept, and renamed into place only once complete.
+          retained="$AGENT_RETAIN_DIR/run-$FORGEJO_RUN_ID"
+          if [[ -e "$retained" ]]; then
+            echo "::error::$retained already exists; a re-run keeps the first run's evidence"
+            exit 1
+          fi
+          partial=$(mktemp -d -- "$AGENT_RETAIN_DIR/.run-$FORGEJO_RUN_ID.XXXXXX")
+          for file in report.json "$patch"; do
+            cp -- "$checked/$file" "$partial/"
+            cmp -- "$checked/$file" "$partial/$file"
+          done
+          mv -T -- "$partial" "$retained"
+          echo "Retained the checked report and patch in $retained"

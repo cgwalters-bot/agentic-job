@@ -224,7 +224,8 @@ substitute a provider key; GitLab has no supported inference registration path.
    `task`, `item` and `pool` (for example `say hello`, `1` and `trial`). Check
    should admit one draft request and patch. Read the check step's log for
    the verdict, request type, and patch size and SHA-256. The report and
-   checked patch stay in the runner's temporary directory; no artifact is uploaded.
+   checked patch stay in the runner's temporary directory unless the runner
+   [retains them](dispatch.md#retained-forgejo-evidence); no artifact is uploaded.
 
 A trial on an Actions runner over HTTPS remains unverified. The trial does not
 publish or run a model. A [fixture](../crates/agentic-job/tests/forgejo.rs) tests

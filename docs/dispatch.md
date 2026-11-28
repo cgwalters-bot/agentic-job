@@ -248,6 +248,36 @@ file on the job's `PATH` when preparing the image. The workflow uses that
 binary without downloading a replacement. The image also needs Bash, Git
 and `jq`; install `jq` from the image's package repository if it is missing.
 
+#### Retained Forgejo evidence
+
+Runner files disappear when the job ends, and an upload action would run
+with Forgejo's automatic token, which can write to the dispatch repository.
+The trial therefore keeps evidence only where the runner operator says:
+set `AGENT_RETAIN_DIR` under `runner.envs` to an absolute directory the job
+can write to and that outlives it, such as a host directory mounted into
+job containers with `container.options` (an `emptyDir` does not outlive
+the pod). Unset, nothing is retained. Only after a successful check, the
+job creates `run-RUNID` there holding only `report.json` and the staged
+`aw-agent-run-RUNID.patch`, byte for byte; the patch's SHA-256 matches
+the one the check step logged. It refuses an existing `run-RUNID`, so a
+re-run of the same run fails that step and keeps the first run's evidence.
+
+Every job on the runner can read and change the directory, so retained
+files are only as trustworthy as those jobs: use a runner dedicated to the
+trial, keep the directory from other users on the host, and compare a
+retained patch's SHA-256 with the check log before relying on it.
+
+This configuration is untested; the runner may also need the host path
+in `container.valid_volumes`:
+
+```yaml
+runner:
+  envs:
+    AGENT_RETAIN_DIR: /retained
+container:
+  options: "-v /srv/agentic-job/retained:/retained"
+```
+
 ## Bounds the runner pins
 
 The bounds limit what a run may ask for, so a job must not be able to
