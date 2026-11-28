@@ -48,11 +48,13 @@ git grep -n -E 'secrets\.|vars\.' -- .github
 ### Dependencies that stay behind
 
 Pinned external actions (the secure-host forwarder, hardening and network
-wrappers, the Renovate preset) and the release checker that validates the
-forwarder's image pin keep their old owner until those maintainers publish a
-reviewed pin for the new image namespace. Then update the forwarder pin, its
-compatibility test in `tests/workflows.rs` and the release checker together,
-without weakening the checker. Sandboxes and secondary targets that CI checks
+wrappers, the Renovate preset) keep their old owner until those maintainers
+publish a reviewed pin for the new image namespace. Then update the forwarder
+pin and its compatibility test in `tests/workflows.rs` together. The release
+checker takes the upstream repository from that pin and the image name from
+the release workflow's owner, so it follows without a code change; until
+the pin moves, its opt-in `forwarder-image` job fails naming the old image.
+Sandboxes and secondary targets that CI checks
 out must stay readable from the new owner, and writable where a test publishes
 to them; otherwise replace them with approved fixtures or disable that test.
 

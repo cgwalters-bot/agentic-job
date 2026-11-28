@@ -2765,6 +2765,9 @@ the default branch forwarder against the newest numeric `vMAJOR.MINOR.PATCH`
 tag, not the unreleased workspace version, and fails naming both tags.
 Locally, with all tags fetched, run
 `git tag --list 'v*' | cargo run --quiet --locked -p agentic-job --bin release-check -- --forwarder-image`.
+The upstream repository is the one the forwarder's `OWNER/REPO/secure-host`
+pin names, and the image defaults to `ghcr.io/OWNER/secure-host` with that
+OWNER; append the image name the `image` job pushed when it differs.
 The check has read-only permissions, fetches only the pinned upstream
 `Containerfile.pin` (30 seconds, at most 1 MiB, no redirects), and runs no
 image or upstream code. It does not change publication order or repair

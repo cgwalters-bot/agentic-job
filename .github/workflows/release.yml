@@ -117,6 +117,8 @@ jobs:
       contents: read
     runs-on: ubuntu-26.04
     timeout-minutes: 10
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/secure-host
     steps:
       # Read main, not an artifact; do not run the image being diagnosed.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,7 +127,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Compare the forwarder image with the newest release tag
-        run: git tag --list 'v*' | cargo run --quiet --locked -p agentic-job --bin release-check -- --forwarder-image
+        run: git tag --list 'v*' | cargo run --quiet --locked -p agentic-job --bin release-check -- --forwarder-image "$IMAGE"
   # The only job with a write token, and it builds nothing: it publishes
   # the files the build job made.
   publish:
