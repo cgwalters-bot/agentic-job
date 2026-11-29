@@ -491,7 +491,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: docker build --tag job-container job-container
+      - run: docker build --file job-container/Containerfile --tag job-container job-container
       - name: The audit refuses each privileged file it must
         run: |
           docker run --rm --user 0 job-container sh /usr/local/libexec/job-container-audit.sh

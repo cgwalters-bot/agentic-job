@@ -7491,6 +7491,12 @@ fn job_container_probes_run_in_the_image_and_publish_nothing() {
     assert!(job["permissions"].is_badvalue());
     assert!(job["environment"].is_badvalue());
     let steps = job["steps"].as_vec().unwrap();
+    // docker build reads only a Dockerfile unless it is told otherwise.
+    assert!(steps.iter().any(|step| {
+        step["run"]
+            .as_str()
+            .is_some_and(|run| run.starts_with("docker build --file job-container/Containerfile "))
+    }));
     let start = steps
         .iter()
         .position(|step| step["name"].as_str() == Some("Start the image as a job container"))
