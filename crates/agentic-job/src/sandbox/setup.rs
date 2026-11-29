@@ -373,8 +373,8 @@ mod tests {
     #[test]
     fn prepare_failure_annotation_names_the_stage_and_a_fixed_cause() {
         let apt = anyhow::anyhow!(
-            "packages: apt download deadline exceeded (45s) while downloading or waiting on a mirror \
-             (see apt output above); not retrying"
+            "packages: apt download deadline exceeded (600s, then up to 5s to stop apt); see apt \
+             output above for what it was doing; not retrying"
         );
         let other = anyhow::anyhow!("https://user:token@mirror.example/x failed")
             .context("writing /home/runner/work/_temp/secure-host/config.toml");

@@ -395,9 +395,16 @@ const INSTALL_ATTEMPTS: u32 = 4;
 
 const INSTALL_PAUSE: Duration = Duration::from_secs(20);
 
-/// One budget for apt's downloads and index refresh, including DNS waits.
-/// Leave five seconds for timeout's forced cleanup, below one minute total.
-const APT_DOWNLOAD_SECONDS: u64 = 45;
+/// One budget for apt's downloads and index refresh, DNS waits included:
+/// about 90 MB of toolchain at 150 kB/s. A 45-second one failed every run
+/// while the main archive was slow but still sending (tracker#1769). Once
+/// the `apt` stage has run, a stalled connection fails sooner, on the
+/// transport timeout it configures ([`crate::apt::NETWORK_CONFIG`]).
+const APT_DOWNLOAD_SECONDS: u64 = 600;
+
+/// What timeout gives a command that ignores TERM, past the budget, before
+/// it kills it.
+const APT_KILL_AFTER_SECONDS: u64 = 5;
 
 /// What apt's bounded acquisition fails with when its deadline passes, in
 /// its error and its failure annotation.
@@ -1412,16 +1419,24 @@ fn plain_deb_name(package: &str) -> bool {
 }
 
 /// Bound acquisition, not dpkg: killing an install could leave half-configured
-/// packages. Both commands share a deadline, so a DNS failure cannot multiply
+/// packages. Both commands share a deadline, so a slow mirror cannot multiply
 /// the wait by the number of packages, mirrors or outer retries.
 fn download_apt_packages(download: &Command, refresh: &Command) -> Result<()> {
+    download_apt_packages_within(download, refresh, Duration::from_secs(APT_DOWNLOAD_SECONDS))
+}
+
+fn download_apt_packages_within(
+    download: &Command,
+    refresh: &Command,
+    budget: Duration,
+) -> Result<()> {
     let started = Instant::now();
-    let budget = Duration::from_secs(APT_DOWNLOAD_SECONDS);
     for (command, is_download) in [(download, true), (refresh, false), (download, true)] {
         let remaining = budget.saturating_sub(started.elapsed());
-        ensure!(!remaining.is_zero(), "{}", apt_deadline_exceeded());
+        ensure!(!remaining.is_zero(), "{}", apt_deadline_exceeded(budget));
         let status = Command::new("timeout")
-            .args(["--kill-after=5", &remaining.as_secs_f64().to_string()])
+            .arg(format!("--kill-after={APT_KILL_AFTER_SECONDS}"))
+            .arg(remaining.as_secs_f64().to_string())
             .arg(command.get_program())
             .args(command.get_args())
             .envs(
@@ -1434,7 +1449,7 @@ fn download_apt_packages(download: &Command, refresh: &Command) -> Result<()> {
         ensure!(
             started.elapsed() < budget && !matches!(status.code(), Some(124 | 137)),
             "{}",
-            apt_deadline_exceeded()
+            apt_deadline_exceeded(budget)
         );
         if is_download && status.success() {
             return Ok(());
@@ -1445,11 +1460,13 @@ fn download_apt_packages(download: &Command, refresh: &Command) -> Result<()> {
     )
 }
 
-/// The deadline names no cause: apt may have been downloading all along,
-/// slowly, as well as waiting on a name or a connection.
-fn apt_deadline_exceeded() -> String {
+/// The deadline names no cause: apt may have been downloading slowly,
+/// processing indexes or running a hook as well as waiting on a name or a
+/// connection.
+fn apt_deadline_exceeded(budget: Duration) -> String {
     format!(
-        "packages: {APT_DEADLINE_EXCEEDED} ({APT_DOWNLOAD_SECONDS}s) while downloading or waiting on a mirror (see apt output above); not retrying"
+        "packages: {APT_DEADLINE_EXCEEDED} ({}s, then up to {APT_KILL_AFTER_SECONDS}s to stop apt); see apt output above for what it was doing; not retrying",
+        budget.as_secs()
     )
 }
 
@@ -2018,7 +2035,11 @@ mod tests {
         ]);
         download.arg(dir.path().join("package.deb"));
         let started = Instant::now();
-        let error = download_apt_packages(&download, &Command::new("true")).unwrap_err();
+        // A resolver that hangs instead of failing waits out this budget,
+        // not production's.
+        let error =
+            download_apt_packages_within(&download, &Command::new("true"), Duration::from_secs(45))
+                .unwrap_err();
         eprintln!(
             "Real apt DNS failure: {error}; stopped after {:.3?}",
             started.elapsed()
@@ -2027,19 +2048,48 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(55));
     }
 
-    /// Exercise the production deadline with a DNS-failing acquisition method
-    /// that stays stuck and ignores TERM. Never run dpkg or change the host.
+    /// A shell command running SCRIPT with ARGS as `$1`...
+    fn sh(script: &str, args: &[&Path]) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script, "sh"]).args(args);
+        command
+    }
+
+    /// Exercise the deadline, shortened, with a DNS-failing acquisition
+    /// method that stays stuck and ignores TERM. Never run dpkg or change
+    /// the host.
     #[test]
-    fn apt_download_dns_failure_harness_stops_within_a_minute() {
-        let mut download = Command::new("sh");
-        download.args(["-c", "trap '' TERM; printf \"Temporary failure resolving 'mirror.invalid' (harness)\\n\" >&2; exec sleep 120"]);
+    fn apt_download_dns_failure_harness_stops_at_the_deadline() {
+        let download = sh(
+            "trap '' TERM; printf \"Temporary failure resolving 'mirror.invalid' (harness)\\n\" >&2; exec sleep 120",
+            &[],
+        );
         let refresh = Command::new("false");
+        let budget = Duration::from_secs(2);
         let started = Instant::now();
-        let error = download_apt_packages(&download, &refresh).unwrap_err();
+        let error = download_apt_packages_within(&download, &refresh, budget).unwrap_err();
         let elapsed = started.elapsed();
         eprintln!("DNS failure harness: {error}; stopped after {elapsed:.3?}");
-        assert!(error.to_string().contains("apt download deadline exceeded"));
-        assert!(elapsed < Duration::from_secs(55), "{elapsed:?}");
+        assert!(error.to_string().contains(APT_DEADLINE_EXCEEDED), "{error}");
+        assert!(
+            elapsed < budget + Duration::from_secs(APT_KILL_AFTER_SECONDS + 3),
+            "{elapsed:?}"
+        );
+    }
+
+    /// Only the deadline stops a step that works for a while without
+    /// writing where apt usually does, as a download to a relocated cache or
+    /// a refresh running a slow hook would.
+    #[test]
+    fn apt_download_quiet_steps_run_to_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempted = dir.path().join("attempted");
+        let download = sh(
+            "sleep 2; if test -e \"$1\"; then exit 0; fi; touch \"$1\"; exit 100",
+            &[&attempted],
+        );
+        let refresh = sh("sleep 2", &[]);
+        download_apt_packages_within(&download, &refresh, Duration::from_secs(30)).unwrap();
     }
 
     #[test]

@@ -122,7 +122,7 @@ The forwarder gets these changes only with the next pinned image:
 | --- | --- |
 | CentOS Stream 10 admitted | Uses `rhel-cloud.toml`, which also stops cockpit, sssd-kcm, gssproxy and sshd |
 | Core dumps discarded under `host.deny-runner-reads` | Stops a step forcing a dump of another runner process to read its memory ([#1618](https://github.com/cgwalters-forge/agentic-job/issues/1618)). Every job on the host loses its core dumps; set `host.deny-runner-reads = false` if you need them |
-| Ubuntu package downloads share a 45-second deadline | The failure names the stage that timed out |
+| Ubuntu package downloads share a 10-minute deadline, then up to 5 seconds to stop apt | After the `apt` stage, a stalled connection still fails sooner on apt's own timeout; the failure names the stage that timed out |
 
 ## On a host without a GitHub Actions runner
 
