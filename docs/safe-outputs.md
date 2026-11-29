@@ -92,8 +92,9 @@ run action's `outcome` output is `publish` for any other exit state of `run`'s
 own, `stop` for exit 5, and empty when `run` started and did not decide, as when
 a signal or the step's timeout killed it. Every shipped job that publishes
 something of the run (check, apply and its conclusion, review submission and
-status) requires `publish`, so an empty outcome fails closed and posts no failure
-status either. Nothing after `run` looks for a marker. Direct CLI callers must
+status) requires `publish`, so an undecided run fails closed and posts no failure
+status either. Apply and its conclusion read an agent job of a caller's own that
+passes no `outcome` by its exit state, as the run action does. Nothing after `run` looks for a marker. Direct CLI callers must
 likewise gate collection, check and apply on `run`'s exit state.
 
 This is **not** private runner mode or a confidentiality boundary against code

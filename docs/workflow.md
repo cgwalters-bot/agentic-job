@@ -427,9 +427,13 @@ checked and applied is what that call decided. The agent job passes
 `prepare` only the policy call's two upload IDs, and check and apply
 take nothing from it but its proposals' upload ID and digest, its
 result, its exit state and its `outcome`. Apply and its conclusion publish
-nothing of an agent job that ran unless its `outcome` is `publish`, so an
-agent job of your own must pass the run action's on as below
-([security-sensitive stop](safe-outputs.md#security-sensitive-stop)). Its actions come from the commit of the policy call, by
+nothing of an agent job that ran unless its `outcome` is `publish`; an
+agent job of your own should pass the run action's on as below, and gate
+its own public steps on it
+([security-sensitive stop](safe-outputs.md#security-sensitive-stop)). One
+that passes no `outcome`, as written before it, is read by its exit state
+as the run action reads it, so a stop (5) or a run a signal ended
+publishes nothing there either. Its actions come from the commit of the policy call, by
 the call's `source-repository` and `source-sha` outputs, so that one
 pin covers the binary, the actions and the three workflows: name all
 three by the same commit. Check and apply refuse, as their first step,

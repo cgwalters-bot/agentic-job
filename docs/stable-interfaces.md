@@ -144,9 +144,10 @@ A scheduler can match that prefix to tell a run that never started.
 `exit` 5 is a [security-sensitive stop](safe-outputs.md#security-sensitive-stop):
 do not publish the handback or retry automatically. The run action and
 `agentic-job.yml` output `outcome`, `publish` or `stop`, empty when unknown;
-publish nothing of a run unless it is `publish`. `apply.yml` requires it of an
-agent job that ran, so an agent job of a caller's own must pass it on, as the
-[composition example](workflow.md#the-pieces-and-an-agent-job-of-your-own) does.
+publish nothing of a run unless it is `publish`. An agent job of a caller's own
+should pass it on, as the
+[composition example](workflow.md#the-pieces-and-an-agent-job-of-your-own) does;
+`apply.yml` reads a job that passes none by its `exit`, as the run action does.
 This is not private execution and adds no workflow input or publication
 destination.
 

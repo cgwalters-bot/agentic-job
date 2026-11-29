@@ -134,6 +134,29 @@ fn public_jobs_require_a_publish_outcome() {
             "{written:?} {step}"
         );
     }
+    // apply.yml reads a missing outcome from the exit state by the run
+    // action's own list, in both of its gates, so the two cannot drift apart.
+    let action = workflow("run/action.yml");
+    let published = Regex::new(r"(?m)^\s*([\d |]+)\) outcome=publish ;;$")
+        .unwrap()
+        .captures(&action)
+        .expect("the run action's publishing exit states")[1]
+        .split('|')
+        .map(|state| state.trim().to_owned())
+        .collect::<Vec<_>>();
+    let listed = format!(
+        "contains(fromJSON('[{}]'), format('{{0}}', fromJSON(inputs.agent).outputs.exit))",
+        published
+            .iter()
+            .map(|state| format!("\"{state}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert_eq!(
+        workflow("apply.yml").matches(&listed).count(),
+        2,
+        "{listed}"
+    );
     // Each gate with every other condition met, the exceptions that do not
     // come from the agent's run named; apply.yml's inputs and functions are
     // rewritten into the evaluator's paths.
@@ -143,12 +166,16 @@ fn public_jobs_require_a_publish_outcome() {
         (r"fromJSON\(inputs\.(agent|check)\)", "needs.$1"),
         (r"fromJSON\(inputs\.policy\)|\binputs", "policy"),
         (r"format\('\{0\}', ([\w.-]+)\)", "$1"),
+        // The run action's own exit states, for a job without `outcome`.
+        (
+            r#"contains\(fromJSON\('\["0", "1", "2", "3", "4", "124"\]'\), [\w.-]+\)"#,
+            "decided",
+        ),
         (r"contains\(fromJSON\('[^']*'\), [\w.-]+\)", "listed"),
     ];
     let ready = [
         ("needs.policy.result", "success"),
         ("needs.agent.outputs.safe-outputs-artifact-id", "1"),
-        ("needs.agent.outputs.exit", "0"),
         ("vars.AGENT_REAL_REVIEWS", "true"),
         ("needs.policy.outputs.review-head", "abc"),
         ("needs.policy.outputs.binary-artifact-id", "1"),
@@ -160,19 +187,28 @@ fn public_jobs_require_a_publish_outcome() {
         ("policy.notified", "true"),
     ];
     let proposals: &[&str] = &["policy.proposals-artifact", "policy.external-run-id"];
-    for (file, job, without_agent, exceptions) in [
+    // `forwarded` is false for apply.yml, whose callers' own agent jobs may
+    // predate `outcome`: there a missing one is read from the exit state.
+    for (file, job, without_agent, forwarded, exceptions) in [
         (
             "agentic-job.yml",
             "check",
             false,
+            true,
             &["policy.proposals-artifact"][..],
         ),
-        ("example-compose.yml", "check", false, &[]),
-        ("review.yml", "check", false, &[]),
-        ("review.yml", "submit", false, &["needs.carry.outputs.from"]),
-        ("review.yml", "status", true, &[]),
-        ("apply.yml", "apply", false, proposals),
-        ("apply.yml", "conclude", true, proposals),
+        ("example-compose.yml", "check", false, true, &[]),
+        ("review.yml", "check", false, true, &[]),
+        (
+            "review.yml",
+            "submit",
+            false,
+            true,
+            &["needs.carry.outputs.from"],
+        ),
+        ("review.yml", "status", true, true, &[]),
+        ("apply.yml", "apply", false, false, proposals),
+        ("apply.yml", "conclude", true, false, proposals),
     ] {
         let mut gate = expression(&definition(file)["jobs"][job]["if"]).to_owned();
         for (pattern, with) in rewrites {
@@ -181,14 +217,23 @@ fn public_jobs_require_a_publish_outcome() {
                 .replace_all(&gate, with)
                 .into_owned();
         }
-        // The agent job's result and outcome, and whether it runs.
-        for (result, outcome, runs) in [
-            ("success", Some("publish"), true),
-            ("failure", Some("publish"), true),
-            ("failure", Some("stop"), false),
-            ("failure", Some(""), false),
-            ("success", None, false),
-            ("skipped", None, without_agent),
+        // The agent job's result, exit state and outcome as the run action
+        // writes them together, and whether it runs.
+        for (result, exit, outcome, runs) in [
+            ("success", Some("0"), Some("publish"), true),
+            ("failure", Some("0"), Some("publish"), true),
+            ("failure", Some("5"), Some("stop"), false),
+            ("failure", Some("137"), Some(""), false),
+            ("failure", None, Some(""), false),
+            // An agent job that forwards no outcome, which GitHub does not
+            // tell from an empty one: the run action never writes that
+            // beside one of its own exit states.
+            ("success", Some("0"), None, !forwarded),
+            ("success", Some("0"), Some(""), !forwarded),
+            ("failure", Some("5"), None, false),
+            ("failure", Some("137"), None, false),
+            ("failure", None, None, false),
+            ("skipped", None, None, without_agent),
         ] {
             for exception in [None].into_iter().chain(exceptions.iter().map(Some)) {
                 let mut context: Vec<_> = ready
@@ -196,6 +241,13 @@ fn public_jobs_require_a_publish_outcome() {
                     .map(|(path, value)| (*path, Expr::text(value)))
                     .collect();
                 context.push(("needs.agent.result", Expr::text(result)));
+                context.push((
+                    "decided",
+                    Expr::Bool(exit.is_some_and(|exit| published.iter().any(|s| s == exit))),
+                ));
+                if let Some(exit) = exit {
+                    context.push(("needs.agent.outputs.exit", Expr::text(exit)));
+                }
                 if let Some(outcome) = outcome {
                     context.push(("needs.agent.outputs.outcome", Expr::text(outcome)));
                 }
@@ -205,7 +257,7 @@ fn public_jobs_require_a_publish_outcome() {
                 assert_eq!(
                     evaluate(&gate, &context).truthy(),
                     runs || exception.is_some(),
-                    "{file} {job}: {result} {outcome:?} {exception:?}: {gate}"
+                    "{file} {job}: {result} {exit:?} {outcome:?} {exception:?}: {gate}"
                 );
             }
         }
@@ -2725,6 +2777,10 @@ fn apply_requires_more_than_a_checked_timeout_handback() {
         .replace("fromJSON(inputs.check)", "check")
         .replace("fromJSON(inputs.policy)", "policy")
         .replace("fromJSON(inputs.agent).outputs.outcome", "agent.outcome")
+        .replace(
+            "contains(fromJSON('[\"0\", \"1\", \"2\", \"3\", \"4\", \"124\"]'), format('{0}', fromJSON(inputs.agent).outputs.exit))",
+            "agent.decided",
+        )
         .replace(
             "format('{0}', fromJSON(inputs.agent).outputs.exit)",
             "agent.exit",
