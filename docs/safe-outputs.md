@@ -58,6 +58,19 @@ For a fixed comment target:
 Over 1 MiB or 1,000 nonblank request lines refuses the whole hand-back, patch
 included. `[commit] format = true` opts into Rust formatting without adding paths.
 
+Write the commit message in `commit_message` on a `create_pull_request`
+request: a subject, then an optional body after a blank line. `run` consumes
+it; it is not sent to gh-aw. A push's `message` is its commit message, less a
+trailing checkpoint. Without one, the commit is the first line of the title
+(or of the outcome summary) plus configured trailers. A pull request description
+carries run links and review notes that do not belong in history, so capture
+and `check` refuse a new pull request's commit body that copies its description
+or holds a Markdown heading. The forge acts on a closing reference such as
+`Fixes #1` in a merged commit, past the limit sanitizing puts on the
+description, so capture refuses any in `commit_message`, and `check` holds a
+new pull request's commit body to the description's limit. Give `check --config FILE` the trusted run config
+when the producer appends trailers, so that they are not taken for authored prose.
+
 ## Without an agent
 
 Pass `proposals-artifact` to skip the agent but keep check and apply. Supply

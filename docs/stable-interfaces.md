@@ -225,7 +225,7 @@ An agent leaves these under its home directory for `run` to collect
 
 | File | Contents |
 | --- | --- |
-| `out/safe-outputs.jsonl` | The requests above: at most 1 MiB and 1000 nonblank lines. A file over a limit is refused whole. |
+| `out/safe-outputs.jsonl` | The requests above: at most 1 MiB and 1000 nonblank lines. A file over a limit is refused whole. A `create_pull_request` request can include `commit_message` (a subject and optional body), which `run` consumes; without it the commit is a subject only, plus configured trailers. |
 | `out/outcome.json` | At most 64 KiB: `summary`, `tests` (each with `command`, `exit_code` and `duration_s`), `stopped_early` (null or why), and, where the bounds' `ready_when_complete` asks for one, `checkpoint` (`complete`, `done`, `left`, `next`). An open checkpoint keeps the work a draft ([ready or draft](safe-outputs.md#ready-or-draft)). |
 | `out/replacement.json` | Optional: a series of commits that replaces a pull request's branch ([replacing the complete series](safe-outputs.md#replacing-the-complete-series)). |
 | `out/test-evidence.json` and `out/test-evidence-N.log` | Only where the bounds have `[github.test_evidence]`: schema `agentic-job/test-evidence/v1` ([repeated test evidence](safe-outputs.md#repeated-test-evidence)). |

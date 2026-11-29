@@ -47,7 +47,7 @@ pub fn js_trim(s: &str) -> &str {
 const MAX_LINES: usize = 65_000;
 
 /// How many closing references (`fixes #1`) are left as they are.
-const MAX_BOT_TRIGGER_REFERENCES: usize = 10;
+pub const MAX_BOT_TRIGGER_REFERENCES: usize = 10;
 
 /// The longest run of backticks a code span around a neutralized mention
 /// or reference may need before `<code>` is used instead.

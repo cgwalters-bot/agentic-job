@@ -406,6 +406,8 @@ fn check_stages_a_receipted_patch_and_log_or_refuses() {
     let script = step["run"].as_str().unwrap();
     std::fs::copy(BIN, dir.join("agentic-job")).unwrap();
     std::fs::write(dir.join("public-base.json"), r#"{"patches":{}}"#).unwrap();
+    // The policy upload carries the run's configuration too.
+    std::fs::write(dir.join("config.toml"), "").unwrap();
     let raw = dir.join("safe-outputs");
     std::fs::rename(dir.join("raw"), &raw).unwrap();
     for external_run in ["", "7"] {
