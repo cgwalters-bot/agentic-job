@@ -302,6 +302,25 @@ pub fn redirections_to(
             push.target
         ));
     }
+    // The bounds' `[provenance] footer` is the caller's attribution
+    // policy, which apply writes last under every body it publishes. On
+    // GitHub a type `native_handlers` does not route is gh-aw's handler's,
+    // which writes its own footer, so its body would publish without the
+    // policy's: refuse it here rather than publish text the policy does
+    // not allow. A request that publishes no body stays allowed.
+    if policy.provenance_footer.is_some()
+        && policy.forge == Forge::Github
+        && !policy.native_handlers.iter().any(|routed| routed == output)
+        && item
+            .get("body")
+            .and_then(Value::as_str)
+            .is_some_and(|body| !body.is_empty())
+    {
+        problems.push(format!(
+            "a {output} with a body, which native_handlers leaves to gh-aw's handler: it does \
+             not write the policy's provenance footer"
+        ));
+    }
     if output == "add_comment"
         && let Some((_, target)) = comment
     {

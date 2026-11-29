@@ -161,8 +161,9 @@ All three files are TOML.
 
 The bounds file has these top-level keys: `hosts`, `allow_http`, `repos`,
 `bases`, `private`, `max_outputs`, `max_patch_bytes`, `max_patch_files`,
-`protected`, `commit_author`, `native_handlers` and `dedupe`, the table
-`[unprotected_files]`, and exactly one forge section: `[github]`, `[gitlab]`
+`protected`, `commit_author`, `native_handlers` and `dedupe`, the tables
+`[unprotected_files]` and
+[`[provenance]`](safe-outputs.md#provenance-footer), and exactly one forge section: `[github]`, `[gitlab]`
 or `[forgejo]`, each with its `outputs.TYPE` tables.
 
 Repository names are `owner/name` on GitHub and Forgejo. On GitLab they may

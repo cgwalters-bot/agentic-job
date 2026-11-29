@@ -162,6 +162,28 @@ policy refuses `group/bot/project`; `bot/project` can be eligible.
 Issues and PRs share numbers. Give [apply](interface.md#commands) `FORGEJO_TOKEN`.
 For PRs, set `push_repo` in bounds and pass the same fork as `--push-repo`.
 
+### Provenance footer
+
+Apply ends every body it publishes with a line linking the run. A caller whose
+attribution policy needs other text sets the top-level bounds key below;
+`{run_url}` becomes the run's link:
+
+```toml
+[provenance]
+footer = "> Written by an LLM operated by Example Org on [this run]({run_url}); not yet reviewed."
+```
+
+The footer then replaces that line where apply writes it, before a trailing
+trailer block as the default line is. On GitHub it replaces gh-aw's line under
+what native handlers publish, without the triggering item and history link.
+`check` refuses a request with a non-empty `body` that gh-aw's handlers would
+publish without the footer, so route every type that carries a body through
+`native_handlers`; an `update_issue` or `update_pull_request` may change only
+other fields. The footer must be at most 500 characters, without control
+characters other than newlines, a line starting with `/` or apply's applied
+marker. Two bounds files naming different footers are refused. Keep it short:
+check's size reserve is sized for gh-aw's line.
+
 ### Caller-bound publisher roles
 
 To prevent an operation borrowing a stronger credential, opt in with

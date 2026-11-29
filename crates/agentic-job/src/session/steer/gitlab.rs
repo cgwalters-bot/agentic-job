@@ -867,7 +867,7 @@ mod tests {
         let run = "https://ci.example/g/p/-/pipelines/1";
         let quoted = format!(
             "{}\n\nPlease stop before changing files.",
-            crate::apply::with_footer("Summary.", "agentic-job", run)
+            crate::apply::with_footer("Summary.", None, "agentic-job", run)
         );
         let with = |id: u64, field: &str, value: Option<Value>| {
             let mut note = note(id, "2026-10-16T10:00:00Z", "members only");

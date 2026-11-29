@@ -948,3 +948,84 @@ fn own_author_comments_only_on_its_pull_request() {
         }
     }
 }
+
+/// The bounds' `[provenance] footer` is the caller's attribution policy,
+/// which apply writes under every body it publishes. On GitHub, a body
+/// that gh-aw's handler would publish, without it, is refused; a type
+/// `native_handlers` routes, a request without a body and every other
+/// forge are left to the other rules, whatever they say of it.
+#[test]
+fn a_configured_provenance_footer_refuses_unfootered_bodies() {
+    let refused = |output: &str| {
+        format!(
+            "a {output} with a body, which native_handlers leaves to gh-aw's handler: it does \
+             not write the policy's provenance footer"
+        )
+    };
+    for (name, forge, native, item, refuse) in [
+        (
+            "a comment gh-aw's handler posts",
+            Forge::Github,
+            &[][..],
+            json!({"type": "add_comment", "body": "Why."}),
+            true,
+        ),
+        (
+            "a comment agentic-job posts",
+            Forge::Github,
+            &["add_comment"][..],
+            json!({"type": "add_comment", "body": "Why."}),
+            false,
+        ),
+        (
+            "an update's body",
+            Forge::Github,
+            &[],
+            json!({"type": "update_issue", "repo": REPO, "issue_number": 7, "body": "Why."}),
+            true,
+        ),
+        (
+            "an update without a body",
+            Forge::Github,
+            &[],
+            json!({"type": "update_issue", "repo": REPO, "issue_number": 7, "title": "New"}),
+            false,
+        ),
+        (
+            "an empty body",
+            Forge::Github,
+            &[],
+            json!({"type": "add_comment", "body": ""}),
+            false,
+        ),
+        (
+            "labels",
+            Forge::Github,
+            &[],
+            json!({"type": "add_labels", "labels": ["bug"]}),
+            false,
+        ),
+        (
+            "off GitHub, where apply writes every body",
+            Forge::Gitlab,
+            &[],
+            json!({"type": "add_comment", "body": "Why."}),
+            false,
+        ),
+    ] {
+        let mut without = policy();
+        without.forge = forge;
+        without.native_handlers = native.iter().map(|&output| output.to_owned()).collect();
+        let mut with = without.clone();
+        with.provenance_footer = Some("> Example footer, [run]({run_url})".to_owned());
+        let item = item.as_object().unwrap();
+        let mut want = redirections_to(item, &without, Some((REPO, 7)), &Fake::default());
+        if refuse {
+            want.push(refused(item_type(item)));
+        }
+        let mut got = redirections_to(item, &with, Some((REPO, 7)), &Fake::default());
+        want.sort();
+        got.sort();
+        assert_eq!(got, want, "{name}");
+    }
+}
