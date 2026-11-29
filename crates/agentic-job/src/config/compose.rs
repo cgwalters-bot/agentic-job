@@ -371,6 +371,7 @@ fn compose(args: &Args) -> Result<String> {
             commit.remove("format");
             commit.remove("allow-base-secret-lines");
             commit.remove("replay-redacted-endpoints");
+            commit.remove("drop-trailers");
         }
         if let Some(inference) = table.get_mut("inference").and_then(Value::as_table_mut) {
             inference.remove("allow-base-address-lines");
@@ -955,6 +956,10 @@ mod tests {
             // Do not hide invalid run settings while making a host file.
             assert!(compose(&host_args(&[&format!("commit.{key}=not-a-boolean")], &[])).is_err());
         }
+        let host = host_args(&[], &["commit.drop-trailers=Generated-by"]);
+        let text = compose(&host).unwrap();
+        let table: Table = toml::from_str(&text).unwrap();
+        assert!(table["commit"].get("drop-trailers").is_none(), "{text}");
     }
 
     #[test]

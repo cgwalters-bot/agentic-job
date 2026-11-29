@@ -92,6 +92,9 @@ const MAX_TASK_EXCERPT_CHARS: usize = 500;
 const NO_SUMMARY: &str = "Partial change: the agent did not say what it did or that it was done.";
 /// A subject longer than this is cut: it is one line of a mail header.
 const MAX_SUBJECT_CHARS: usize = 200;
+/// The most keys `[commit] drop-trailers` may name: a few attribution
+/// keys, not a filter of the agent's prose.
+const MAX_DROP_TRAILERS: usize = 16;
 /// What `git status` may write: the names of the changed files.
 const MAX_STATUS_BYTES: usize = 8 << 20;
 const MAX_GIT_OUTPUT: usize = 4096;
@@ -702,9 +705,81 @@ fn needs_quoting(line: &str) -> bool {
         || line.trim_start().starts_with(IN_BODY_SUBJECT)
 }
 
-/// The message of the hand-back's commit: the title as its subject, the
-/// body of a push's own message, and the configured trailers.
+fn is_trailer_key(key: &str) -> bool {
+    key.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+/// Confirm the last paragraph with Git before mail quoting, which can
+/// turn plain text into an indented fold. Compare Git's unfolded output
+/// to the original spans, but never use it as commit text. Keep mixed
+/// paragraphs and any paragraph that needs mail quoting: even a
+/// trailer-shaped line there may be part of an example.
+fn trailer_removals(
+    git: &Git<'_>,
+    subject: &str,
+    body: &[(String, bool)],
+    drop: &[String],
+) -> Option<(usize, Vec<bool>)> {
+    let end = body.iter().rposition(|(line, _)| !line.is_empty())? + 1;
+    let start = body[..end]
+        .iter()
+        .rposition(|(line, _)| line.is_empty())
+        .map_or(0, |i| i + 1);
+    if body[start..end].iter().any(|(_, quoted)| *quoted) {
+        return None;
+    }
+    let mut expected = String::new();
+    let mut remove = Vec::new();
+    for span in body[start..end].chunk_by(|_, (next, _)| next.starts_with(' ')) {
+        let ((line, _), folds) = span.split_first()?;
+        let (key, value) = line.split_once(':')?;
+        let key = key.trim_ascii_end();
+        if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+            return None;
+        }
+        expected.push_str(key);
+        expected.push_str(": ");
+        let value = value.trim_ascii();
+        expected.push_str(value);
+        let mut has_value = !value.is_empty();
+        for (fold, _) in folds {
+            if has_value {
+                expected.push(' ');
+            }
+            expected.push_str(fold.trim_ascii());
+            has_value = true;
+        }
+        expected.push('\n');
+        remove.resize(
+            remove.len() + span.len(),
+            drop.iter().any(|d| d.eq_ignore_ascii_case(key)),
+        );
+    }
+    if !remove.contains(&true) {
+        return None;
+    }
+    let mut message = format!("{subject}\n\n");
+    for (line, _) in &body[..end] {
+        message.push_str(line);
+        message.push('\n');
+    }
+    git.confirms_trailers(&message, &expected)
+        .then_some((start, remove))
+}
+
+/// The mail-safe title and body followed by the caller's trailers.
 pub fn commit_message(title: &str, body: &str, trailers: &[String], run_id: &str) -> String {
+    format_commit_message(title, body, trailers, run_id, None)
+}
+
+fn format_commit_message(
+    title: &str,
+    body: &str,
+    trailers: &[String],
+    run_id: &str,
+    filter: Option<(&Git<'_>, &[String])>,
+) -> String {
     let plain = |text: &str| -> String {
         text.chars()
             .map(|c| if c.is_control() { ' ' } else { c })
@@ -716,24 +791,41 @@ pub fn commit_message(title: &str, body: &str, trailers: &[String], run_id: &str
     } else {
         subject
     };
-    let body: Vec<String> = body
+    let body: Vec<(String, bool)> = body
         .lines()
         .map(|line| plain(&line.replace('\t', "    ")).trim_end().to_owned())
         .map(|line| {
-            if needs_quoting(&line) {
-                format!("{QUOTE}{line}")
-            } else {
-                line
-            }
+            let quoted = needs_quoting(&line);
+            (line, quoted)
         })
         .collect();
     // A body made from the same summary as the title starts by saying
     // the subject again.
     let repeats = body
         .iter()
-        .position(|line| !line.is_empty())
-        .filter(|&first| body[first] == subject);
-    let body = body[repeats.map_or(0, |first| first + 1)..].join("\n");
+        .position(|(line, _)| !line.is_empty())
+        .filter(|&first| !body[first].1 && body[first].0 == subject);
+    let body = &body[repeats.map_or(0, |first| first + 1)..];
+    let removals = filter
+        .filter(|(_, drop)| !drop.is_empty())
+        .and_then(|(git, drop)| trailer_removals(git, &subject, body, drop));
+    let body = body
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            !removals
+                .as_ref()
+                .is_some_and(|(start, remove)| *i >= *start && remove.get(i - start) == Some(&true))
+        })
+        .map(|(_, (line, quoted))| {
+            if *quoted {
+                std::borrow::Cow::Owned(format!("{QUOTE}{line}"))
+            } else {
+                std::borrow::Cow::Borrowed(line.as_str())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut message = subject;
     for part in [body.trim_matches('\n'), &trailers.join("\n")] {
         if !part.is_empty() {
@@ -772,17 +864,35 @@ fn parse_author(author: &str) -> Result<(String, String)> {
 }
 
 /// Whether every trailer of `[commit] trailers` is one line of `Key:
-/// value`, as git reads one.
-pub fn check_trailers(trailers: &[String]) -> Result<()> {
-    for trailer in trailers {
-        let ok = trailer.split_once(": ").is_some_and(|(key, value)| {
-            !key.is_empty()
-                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                && !value.trim().is_empty()
-        }) && !trailer.contains(|c: char| c.is_control());
+/// value`, as git reads one, and `[commit] drop-trailers` at most
+/// [`MAX_DROP_TRAILERS`] such keys, named only beside trailers of the
+/// caller's own: dropping the agent's attribution for none would leave
+/// the commit without one.
+pub fn check_trailers(commit: &config::Commit) -> Result<()> {
+    let is_key =
+        |key: &str| !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    for trailer in &commit.trailers {
+        let ok = trailer
+            .split_once(": ")
+            .is_some_and(|(key, value)| is_key(key) && !value.trim().is_empty())
+            && !trailer.contains(|c: char| c.is_control());
         anyhow::ensure!(
             ok,
             "commit.trailers: {trailer:?} is not one line of `Key: value`"
+        );
+    }
+    anyhow::ensure!(
+        commit.drop_trailers.len() <= MAX_DROP_TRAILERS,
+        "commit.drop-trailers: more than {MAX_DROP_TRAILERS} keys"
+    );
+    anyhow::ensure!(
+        commit.drop_trailers.is_empty() || !commit.trailers.is_empty(),
+        "commit.drop-trailers: needs commit.trailers to put an attribution in their place"
+    );
+    for key in &commit.drop_trailers {
+        anyhow::ensure!(
+            is_trailer_key(key),
+            "commit.drop-trailers: {key:?} is not a trailer key such as `Generated-by`"
         );
     }
     Ok(())
@@ -983,6 +1093,29 @@ impl<'a> Git<'a> {
 }
 
 impl Git<'_> {
+    fn confirms_trailers(&self, message: &str, expected: &str) -> bool {
+        // Use Git's default grammar, not the producer checkout's trailer
+        // aliases, separators or comment settings.
+        let argv = [
+            "timeout",
+            GIT_TIMEOUT_S,
+            "sh",
+            "-c",
+            "exec env -i PATH=\"$PATH\" \"$@\"",
+            "sh",
+            "GIT_DIR=/dev/null",
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_CONFIG_NOSYSTEM=1",
+            "git",
+            "interpret-trailers",
+            "--parse",
+            "--no-divider",
+        ];
+        self.runner
+            .run(&argv, message.as_bytes(), expected.len() + 1)
+            .is_ok_and(|out| out.success() && out.stdout == expected.as_bytes())
+    }
+
     fn argv<'a>(&'a self, args: &[&'a str]) -> Vec<&'a str> {
         let mut argv = vec!["timeout", GIT_TIMEOUT_S, "env"];
         argv.extend(self.identity.iter().map(String::as_str));
@@ -2008,7 +2141,14 @@ fn collect_change(request: &Request<'_>) -> Result<Change> {
     // patch its requests need, or, as in the old tree, none of its files.
     let mut patches = Vec::new();
     if let (true, Some((title, body))) = (outputs.wants_patch, &outputs.message) {
-        let message = commit_message(title, body, &request.commit.trailers, run_id);
+        let commit = &request.commit;
+        let message = format_commit_message(
+            title,
+            body,
+            &commit.trailers,
+            run_id,
+            Some((&git, &commit.drop_trailers)),
+        );
         let max = usize::try_from(policy.patch_read_limit()).unwrap_or(usize::MAX - 1);
         match staged.and_then(|_| build_patch(&git, base, &message, max)) {
             Err(why) => {
@@ -2164,7 +2304,8 @@ fn secondary_patch(
     let Some((title, body)) = message else {
         return Ok(SecondaryChange::Unasked);
     };
-    let message = commit_message(title, body, &request.commit.trailers, request.run_id);
+    let commit = &request.commit;
+    let message = commit_message(title, body, &commit.trailers, request.run_id);
     let max = usize::try_from(target.max_patch_bytes).unwrap_or(usize::MAX - 1);
     Ok(match build_patch(&git, base, &message, max)? {
         Some(patch) => SecondaryChange::Patch(patch, omitted),
@@ -2908,6 +3049,80 @@ mod tests {
     }
 
     #[test]
+    fn drops_only_confirmed_trailers() {
+        // `drop-trailers` keys leave the trailer block of the agent's
+        // body, in any case; the configured trailers stay, and lines
+        // elsewhere, or that only mention a key, are the agent's.
+        let git = Git::new(
+            &Unconfined,
+            ".",
+            &author(&config::Commit::default()).unwrap(),
+        );
+        let drop = ["Generated-by".to_owned(), "Co-authored-by".to_owned()];
+        let trailers = vec!["Assisted-by: AI".to_owned()];
+        for (body, want) in [
+            (
+                "Why.\n\nGenerated-by: me\nCloses #5",
+                "T\n\nWhy.\n\nGenerated-by: me\nCloses #5\n\nAssisted-by: AI\n",
+            ),
+            (
+                "Why.\n\ngenerated-BY:me\nCo-Authored-By : A Model <m@example.org>\n",
+                "T\n\nWhy.\n\nAssisted-by: AI\n",
+            ),
+            (
+                "Generated-by is ours.\nX-Generated-by: kept\n Generated-by: kept\nGenerated: kept",
+                "T\n\nGenerated-by is ours.\nX-Generated-by: kept\n Generated-by: kept\n\
+                 Generated: kept\n\nAssisted-by: AI\n",
+            ),
+            ("Generated-by: me", "T\n\nAssisted-by: AI\n"),
+            // A folded trailer goes whole.
+            (
+                "Why.\n\nCo-authored-by:\n  A Model <m@example.org>\n-A:someone\n kept",
+                "T\n\nWhy.\n\n-A:someone\n kept\n\nAssisted-by: AI\n",
+            ),
+            // An example in the prose is not a trailer.
+            (
+                "Set\n\nGenerated-by: legacy-import\n  as the old tool did.\n\nThen more.",
+                "T\n\nSet\n\nGenerated-by: legacy-import\n  as the old tool did.\n\nThen more.\n\n\
+                 Assisted-by: AI\n",
+            ),
+            // Nor is a last paragraph with prose in it.
+            (
+                "Why.\n\nGenerated-by: me\nand more words",
+                "T\n\nWhy.\n\nGenerated-by: me\nand more words\n\nAssisted-by: AI\n",
+            ),
+            // Nor one that starts with a mail header, quoted.
+            (
+                "The old mail header was:\n\nSubject: Legacy import\nGenerated-by: legacy-import",
+                "T\n\nThe old mail header was:\n\n    Subject: Legacy import\n\
+                 Generated-by: legacy-import\n\nAssisted-by: AI\n",
+            ),
+            // Keep the entire paragraph if any line needs mail quoting.
+            (
+                "Why.\n\nGenerated-by: me\nSigned-off-by: Agent\n  more",
+                "T\n\nWhy.\n\nGenerated-by: me\n    Signed-off-by: Agent\n  more\n\nAssisted-by: AI\n",
+            ),
+        ] {
+            assert_eq!(
+                format_commit_message("T", body, &trailers, RUN_ID, Some((&git, &drop))),
+                want,
+                "{body:?}"
+            );
+        }
+        // Without the key, the agent's line stays.
+        assert_eq!(
+            format_commit_message(
+                "T",
+                "Generated-by: me",
+                &trailers,
+                RUN_ID,
+                Some((&git, &[]))
+            ),
+            "T\n\nGenerated-by: me\n\nAssisted-by: AI\n"
+        );
+    }
+
+    #[test]
     fn authors_and_trailers() {
         let commit = |author: Option<&str>| config::Commit {
             author: author.map(str::to_owned),
@@ -2932,7 +3147,18 @@ mod tests {
         ] {
             assert!(author(&commit(Some(bad))).is_err(), "{bad}");
         }
-        check_trailers(&["Generated-by: AI".into(), "Refs: #12 and more".into()]).unwrap();
+        let trailers = |trailers: &[&str], drop: &[&str]| {
+            check_trailers(&config::Commit {
+                trailers: trailers.iter().map(|&t| t.to_owned()).collect(),
+                drop_trailers: drop.iter().map(|&k| k.to_owned()).collect(),
+                ..config::Commit::default()
+            })
+        };
+        trailers(
+            &["Generated-by: AI", "Refs: #12 and more"],
+            &["Co-authored-by", "Generated-by"],
+        )
+        .unwrap();
         for bad in [
             "Generated-by:AI",
             "No colon",
@@ -2941,8 +3167,18 @@ mod tests {
             "A: b\nC: d",
             "A: ",
         ] {
-            assert!(check_trailers(&[bad.to_owned()]).is_err(), "{bad}");
+            assert!(trailers(&[bad], &[]).is_err(), "{bad}");
         }
+        let ours = ["Assisted-by: AI"];
+        for bad in ["", "Generated-by:", "A b", "Ä", "A\n", "-", "-A"] {
+            assert!(trailers(&ours, &[bad]).is_err(), "{bad:?}");
+        }
+        let keys: Vec<String> = (0..=MAX_DROP_TRAILERS).map(|i| format!("K{i}")).collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        trailers(&ours, &keys[1..]).unwrap();
+        assert!(trailers(&ours, &keys).is_err());
+        // Dropping the agent's attribution with none of the caller's.
+        assert!(trailers(&[], &["Generated-by"]).is_err());
     }
 
     #[test]
@@ -3320,6 +3556,7 @@ mod tests {
         let commit = config::Commit {
             author: Some("A Bot <bot@example.com>".into()),
             trailers: vec!["Generated-by: AI".into()],
+            drop_trailers: Vec::new(),
             format: false,
             allow_base_secret_lines: false,
             replay_redacted_endpoints: false,
@@ -4043,6 +4280,34 @@ mod tests {
     /// branch, against the head the policy pins, and the check takes it.
     #[test]
     fn a_push_is_handed_back_as_a_patch_the_check_accepts() {
+        let prose = "Use this example:\n\nGenerated-by: legacy-import\n  as the old tool did.\n\nThen continue.";
+        let legacy = "The legacy job ended with these lines:\n\nGenerated-by: legacy-import\n  from the cron wrapper\nCloses #5";
+        for (body, expected) in [
+            (
+                format!(
+                    "{prose}\n\ngenerated-BY:Agent\n  (folded attribution)\nGenerated-by : Other"
+                ),
+                prose,
+            ),
+            (legacy.to_owned(), legacy),
+            (
+                "Why.\n\nGenerated-by: legacy-import\n---".to_owned(),
+                "Why.\n\nGenerated-by: legacy-import\n    ---",
+            ),
+            (
+                "Why.\n\nGenerated-by: Agent\nSigned-off-by: Example".to_owned(),
+                "Why.\n\nGenerated-by: Agent\n    Signed-off-by: Example",
+            ),
+            (
+                "Example: Old mail from the importer\nSubject: Legacy import\nGenerated-by: legacy-import".to_owned(),
+                "Example: Old mail from the importer\n    Subject: Legacy import\nGenerated-by: legacy-import",
+            ),
+        ] {
+            assert_push_patch_message(&body, expected);
+        }
+    }
+
+    fn assert_push_patch_message(body: &str, expected: &str) {
         let home = Home::new();
         let mut policy = crate::policy::tests::push_policy();
         policy.repo = "o/r".into();
@@ -4050,17 +4315,28 @@ mod tests {
             push.head.clone_from(&home.checkout.base_commit);
         }
         sh(&home.checkout.dir, "echo two >> a.txt");
+        let message = format!("parser: Keep the last line\n\n{body}");
         std::fs::write(
             home.path(AGENT_OUTPUTS),
-            "{\"type\":\"push_to_pull_request_branch\",\"message\":\"parser: Keep the last line\\n\\nWhy.\"}\n",
+            format!(
+                "{}\n",
+                json!({"type": "push_to_pull_request_branch", "message": message})
+            ),
         )
         .unwrap();
-        let change = home.collect(&policy, &config::Commit::default());
+        let attribution = "Generated-by: Caller";
+        let commit = config::Commit {
+            trailers: vec![attribution.into()],
+            drop_trailers: vec!["Generated-by".into()],
+            ..config::Commit::default()
+        };
+        let change = home.collect(&policy, &commit);
         assert_eq!(change.dropped, None);
         // Named for the pull request's branch, not the run's.
-        assert_eq!(patch_name(&policy, RUN_ID), "aw-agent-run-12.patch");
+        let patch_name = patch_name(&policy, RUN_ID);
+        assert_eq!(patch_name, "aw-agent-run-12.patch");
         let patch =
-            std::fs::read_to_string(home.path("safe-outputs/aw-agent-run-12.patch")).unwrap();
+            std::fs::read_to_string(home.path(&format!("safe-outputs/{patch_name}"))).unwrap();
         assert!(
             patch.contains("Subject: [PATCH] parser: Keep the last line\n"),
             "{patch}"
@@ -4075,6 +4351,24 @@ mod tests {
         let verdict = home.verdict(&policy);
         assert!(verdict.ok, "{:?}", verdict.errors);
         assert_eq!(verdict.patch.unwrap().files, ["a.txt"]);
+
+        sh(
+            home.dir.path(),
+            &format!(
+                "git clone -q work/r applied && cd applied && git checkout -q {} && \
+                 git -c user.name=apply -c user.email=apply@example.invalid am -q --3way ../safe-outputs/{patch_name}",
+                home.checkout.base_commit
+            ),
+        );
+        let applied = home.path("applied");
+        assert_eq!(
+            sh(&applied, "git log -1 --format=%b"),
+            format!("{expected}\n\n{attribution}\n\n")
+        );
+        assert_eq!(
+            sh(&applied, "git log -1 --format='%(trailers:only,unfold)'"),
+            format!("{attribution}\n\n")
+        );
     }
 
     #[test]

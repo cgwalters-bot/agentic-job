@@ -386,6 +386,12 @@ pub struct Commit {
     /// Lines put at the end of the commit's message, each `Key: value`:
     /// `Generated-by: AI`, for one.
     pub trailers: Vec<String>,
+    /// Trailer keys, such as `Generated-by`, whose trailers are dropped
+    /// from the trailer block ending the agent's own message, compared
+    /// case-insensitively, so that an
+    /// attribution the agent wrote does not sit beside the configured
+    /// one. Empty by default.
+    pub drop_trailers: Vec<String>,
     /// Format the agent's Rust before the change is taken: `just fmt`
     /// where the checkout's Justfile has it, else `cargo fmt --all`, run
     /// as the sandbox user ([`crate::run::handback`]). Off by default.
@@ -477,6 +483,7 @@ mod tests {
         [commit]
         author = "A Bot <bot@example.com>"
         trailers = ["Generated-by: AI"]
+        drop-trailers = ["Assisted-by"]
     "#;
 
     #[test]
@@ -514,6 +521,7 @@ mod tests {
         assert_eq!(config.limits.timeout_minutes, 75);
         assert_eq!(config.setup.packages, ["just"]);
         assert_eq!(config.commit.trailers, ["Generated-by: AI"]);
+        assert_eq!(config.commit.drop_trailers, ["Assisted-by"]);
     }
 
     /// The egress proxy is the Rust one unless the host configuration

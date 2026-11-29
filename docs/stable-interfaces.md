@@ -164,6 +164,9 @@ All three files are TOML.
 | Runner configuration | the workflow's `config` input; `agentic-job config --from`, `run --config` | `[host]`, `[egress]`, `[setup]`, `[inference]`, `[agent]`, `[limits]`, `[session]`, `[commit]`, `[preflight]` ([files read](interface.md#files-read)) |
 | Secure-host configuration | the secure-host action's `config` input; `agentic-job config --host` | `[host]`, `[egress]` and `[setup]` of the runner configuration, nothing else ([secure-host](secure-host.md)) |
 
+The runner's `[commit] drop-trailers` applies only to the
+[message of a push patch](safe-outputs.md#what-the-agent-does).
+
 The bounds file has these top-level keys: `hosts`, `allow_http`, `repos`,
 `item_sources`, `bases`, `private`, `max_outputs`, `max_patch_bytes`, `max_patch_files`,
 `protected`, `commit_author`, `native_handlers` and `dedupe`, the tables

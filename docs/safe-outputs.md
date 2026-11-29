@@ -57,6 +57,18 @@ For a fixed comment target:
 
 Over 1 MiB or 1,000 nonblank request lines refuses the whole hand-back, patch
 included. `[commit] format = true` opts into Rust formatting without adding paths.
+`[commit] drop-trailers`, empty by default, names a few trailer keys such as
+`Generated-by`. Matching trailers and their folded lines are dropped from the
+last paragraph of a push's own `message` if Git confirms it is a trailer block.
+Mixed paragraphs and paragraphs that need mail quoting are left intact. The
+caller's `trailers` are added as usual, and a replacement series keeps its
+commit messages as they are. The setting requires `trailers`:
+
+```toml
+[commit]
+trailers = ["Generated-by: https://example.org/attribution"]
+drop-trailers = ["Generated-by", "Assisted-by"]
+```
 
 ## Without an agent
 

@@ -371,7 +371,7 @@ impl Config {
         }
         let child = self.check_child(endpoint.as_ref(), &host.direct, &limits)?;
         handback::author(&self.commit)?;
-        handback::check_trailers(&self.commit.trailers)?;
+        handback::check_trailers(&self.commit)?;
         let mcp = Server::from_config(&self.mcp)?;
         Ok(Checked {
             host,
@@ -1064,6 +1064,16 @@ model = \"m\"
             (
                 format!("{FAKE}{CAPPED}[commit]\ntrailers = [\"no colon\"]\n"),
                 "commit.trailers: \"no colon\" is not one line",
+            ),
+            (
+                format!(
+                    "{FAKE}{CAPPED}[commit]\ntrailers = [\"A: b\"]\ndrop-trailers = [\"A b\"]\n"
+                ),
+                "commit.drop-trailers: \"A b\" is not a trailer key",
+            ),
+            (
+                format!("{FAKE}{CAPPED}[commit]\ndrop-trailers = [\"Generated-by\"]\n"),
+                "commit.drop-trailers: needs commit.trailers",
             ),
             (
                 format!("{FAKE}{CAPPED}[host]\nrunner-user = \"root\"\n"),
