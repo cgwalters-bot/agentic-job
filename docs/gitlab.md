@@ -83,6 +83,22 @@ set `[session] listen = true` and `bind = "ADDRESS:PORT"`, and supply a
 fresh per-run `AGENTIC_JOB_ATTACH_TOKEN`; a missing/short secret
 is still refused. A taskless session waits for the client's first prompt.
 
+`run` names a new pull request's branch `agent-run-ID` and its patch
+`aw-agent-run-ID.patch` from the metadata's `run_id`. In a producer
+pipeline that a [cross-pipeline caller](../specs/gitlab-caller.md)
+fetches, the caller accepts only the branch named after the producer
+pipeline's ID, so write the metadata from it, for the pipeline's one
+`run`. No space follows the colon, so the line stays a plain YAML
+`script:` item:
+
+```sh
+printf '{"run_id":%s}\n' "$CI_PIPELINE_ID" > meta.json
+```
+
+A deterministic producer sets `agent-run-$CI_PIPELINE_ID` as its
+`create_pull_request` line's `branch` and names its patch
+`aw-agent-run-$CI_PIPELINE_ID.patch`.
+
 The runner host must provide **one job per runner**, a fresh environment
 for each run, an egress allowlist (including blocking cloud metadata), and
 no credentials beyond the run's own. Do not mount a Kubernetes service

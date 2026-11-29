@@ -10,9 +10,12 @@ receipt, and policy and check take its receipt; offline API fixtures cover
 the [Acceptance](#acceptance) refusals. `external-release` and apply take
 a GitLab receipt only with the caller's [detection result](#detection-result),
 which no live detect job can produce yet, since GitLab has no broker
-registration for `detect`. The producer's `run` does not
-yet name its branch from `CI_PIPELINE_ID`, and the Testing Farm layer is
-not started. Nothing here has run against a live GitLab. GitLab facts are from GitLab's
+registration for `detect`. The [guide](../docs/gitlab.md#explicit-external-host-isolation)
+has the producer write `CI_PIPELINE_ID` as its `run`'s `--meta`
+`run_id`, which names the branch; `run` itself does not check it,
+the caller's release gate does. The Testing Farm launcher
+([testing_farm.rs](../crates/agentic-job/src/testing_farm.rs)) is tested
+against offline fixtures only. Nothing here has run against a live GitLab. GitLab facts are from GitLab's
 [jobs](https://docs.gitlab.com/api/jobs/),
 [pipelines](https://docs.gitlab.com/api/pipelines/) and
 [job artifacts](https://docs.gitlab.com/api/job_artifacts/) API pages and
@@ -272,9 +275,10 @@ Only caller jobs, on caller runners, under the caller's bounds:
    `external-release --detection-file detection.json` before any write
    ([external.rs](../crates/agentic-job/src/external.rs#L108-L164)). That
    gate holds the checked patch to `base_commit` and its branch to
-   `agent-run-PIPELINE_ID`, the producer pipeline's ID. How the producer's
-   `run` names that branch from `CI_PIPELINE_ID` is left to the
-   implementation. Then it runs
+   `agent-run-PIPELINE_ID`, the producer pipeline's ID. The producer gives
+   `run` that ID as `--meta`'s `run_id`, written from `CI_PIPELINE_ID`;
+   a retried job keeps the ID, but fetch refuses a retried `agent_job`.
+   Then it runs
    `apply --forge gitlab --repo TARGET --push-repo FORK --detection-file detection.json`
    for a merge request, with `FORK` matching the caller's `[gitlab] push_repo`
    in bounds. Apply checks the detection result again and refuses the policy

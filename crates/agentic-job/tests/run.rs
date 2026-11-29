@@ -3061,6 +3061,52 @@ fn external_isolation_is_recorded_and_check_can_see_it() {
     change_is_handed_back(Some(Delegation::Declared));
 }
 
+/// The GitLab guide's producer metadata names the branch after the
+/// producer pipeline, the one a cross-pipeline caller's check accepts
+/// (`gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_detection`
+/// in tests/external.rs).
+#[test]
+fn gitlab_producer_metadata_names_the_branch_after_its_pipeline() {
+    const PIPELINE: &str = "5002";
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let guide = std::fs::read_to_string(root.join("docs/gitlab.md")).unwrap();
+    let line = guide
+        .lines()
+        .find(|line| line.contains("CI_PIPELINE_ID") && line.ends_with("> meta.json"))
+        .expect("the guide writes the producer's meta.json");
+    let proxy = Proxy::start();
+    proxy.admit_unproven();
+    let job = Job::new("gitlab-producer");
+    let written = Command::new("sh")
+        .args(["-c", line])
+        .env("CI_PIPELINE_ID", PIPELINE)
+        .current_dir(&job.dir)
+        .status()
+        .unwrap();
+    assert!(written.success(), "{line}");
+    job.own_repository();
+    job.allow(pull_requests());
+    let request = json!({"type": "create_pull_request", "title": "docs: Add a greeting",
+        "body": "Why."});
+    job.script(&json!([
+        canary(),
+        {"write": {"title": "Write", "path": "{cwd}/GREETING.md", "content": "Hello.\n"}},
+        {"write": {"title": "Write", "path": "{home}/out/safe-outputs.jsonl",
+            "content": format!("{request}\n")}},
+        {"say": "Done."},
+    ]));
+    let got = job.own_run(&Delegation::Declared.config(&plain(&proxy)));
+    assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
+    let branch = format!("agent-run-{PIPELINE}");
+    let outputs = job.text("out/safe-outputs/outputs.jsonl");
+    let first: Value = serde_json::from_str(outputs.lines().next().unwrap()).unwrap();
+    assert_eq!(first["branch"], branch.as_str());
+    assert!(
+        job.path(&format!("out/safe-outputs/aw-{branch}.patch"))
+            .is_file()
+    );
+}
+
 #[test]
 #[ignore = "requires a non-root runner in a detectable container"]
 fn detected_isolation_starts_task_and_session() {
