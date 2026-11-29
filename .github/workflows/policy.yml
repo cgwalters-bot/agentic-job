@@ -544,12 +544,51 @@ jobs:
       status-comment: ${{ inputs.status-comment }}
       status-comment-mode: ${{ inputs.status-comment-mode }}
     steps:
-      # Outside the workspace, which the checkout below empties.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      # Outside the workspace, which the checkout below empties. An artifact
+      # the caller's job uploaded seconds earlier may not be listed yet, so a
+      # failed download is retried twice with 60 seconds of backoff; an earlier
+      # attempt's error annotation then stays in the run's summary. A failed
+      # attempt can leave files behind (download-artifact extracts before it
+      # checks the digest), so each wait first empties the destination and
+      # only the successful attempt's files reach the gate below.
+      - id: task-artifact-1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ inputs.task-artifact != '' }}
+        continue-on-error: true
         with:
           name: ${{ inputs.task-artifact }}
           path: ${{ runner.temp }}/task-artifact
+      - name: Wait for the task artifact to be listed
+        if: ${{ steps.task-artifact-1.outcome == 'failure' }}
+        run: |
+          rm -rf -- "$RUNNER_TEMP/task-artifact"
+          sleep 20
+      - id: task-artifact-2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ steps.task-artifact-1.outcome == 'failure' }}
+        continue-on-error: true
+        with:
+          name: ${{ inputs.task-artifact }}
+          path: ${{ runner.temp }}/task-artifact
+      - name: Wait longer for the task artifact to be listed
+        if: ${{ steps.task-artifact-2.outcome == 'failure' }}
+        run: |
+          rm -rf -- "$RUNNER_TEMP/task-artifact"
+          sleep 40
+      - id: task-artifact-3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ steps.task-artifact-2.outcome == 'failure' }}
+        continue-on-error: true
+        with:
+          name: ${{ inputs.task-artifact }}
+          path: ${{ runner.temp }}/task-artifact
+      - name: Require the task artifact
+        if: ${{ steps.task-artifact-3.outcome == 'failure' }}
+        env:
+          TASK_ARTIFACT: ${{ inputs.task-artifact }}
+        run: |
+          echo "::error::task-artifact $TASK_ARTIFACT could not be downloaded from this run after 3 attempts with 60 seconds of backoff; the attempts' logs give the cause"
+          exit 1
       - name: Check the proposals mode
         env:
           PROPOSALS: ${{ inputs.proposals-artifact }}

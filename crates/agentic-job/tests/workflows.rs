@@ -947,8 +947,8 @@ fn notify_takes_only_a_numeric_target_without_an_event() {
 }
 
 /// A task passed as `task-artifact` is downloaded before the mode check,
-/// refused beside `task` or when empty, and becomes the policy's task.md;
-/// the composed example passes its task that way, as CI's e2e-compose.
+/// retried while the run does not list it yet, refused beside `task` or
+/// when empty, and becomes the policy's task.md; the composed example passes its task that way, as CI's e2e-compose.
 #[test]
 fn policy_takes_the_task_as_an_artifact() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -962,16 +962,76 @@ fn policy_takes_the_task_as_an_artifact() {
             .unwrap()
     };
     let gate = index("Check the proposals mode");
-    let download = steps
-        .iter()
-        .position(|step| step["with"]["name"].as_str() == Some("${{ inputs.task-artifact }}"))
-        .unwrap();
-    assert!(download < gate);
-    assert_eq!(
-        steps[download]["with"]["path"].as_str(),
-        Some("${{ runner.temp }}/task-artifact")
-    );
     let script = |index: usize| steps[index]["run"].as_str().unwrap();
+    // An artifact uploaded seconds earlier may not be listed yet: each
+    // retry runs only after the previous attempt failed, from this run.
+    let downloads: Vec<_> = (0..gate)
+        .filter(|&i| steps[i]["with"]["name"].as_str() == Some("${{ inputs.task-artifact }}"))
+        .collect();
+    assert_eq!(downloads.len(), 3);
+    for (attempt, &download) in downloads.iter().enumerate() {
+        let step = &steps[download];
+        assert!(
+            step["uses"]
+                .as_str()
+                .unwrap()
+                .starts_with("actions/download-artifact@")
+        );
+        assert_eq!(
+            step["id"].as_str(),
+            Some(&*format!("task-artifact-{}", attempt + 1))
+        );
+        assert_eq!(step["continue-on-error"].as_bool(), Some(true));
+        assert_eq!(
+            step["with"]["path"].as_str(),
+            Some("${{ runner.temp }}/task-artifact")
+        );
+        assert!(step["with"]["repository"].is_badvalue() && step["with"]["run-id"].is_badvalue());
+        let guard = if attempt == 0 {
+            "${{ inputs.task-artifact != '' }}".to_owned()
+        } else {
+            format!("${{{{ steps.task-artifact-{attempt}.outcome == 'failure' }}}}")
+        };
+        assert_eq!(step["if"].as_str(), Some(&*guard));
+        if attempt > 0 {
+            let wait = &steps[download - 1];
+            assert_eq!(wait["if"].as_str(), Some(&*guard));
+            // A failed attempt may have extracted a task.md before its digest
+            // check: the wait removes it so the retry starts empty.
+            let wait = wait["run"].as_str().unwrap();
+            assert!(wait.contains("\nsleep "));
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("task-artifact")).unwrap();
+            std::fs::write(dir.path().join("task-artifact/task.md"), "stale\n").unwrap();
+            let status = Command::new("bash")
+                .args([
+                    "-eo",
+                    "pipefail",
+                    "-c",
+                    &format!("sleep() {{ :; }}\n{wait}"),
+                ])
+                .env("RUNNER_TEMP", dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(!dir.path().join("task-artifact").exists());
+        }
+    }
+    let require = index("Require the task artifact");
+    assert!(downloads[2] < require && require < gate);
+    assert_eq!(
+        steps[require]["if"].as_str(),
+        Some("${{ steps.task-artifact-3.outcome == 'failure' }}")
+    );
+    let output = Command::new("bash")
+        .args(["-eo", "pipefail", "-c", script(require)])
+        .env("TASK_ARTIFACT", "neutral-task")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("task-artifact neutral-task could not")
+    );
     let write = index("Write the task and the run's settings");
     // [task, task-artifact, task.md in it, proposals, event, status]
     for (task, artifact, file, proposals, event, success) in [
