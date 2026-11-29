@@ -350,10 +350,10 @@ fn compose(args: &Args) -> Result<String> {
         // The runner's user runs the preflight from the run's file, after
         // secure-host and before the setup script.
         table.remove("preflight");
-        // The released image the forwarder pins (v0.6.9) reads the host's
-        // table only by its old name and refuses [host]; it also refuses
-        // [host.prepared], which only an image of this source, reading
-        // [host], is given. Until the pin moves (#2656).
+        // Images before v0.6.13 read the host's table only by its old name
+        // and refuse [host], [host.prepared] included; a prepared file is
+        // for a later image. Only an unprepared file keeps the old name,
+        // for callers that still pin such an image (#2656).
         if config.sandbox.prepared.is_none()
             && let Some(host) = table.remove(HOST_TABLE)
         {
@@ -1202,7 +1202,7 @@ mod tests {
     }
 
     /// The host's table, by either name in the file or a setting, is
-    /// written as `[host]`, but in a host's file for the pinned image,
+    /// written as `[host]`, but in a host's file for an image before v0.6.13,
     /// which reads only `[sandbox]`: one with no `[host.prepared]`. Both
     /// names in one file are refused.
     #[test]

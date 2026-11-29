@@ -60,7 +60,7 @@ privileged helpers. A passing check does not establish that prerequisite.
 | No general-purpose sudo, root group membership or access to the container daemon socket. A limited sudo grant to the root-owned probe helper remains | `host.lock-runner = false`, which also turns off the rows below but the world-write one |
 | No connection to the cloud metadata service | `host.deny-runner-metadata = false` |
 | A world-writable file or non-sticky directory on the root filesystem changes only by its owner. Other filesystems, such as a tmpfs, are outside the policy | |
-| A process of the runner's user cannot read the environment of another (`/proc/PID/environ`), the Worker among them, unless it is that process's ancestor or the Worker itself. Command lines and `status` stay readable | `host.deny-runner-reads = false`, or off the image, the loader ran without `--deny-runner-reads` ([below](#on-a-host-without-a-github-actions-runner)). On the pinned image a forced core dump still exposes them ([below](#what-main-has-that-the-pinned-image-does-not-yet)) |
+| A process of the runner's user cannot read the environment of another (`/proc/PID/environ`), the Worker among them, unless it is that process's ancestor or the Worker itself. Command lines and `status` stay readable | `host.deny-runner-reads = false`, or off the image, the loader ran without `--deny-runner-reads` ([below](#on-a-host-without-a-github-actions-runner)) |
 | The Worker's diagnostic socket is unlinked | `host.unlink-worker-diagnostics = false`; independent of the row above |
 | HTTP(S) requests of the runner's user go through the egress proxy and its write rules | Write filtering is off by default; enable it through the interface you call ([direct action](#example-harden-a-deterministic-job), [forwarder](#inputs-and-outputs)) |
 
@@ -92,7 +92,7 @@ filtering. The forwarder translates that setting to the direct action's
 
 | Input | Default | What it sets |
 | --- | --- | --- |
-| `config` | [hosted.toml](../secure-host/hosted.toml) on Ubuntu 26.04, [rhel-cloud.toml](../secure-host/rhel-cloud.toml) on RHEL 10 | A TOML file with the `[host]`, `[egress]` and `[setup]` tables. Your file replaces the default whole. The pinned image reads `[host]` only under its deprecated name `[sandbox]` |
+| `config` | [hosted.toml](../secure-host/hosted.toml) on Ubuntu 26.04, [rhel-cloud.toml](../secure-host/rhel-cloud.toml) on RHEL 10 | A TOML file with the `[host]`, `[egress]` and `[setup]` tables. Your file replaces the default whole. `[sandbox]`, `[host]`'s deprecated name, is still read; images before v0.6.13 read only that name |
 | `check` | `true` | `false` skips `sandbox check` after setup. The pinned action does not pass `--record`, so either choice leaves no [check record](sandbox-check.md) for a later check to reuse |
 | `image-archive` | none | An image archive, as `podman load` takes it, run unverified in place of the pinned image: for a job that built it |
 
@@ -104,25 +104,38 @@ outside a comment or a multi-line string, which could set
 
 ## Supported hosts
 
-| Host | Pinned image | Current source |
-| --- | --- | --- |
-| Ubuntu 26.04 | yes | yes |
-| RHEL 10, including minor releases | yes | yes |
-| CentOS Stream 10 | no | yes |
-
+The pinned image and current source admit the same hosts: Ubuntu 26.04,
+RHEL 10 including minor releases, and CentOS Stream 10.
 Admission reads `ID` and `VERSION_ID` in `/etc/os-release`; `ID_LIKE`
 never admits a host. Ubuntu 26.04 is the only host with runtime
 evidence; RHEL admission is not proof that every control works there.
 
-### What main has that the pinned image does not yet
+### The pinned image
 
-The forwarder gets these changes only with the next pinned image:
+The forwarder and [site.yml](../.github/workflows/site.yml) pin actions
+commit `b5c7747cf89f6b2030090380cc672277366d07a2`, whose `Containerfile.pin`
+names the
+[v0.6.17](https://github.com/cgwalters-forge/agentic-job/releases/tag/v0.6.17)
+image, digest
+`sha256:6436465a81a7140c7c0d0b8334cbe04b9dfa87d9e9dac3450b16a9ebdc6d64c3`.
+Its provenance names source `00a246d79f3ef01cc3be1f22b7b330801965c50f`,
+the `v0.6.17` tag, built by this repository's `release.yml` on
+`refs/heads/main`, which the action verifies before pulling it. The image
+is standalone: it makes no second user and installs no agent code
+([the agent job](#the-agent-job)). Under `host.deny-runner-reads` it
+discards every core dump on the host
+([#1618](https://github.com/cgwalters-forge/agentic-job/issues/1618));
+set `host.deny-runner-reads = false` if you need them.
 
-| Change | Effect |
-| --- | --- |
-| CentOS Stream 10 admitted | Uses `rhel-cloud.toml`, which also stops cockpit, sssd-kcm, gssproxy and sshd |
-| Core dumps discarded under `host.deny-runner-reads` | Stops a step forcing a dump of another runner process to read its memory ([#1618](https://github.com/cgwalters-forge/agentic-job/issues/1618)). Every job on the host loses its core dumps; set `host.deny-runner-reads = false` if you need them |
-| Ubuntu package downloads share a 10-minute deadline, then up to 5 seconds to stop apt | After the `apt` stage, a stalled connection still fails sooner on apt's own timeout; the failure names the stage that timed out |
+Current source gives Ubuntu package downloads a shared 10-minute
+deadline, then up to 5 seconds to stop apt. A stalled connection can
+still fail sooner on apt's own timeout, and the failure names the stage
+that timed out. The pinned v0.6.17 image still uses the 45-second deadline.
+
+CI's push-only `secure-host-published` job requires the image to report
+`secure-host 0.6.17` under both installed executable names, with identical
+bytes, and to pass the action's compatibility calls; a pull request
+cannot run it, so its evidence comes from main after the pin lands.
 
 ## On a host without a GitHub Actions runner
 
@@ -181,10 +194,13 @@ a read-only forge token. A separate job registers with the inference
 broker ([the run token](workflow.md#the-run-token)), and another machine
 checks what the agent hands back ([safe outputs](safe-outputs.md)).
 
-With an image built from this source (`image-archive`), the job first runs
-`sudo agentic-job sandbox prepare` to install the agents; the pinned image
-rejects the prepared configuration until
-[#2656](https://github.com/cgwalters-forge/agentic-job/issues/2656).
+The secure-host image, pinned or an `image-archive` of this source,
+installs no agent code, so the job first writes the host's file with
+`agentic-job config --host --prepared` and runs `sudo agentic-job sandbox
+prepare` on it to install the agents and the helper `run` goes through.
+A composed agent job of a caller's own does the same
+([example-compose.yml](../.github/workflows/example-compose.yml)). Images
+before v0.6.13 reject the prepared configuration.
 
 ### The egress write policy for an agent job
 

@@ -61,8 +61,8 @@ fn secure_host_by_name() {
 
 /// `config` reads `[sandbox]`, `[host]`'s deprecated name, with a warning
 /// on standard error only, so that the TOML it prints stays a file. It
-/// writes `[host]`, but `[sandbox]` in a host's file for the pinned image,
-/// one with no `[host.prepared]`.
+/// writes `[host]`, but `[sandbox]` in a host's file for an image before
+/// v0.6.13, one with no `[host.prepared]`.
 #[test]
 fn config_warns_of_the_old_table_name_on_stderr() {
     const WARNING: &str = "warning: [sandbox] is the deprecated name of [host]";

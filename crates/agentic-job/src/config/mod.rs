@@ -559,7 +559,7 @@ mod tests {
         assert!(!config.sandbox.check.containers);
         assert!(Config::default().sandbox.check.containers);
         // Only the removed sandbox user's probes read these: accepted
-        // while the pinned image still makes them, and named as ignored.
+        // for images from before #2989, and named as ignored.
         assert_eq!(
             config.sandbox.check.ignored(),
             ["fetch-repo", "allow-sockets", "allow-tcp-ports"]

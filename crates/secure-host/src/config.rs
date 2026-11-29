@@ -37,12 +37,12 @@ pub const LEGACY_HOST_TABLE: &str = "sandbox";
 
 /// What a reader prints, on standard error, for a file that names the
 /// table [`LEGACY_HOST_TABLE`]. agentic-job's `config --host` still
-/// writes that name for the image the forwarder pins, so the warning
-/// says so rather than blame a caller who wrote `[host]`.
+/// writes that name without `--prepared`, for images before v0.6.13, so
+/// the warning says so rather than blame a caller who wrote `[host]`.
 pub const LEGACY_HOST_WARNING: &str = "warning: [sandbox] is the deprecated name of [host] \
      (agentic-job#2071): rename it, with [sandbox.check] and [sandbox.prepared]; this release \
-     still reads it, and `agentic-job config --host` writes it for the pinned secure-host image \
-     until agentic-job#2656";
+     still reads it, and `agentic-job config --host` without `--prepared` writes it for \
+     secure-host images before v0.6.13 until agentic-job#2656";
 
 /// The tables a file names, by either name, read only for
 /// [`host_table_names`].
@@ -460,9 +460,9 @@ pub struct SandboxCheck {
     #[serde(rename = "before-agent")]
     removed_before_agent: Option<IgnoredAny>,
     /// Settings of the removed sandbox user's probes, which this binary
-    /// no longer reads ([`Self::ignored`]). Accepted, not refused, while
-    /// the pinned secure-host image still makes those probes: its hosts'
-    /// files must keep them until that image is past agentic-job#2989.
+    /// no longer reads ([`Self::ignored`]). Accepted, not refused, for
+    /// callers that still pin an image from before agentic-job#2989,
+    /// which makes those probes and whose hosts' files keep them.
     #[serde(rename = "control-url")]
     legacy_control_url: Option<IgnoredAny>,
     #[serde(rename = "fetch-repo")]

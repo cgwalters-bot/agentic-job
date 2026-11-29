@@ -3711,6 +3711,7 @@ fn policy_config_uses_its_own_binary_and_host_config_keeps_user_mode() {
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$RECORD\"\n",
     );
     // A host's file has no script: the runner's user runs it after setup.
+    // It is prepared without an image archive too.
     let record = dir.path().join("record");
     let result = run_step(
         "agent.yml",
@@ -3725,7 +3726,7 @@ fn policy_config_uses_its_own_binary_and_host_config_keeps_user_mode() {
     assert!(result.status.success(), "{result:?}");
     assert_eq!(
         std::fs::read_to_string(record).unwrap(),
-        "config\n--host\n--from\n.agentic-job/config.toml\n"
+        "config\n--host\n--prepared\n--from\n.agentic-job/config.toml\n"
     );
 }
 
@@ -4316,19 +4317,21 @@ fn agent_configuration_provenance_and_step_gates_are_preserved() {
             .contains(".agentic-job/config.toml")
     );
     assert!(workflow("policy.yml").contains("@agentclientprotocol/claude-agent-acp@0.88.0"));
-    for (file, expected) in [
-        (
-            "agent.yml",
-            "[ -z \"$IMAGE_ARTIFACT\" ] || set -- --prepared\nagentic-job config --host \"$@\" --from .agentic-job/config.toml > \"$RUNNER_TEMP/agentic-job-host.toml\"\n",
-        ),
-        (
-            "example-compose.yml",
-            "agentic-job config --host --no-script --from .agentic-job/config.toml > \"$RUNNER_TEMP/agentic-job-host.toml\"",
-        ),
-    ] {
+    // Neither the pinned image nor an archive of this source holds agent
+    // code, so agentic-job's part of setup comes first for both, as root,
+    // on the file the image then reads; only the archive's download and
+    // use depend on there being one.
+    const PREPARE: &str = "agentic-job's part of the host's setup";
+    for file in ["agent.yml", "example-compose.yml"] {
         let doc = definition(file);
         let host = named_step(&doc, "The host's configuration");
-        assert_eq!(host["run"].as_str(), Some(expected), "{file}");
+        assert_eq!(
+            host["run"].as_str(),
+            Some(
+                "agentic-job config --host --prepared --from .agentic-job/config.toml > \"$RUNNER_TEMP/agentic-job-host.toml\""
+            ),
+            "{file}"
+        );
         let agent = &doc["jobs"]["agent"];
         let steps = agent["steps"].as_vec().unwrap();
         assert_eq!(
@@ -4339,43 +4342,32 @@ fn agent_configuration_provenance_and_step_gates_are_preserved() {
             1,
             "{file}"
         );
+        let at = |name: &str| {
+            steps
+                .iter()
+                .position(|s| s["name"].as_str() == Some(name))
+                .unwrap()
+        };
+        let prepare = &steps[at(PREPARE)];
+        assert!(prepare["if"].is_badvalue(), "{file}");
+        assert_eq!(
+            prepare["run"].as_str(),
+            Some(
+                "sudo /usr/local/bin/agentic-job sandbox prepare --config \"$RUNNER_TEMP/agentic-job-host.toml\""
+            ),
+            "{file}"
+        );
         let secured = steps
             .iter()
-            .find(|s| s["uses"].as_str() == Some("./.agentic-job-source/secure-host"))
+            .position(|s| s["uses"].as_str() == Some("./.agentic-job-source/secure-host"))
             .unwrap();
         assert_eq!(
-            secured["with"]["config"].as_str(),
+            steps[secured]["with"]["config"].as_str(),
             Some("${{ runner.temp }}/agentic-job-host.toml")
         );
+        assert!(at("The host's configuration") < at(PREPARE), "{file}");
+        assert!(at(PREPARE) < secured, "{file}");
     }
-    // With an image of this source, which holds no agent code,
-    // agentic-job's part of setup comes first, as root, on the file the
-    // image then reads.
-    let doc = definition("agent.yml");
-    let steps = steps(&doc);
-    let at = |name: &str| {
-        steps
-            .iter()
-            .position(|s| s["name"].as_str() == Some(name))
-            .unwrap()
-    };
-    let prepare = steps[at("agentic-job's part of the host's setup")];
-    assert_eq!(
-        prepare["if"].as_str(),
-        Some("${{ inputs.secure-host-image-artifact-id != '' }}")
-    );
-    assert_eq!(
-        prepare["run"].as_str(),
-        Some(
-            "sudo /usr/local/bin/agentic-job sandbox prepare --config \"$RUNNER_TEMP/agentic-job-host.toml\""
-        )
-    );
-    let secured = steps
-        .iter()
-        .position(|s| s["uses"].as_str() == Some("./.agentic-job-source/secure-host"))
-        .unwrap();
-    assert!(at("The host's configuration") < at("agentic-job's part of the host's setup"));
-    assert!(at("agentic-job's part of the host's setup") < secured);
     for (file, name) in [
         ("policy.yml", "Check that the repositories are public"),
         (
@@ -8800,21 +8792,51 @@ fn published_path_requires_the_effective_deployments_executables_and_compatibili
     let host = &job["steps"][0];
     assert!(host["with"]["image-archive"].is_badvalue());
     assert!(host["with"]["check"].is_badvalue());
-    // No other legacy deployment is excused: every new pin must prove the split.
-    for (action, version, identity, missing, different_bytes, failed_call, ok) in [
-        (LEGACY, "0.6.9", "agentic-job", false, false, "", true),
-        (LEGACY, "0.6.12", "agentic-job", false, false, "", false),
+    // No legacy deployment is excused, not even the former pin: the
+    // pinned image must prove the split. The legacy image's single binary
+    // answers as agentic-job; an image behind the pin answers with an
+    // older version.
+    let pinned = step["env"]["ACTION"].as_str().unwrap();
+    let expected = step["env"]["VERSION"].as_str().unwrap();
+    // The record of the deployed pin moves with it.
+    let docs = std::fs::read_to_string(root().join("docs/secure-host.md")).unwrap();
+    for fact in [
+        format!("commit `{pinned}`"),
+        format!("releases/tag/v{expected})"),
+        format!("`secure-host {expected}`"),
+    ] {
+        assert!(docs.contains(&fact), "docs/secure-host.md lacks {fact}");
+    }
+    for (action, reported, identity, missing, different_bytes, failed_call, ok) in [
+        (LEGACY, "0.6.9", "agentic-job", false, false, "", false),
         (LEGACY, "0.6.9", "secure-host", false, false, "", false),
-        (PIN, "0.6.12", "secure-host", false, false, "", true),
-        (PIN, "0.6.12", "agentic-job", false, false, "", false),
-        (PIN, "0.6.12", "secure-host", true, false, "", false),
-        (PIN, "0.6.12", "secure-host", false, true, "", false),
-        (PIN, "0.6.12", "secure-host", false, false, "config", false),
-        (PIN, "0.6.12", "secure-host", false, false, "sandbox", false),
+        (pinned, expected, "agentic-job", false, false, "", false),
+        (pinned, "0.0.0", "secure-host", false, false, "", false),
+        (pinned, expected, "secure-host", false, false, "", true),
+        (pinned, expected, "secure-host", true, false, "", false),
+        (pinned, expected, "secure-host", false, true, "", false),
+        (
+            pinned,
+            expected,
+            "secure-host",
+            false,
+            false,
+            "config",
+            false,
+        ),
+        (
+            pinned,
+            expected,
+            "secure-host",
+            false,
+            false,
+            "sandbox",
+            false,
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let script = format!(
-            "#!/bin/bash\ncase \"$*\" in\n  --version) echo '{identity} {version}' ;;\n  'config --host --string sandbox.runner-user='*) test '{failed_call}' != config ;;\n  'sandbox check') test '{failed_call}' != sandbox ;;\n  *) exit 99 ;;\nesac\n"
+            "#!/bin/bash\ncase \"$*\" in\n  --version) echo '{identity} {reported}' ;;\n  'config --host --string sandbox.runner-user='*) test '{failed_call}' != config ;;\n  'sandbox check') test '{failed_call}' != sandbox ;;\n  *) exit 99 ;;\nesac\n"
         );
         executable(&dir.path().join("agentic-job"), &script);
         if !missing {
@@ -8833,7 +8855,7 @@ fn published_path_requires_the_effective_deployments_executables_and_compatibili
             dir.path(),
             &[
                 ("ACTION", action),
-                ("VERSION", version),
+                ("VERSION", expected),
                 ("BIN_DIR", path(dir.path())),
                 ("GITHUB_STEP_SUMMARY", path(&summary)),
             ],
@@ -8841,14 +8863,16 @@ fn published_path_requires_the_effective_deployments_executables_and_compatibili
         assert_eq!(
             result.status.success(),
             ok,
-            "{action} {identity} {missing} {different_bytes} {failed_call}: {result:?}"
+            "{action} {reported} {identity} {missing} {different_bytes} {failed_call}: {result:?}"
         );
         let summary = std::fs::read_to_string(summary).unwrap_or_default();
         assert_eq!(
-            summary.contains("Standalone published executable"),
-            ok && action != LEGACY
+            summary.contains(&format!(
+                "secure-host v{expected}, expected from actions {pinned}"
+            )),
+            ok,
+            "{summary}"
         );
-        assert_eq!(summary.contains("baseline only"), ok && action == LEGACY);
     }
 }
 
@@ -8909,11 +8933,12 @@ fn the_public_secure_host_forwards_to_the_pinned_action_and_refuses_old_inputs()
     assert_eq!(used, [line.trim()]);
     let version =
         |found: &regex::Captures| -> [u64; 3] { [1, 2, 3].map(|i| found[i].parse().unwrap()) };
-    // v0.6.9 supplies accounts 30–32 in its built-in runner writes, without
-    // the forwarder's former policy override, and query-free diagnostics.
+    // From v0.6.17 the image is standalone and makes no second user, and
+    // agent.yml prepares the host for it whatever the image's source; it
+    // also has #3144's and #3154's runner-read rules.
     assert!(
-        version(&found) >= [0, 6, 9],
-        "{line} predates the required built-in runner storage rules"
+        version(&found) >= [0, 6, 17],
+        "{line} predates the standalone image agent.yml prepares for"
     );
     let cargo = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
     let workspace = Regex::new(r#"(?m)^version = "(\d+)\.(\d+)\.(\d+)"$"#)
