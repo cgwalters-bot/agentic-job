@@ -241,14 +241,15 @@ check:
   tags: [agentic-job-trusted]
   needs: [produce]
   script:
-    - >
-      "$AJ/agentic-job" collect --policy "$AJ/policy.json" --outputs handback
-      --collected "$AJ/collected.json"
     # Refuse anything the producer's artifact already placed at checked/.
     - mkdir checked
+    # So that a detect job can read checked/agent_output.json beside the report.
+    - >
+      "$AJ/agentic-job" collect --policy "$AJ/policy.json" --outputs handback
+      --collected checked/agent_output.json
     - >
       "$AJ/agentic-job" check --policy "$AJ/policy.json" --outputs handback
-      --collected "$AJ/collected.json" --report checked/report.json
+      --collected checked/agent_output.json --report checked/report.json
   artifacts:
     paths: [checked/]
 

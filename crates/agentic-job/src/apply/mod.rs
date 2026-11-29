@@ -180,6 +180,16 @@ pub fn run(args: &Args) -> Result<Exit> {
         "--comment-target-kind is GitLab's: Forgejo numbers issues and pull requests together"
     );
     let policy = Policy::load(&args.policy)?;
+    // A GitLab caller's bundle (policy, report, result) is this pipeline's
+    // alone, as `external-release` holds it: another pipeline's complete
+    // one is refused before any credential is read.
+    if policy
+        .external
+        .as_ref()
+        .is_some_and(|external| external.gitlab.is_some())
+    {
+        crate::external::caller_policy(&policy)?;
+    }
     let checked = Upload {
         detection: args.detection_file.as_deref(),
         ..upload(&args.checked)

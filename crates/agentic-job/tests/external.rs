@@ -636,9 +636,9 @@ fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_
     status(&other, 2);
     let stderr = String::from_utf8_lossy(&other.stderr);
     assert!(stderr.contains("exact implement target/base"), "{stderr}");
-    // Apply, with the detection result FILE if any, in the directory
-    // holding the checked report.
-    let apply = |file: Option<&str>| {
+    // Apply in caller PIPELINE, with the detection result FILE if any, in
+    // the directory holding the checked report.
+    let apply_in = |pipeline: &str, file: Option<&str>| {
         let mut args = vec![
             "apply",
             "--forge",
@@ -655,8 +655,9 @@ fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_
             "https://gitlab.example.com/group/caller/-/pipelines/5001",
         ];
         args.extend(file.iter().flat_map(|file| ["--detection-file", file]));
-        gitlab_command(dir, "5001", &args)
+        gitlab_command(dir, pipeline, &args)
     };
+    let apply = |file| apply_in("5001", file);
     // No publisher takes it without one, even if the caller leaves out
     // external-release.
     const NO_DETECTION: &str = "requires the GitLab caller's detection result";
@@ -777,6 +778,17 @@ fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_
         };
         assert!(stderr.contains(refusal), "{stderr}");
     }
+    // That complete bundle (policy, report and successful result), which
+    // this pipeline's apply takes up to the token, is refused in another
+    // pipeline, as external-release refuses it, before reading a token.
+    let output = apply_in("5009", Some("detection.json"));
+    status(&output, 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("external policy belongs to another caller pipeline")
+            && !stderr.contains("GITLAB_TOKEN"),
+        "{stderr}"
+    );
     let base =
         json!({"repo": "group/sub/project", "ref": "main", "commit": "f".repeat(40)}).to_string();
     let (output, report) = check(&[("outputs.jsonl", NOOP), ("base.json", &base)]);

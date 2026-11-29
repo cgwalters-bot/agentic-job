@@ -264,7 +264,9 @@ Only caller jobs, on caller runners, under the caller's bounds:
    patch, protected-path and size checks.
 4. **Detect** runs the caller's own threat detection with
    `detect --result detection.json` and keeps that file as its artifact
-   ([detection result](#detection-result)).
+   ([detection result](#detection-result)). Its `--checked` directory is
+   check's artifact: `report.json`, any staged patch, and the collected
+   requests as `agent_output.json`, so check collects into `checked/`.
 5. **Apply** takes check's and detect's artifacts through `needs:` and runs
    `external-release --detection-file detection.json` before any write
    ([external.rs](../crates/agentic-job/src/external.rs#L108-L164)). That
@@ -273,7 +275,10 @@ Only caller jobs, on caller runners, under the caller's bounds:
    `run` names that branch from `CI_PIPELINE_ID` is left to the
    implementation. Then it runs
    `apply --forge gitlab --detection-file detection.json`, which checks
-   the result again. A draft merge request is a `Draft:` title
+   the result again. Apply itself also refuses the policy in another
+   caller pipeline before reading any credential, and a staged patch
+   whose bytes differ from the receipt's digest for it. A draft merge
+   request is a `Draft:` title
    ([publishing to GitLab](../docs/safe-outputs.md#publishing-to-gitlab)).
    The publisher token is scoped to apply's environment
    ([secrets](../docs/gitlab.md#publisher-secrets-and-lifecycle)).

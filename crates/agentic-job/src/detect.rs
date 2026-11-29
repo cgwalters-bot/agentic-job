@@ -195,25 +195,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn result_binds_the_pipeline_and_report() {
-        let dir = tempfile::tempdir().unwrap();
-        let report = br#"{"ok":true}"#;
-        std::fs::write(dir.path().join(crate::apply::REPORT_FILE), report).unwrap();
-        let result: DetectionResult =
-            serde_json::from_slice(&detection_result(dir.path(), "5001").unwrap()).unwrap();
-        assert_eq!(
-            result,
-            DetectionResult {
-                outcome: "success".to_owned(),
-                caller_pipeline_id: 5001,
-                report: crate::external::sha256(report),
-            }
-        );
-        assert!(detection_result(dir.path(), "").is_err());
-        assert!(detection_result(&dir.path().join("missing"), "5001").is_err());
-    }
-
-    #[test]
     fn verdict_is_fail_closed() {
         for (text, ok) in [
             (

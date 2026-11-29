@@ -996,6 +996,16 @@ fn checked_patch(
         bytes.len(),
         patch.bytes
     );
+    // An external hand-back's patch is the one the caller's fetch
+    // receipted, which check bound it to: not a same-size substitute
+    // staged after check.
+    if let Some(external) = &policy.external {
+        anyhow::ensure!(
+            external.files.get(&name).map(String::as_str)
+                == Some(format!("sha256:{}", crate::replay::digest(&bytes)).as_str()),
+            "the patch {name} differs from the external receipt's digest"
+        );
+    }
     let rules = PatchRules {
         commit_author: policy.commit_author.as_deref(),
         ..rules
@@ -1493,6 +1503,66 @@ mod tests {
         target.forge = Forge::Gitlab;
     }
 
+    /// A GitLab caller's external identity, for caller pipeline 5001, with
+    /// FILES as its receipt's manifest.
+    fn gitlab_external(files: BTreeMap<String, String>) -> crate::contract::ExternalRun {
+        crate::contract::ExternalRun {
+            caller_repository: "group/caller".to_owned(),
+            caller_run_id: 5001,
+            caller_attempt: 1,
+            repository: "group/producer".to_owned(),
+            run_id: 5002,
+            base_commit: BASE.to_owned(),
+            raw_digest: format!("sha256:{}", crate::replay::digest(b"")),
+            files,
+            gitlab: Some(crate::contract::GitlabCaller {
+                server: "https://gitlab.example.com".to_owned(),
+                caller_project_id: 11,
+            }),
+        }
+    }
+
+    /// An external patch is planned only as the bytes the receipt names:
+    /// a staged substitute of the same size and paths is refused.
+    #[test]
+    fn external_patch_is_the_receipted_one() {
+        let dir = checked(&[pull_request_item()]);
+        let report = std::fs::read(dir.path().join(REPORT_FILE)).unwrap();
+        let digest = |bytes: &[u8]| format!("sha256:{}", crate::replay::digest(bytes));
+        let detection = dir.path().join("detection.json");
+        let result = json!({"outcome": "success", "caller_pipeline_id": 5001,
+            "report": digest(&report)});
+        std::fs::write(&detection, result.to_string()).unwrap();
+        let receipted = patch();
+        let substitute = receipted.replace("+x\n", "+y\n");
+        assert_eq!(substitute.len(), receipted.len());
+        let manifest = BTreeMap::from([(PATCH_NAME.to_owned(), digest(receipted.as_bytes()))]);
+        let refused = "differs from the external receipt's digest";
+        for (staged, files, want) in [
+            (&receipted, manifest.clone(), ""),
+            (&substitute, manifest, refused),
+            (&receipted, BTreeMap::new(), refused),
+        ] {
+            std::fs::write(dir.path().join(PATCH_NAME), staged).unwrap();
+            let (mut policy, mut target) = (policy(), target(None));
+            on_gitlab(dir.path(), &mut policy, &mut target);
+            policy.external = Some(gitlab_external(files));
+            let checked = Upload {
+                detection: Some(&detection),
+                ..upload(dir.path())
+            };
+            match plan(&checked, &policy, &target) {
+                Ok(ops) if want.is_empty() => {
+                    assert!(matches!(ops[0], Op::PullRequest(_)), "{ops:?}")
+                }
+                Err(errors) if !want.is_empty() => {
+                    assert!(errors.join(";").contains(want), "{want}: {errors:?}")
+                }
+                other => panic!("{want:?}: {other:?}"),
+            }
+        }
+    }
+
     /// A GitLab caller's external policy is planned only with a successful
     /// detection result for its caller pipeline and the very report
     /// planned. Without one, as the standalone CLI has none, it is refused.
@@ -1541,20 +1611,11 @@ mod tests {
         for (gitlab, file, want) in cases {
             let (mut policy, mut target) = (policy(), target(None));
             on_gitlab(dir.path(), &mut policy, &mut target);
-            policy.external = Some(crate::contract::ExternalRun {
-                caller_repository: "group/caller".to_owned(),
-                caller_run_id: 5001,
-                caller_attempt: 1,
-                repository: "group/producer".to_owned(),
-                run_id: 5002,
-                base_commit: BASE.to_owned(),
-                raw_digest: digest(b""),
-                files: BTreeMap::new(),
-                gitlab: gitlab.then(|| crate::contract::GitlabCaller {
-                    server: "https://gitlab.example.com".to_owned(),
-                    caller_project_id: 11,
-                }),
-            });
+            let mut external = gitlab_external(BTreeMap::new());
+            if !gitlab {
+                external.gitlab = None;
+            }
+            policy.external = Some(external);
             let path = dir.path().join("detection.json");
             let _ = std::fs::remove_file(&path);
             if let Some(file) = file {

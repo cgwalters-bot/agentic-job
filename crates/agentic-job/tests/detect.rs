@@ -419,29 +419,44 @@ fn stub_detector_gates_and_always_ends_its_run() {
     }
 }
 
-/// A GitLab result names its caller pipeline, or detection does not run.
+/// A GitLab result names its numeric caller pipeline and the checked
+/// report, or detection does not run.
 #[test]
 fn a_result_without_a_pipeline_never_registers() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("report.json"), REPORT).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_agentic-job"))
-        .args([
-            "detect",
-            "--config",
-            "absent",
-            "--task",
-            "absent",
-            "--checked",
-        ])
-        .arg(dir.path())
-        .args(["--model", "stub", "--result"])
-        .arg(dir.path().join("result.json"))
-        .env_remove("CI_PIPELINE_ID")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--result needs CI_PIPELINE_ID"));
-    assert!(!dir.path().join("result.json").exists());
+    for (report, pipeline, error) in [
+        (true, None, "--result needs CI_PIPELINE_ID"),
+        (true, Some(""), "invalid CI_PIPELINE_ID"),
+        (true, Some("pipeline"), "invalid CI_PIPELINE_ID"),
+        (false, Some("5001"), "reading the checked report"),
+    ] {
+        let _ = std::fs::remove_file(dir.path().join("report.json"));
+        if report {
+            std::fs::write(dir.path().join("report.json"), REPORT).unwrap();
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agentic-job"));
+        command
+            .args([
+                "detect",
+                "--config",
+                "absent",
+                "--task",
+                "absent",
+                "--checked",
+            ])
+            .arg(dir.path())
+            .args(["--model", "stub", "--result"])
+            .arg(dir.path().join("result.json"));
+        match pipeline {
+            Some(pipeline) => command.env("CI_PIPELINE_ID", pipeline),
+            None => command.env_remove("CI_PIPELINE_ID"),
+        };
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "{pipeline:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(error), "{pipeline:?}: {stderr}");
+        assert!(!dir.path().join("result.json").exists());
+    }
 }
 
 #[test]
