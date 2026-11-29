@@ -148,9 +148,13 @@ jobs:
       - name: The host's configuration
         # The host image reads the policy from /, not the caller checkout.
         run: >-
-          agentic-job config --host --from .agentic-job/config.toml
+          agentic-job config --host --prepared --from .agentic-job/config.toml
           --string "egress.policy=$GITHUB_WORKSPACE/.github/agentic-job/private-digest/egress.toml"
           > "$RUNNER_TEMP/agentic-job-host.toml"
+      # As agent.yml does, as root: the agents and the helper `run` goes
+      # through, which the secure-host image does not install.
+      - name: agentic-job's part of the host's setup
+        run: sudo /usr/local/bin/agentic-job sandbox prepare --config "$RUNNER_TEMP/agentic-job-host.toml"
       # The last step with root.
       - uses: ./.agentic-job-source/secure-host # zizmor: ignore[self-repository] Execute the policy-selected source checkout, not the caller repository.
         with:

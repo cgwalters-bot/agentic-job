@@ -8,7 +8,9 @@
 //! before the secure-host image, which holds no agent code: the agents,
 //! the managed settings, and this binary as the helper, which reads the
 //! run's tables. The image's setup then keeps that helper
-//! (`[host.prepared]`, which `config --host --prepared` writes).
+//! (`[host.prepared]`, which `config --host --prepared` writes). The
+//! image installs its own binary as `/usr/local/bin/agentic-job`, so
+//! setup scripts find the full CLI via the helper's directory.
 
 use std::fs;
 use std::path::{Path, PathBuf};

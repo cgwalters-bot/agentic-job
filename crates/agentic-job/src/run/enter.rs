@@ -115,7 +115,8 @@ impl Runner for Unconfined {
 impl Sandbox {
     /// This process's own user, with HOME, which is made private to it,
     /// as the agent's home. Commands get the variables `[host] env` of
-    /// CONFIG sets over a fixed language, PATH and the user's names.
+    /// CONFIG sets over a fixed language, PATH and the user's names. On a
+    /// prepared managed host, the full CLI precedes even a configured PATH.
     pub fn own(config: &Config, home: &Path) -> Result<Self> {
         let user = crate::sandbox::host::User::current()?;
         std::fs::DirBuilder::new()
@@ -151,11 +152,25 @@ impl Sandbox {
                     && config.sandbox.isolation != crate::config::Isolation::External
             })
             .map(|(name, value)| (name.to_owned(), value.to_owned()));
-        let env: std::collections::BTreeMap<String, String> = fixed
+        let mut env: std::collections::BTreeMap<String, String> = fixed
             .into_iter()
             .chain(ca)
             .chain(config.sandbox.env.clone())
             .collect();
+        // `sandbox prepare` installed the policy binary as the helper.
+        // The image keeps that copy on a prepared host but installs its
+        // host-only alias in /usr/local/bin. On other hosts the helper
+        // may be stale or host-only; leave their command search unchanged.
+        if config.sandbox.prepared.is_some()
+            && config.sandbox.isolation != crate::config::Isolation::External
+        {
+            let helper_dir = Path::new(crate::sandbox::setup::SELF_COPY)
+                .parent()
+                .and_then(Path::to_str)
+                .context("finding the prepared helper's directory")?;
+            let path = &env["PATH"];
+            env.insert("PATH".to_owned(), format!("{helper_dir}:{path}"));
+        }
         // After the agent, the next check probes.
         crate::sandbox::check::forget_passed()?;
         Ok(Self {
@@ -387,6 +402,24 @@ mod tests {
             5 + ca.len()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_prepared_managed_hosts_prefer_the_full_cli() {
+        let home = tempfile::tempdir().unwrap();
+        for (host, prepared, prefix) in [
+            ("", "[host.prepared]", "/usr/local/libexec:"),
+            ("", "", ""),
+            ("isolation = 'external'", "[host.prepared]", ""),
+        ] {
+            for path in [None, Some("/opt/tools:/usr/local/bin:/usr/bin:/bin")] {
+                let env = path.map_or_else(String::new, |path| format!("env.PATH = '{path}'"));
+                let config = Config::parse(&format!("[host]\n{host}\n{env}\n{prepared}")).unwrap();
+                let sandbox = Sandbox::own(&config, home.path()).unwrap();
+                let path = path.unwrap_or("/usr/local/bin:/usr/bin:/bin");
+                assert!(sandbox.env.contains(&format!("PATH={prefix}{path}")));
+            }
+        }
     }
 
     #[test]

@@ -675,23 +675,28 @@ fn the_configuration_keeps_the_agent_behind_the_allowlist() {
         String::from_utf8_lossy(&output.stderr)
     );
     let host = std::fs::read_to_string(temp.path().join("agentic-job-host.toml")).unwrap();
-    let config: toml::Table = toml::from_str(&host).unwrap();
+    let mut config: toml::Table = toml::from_str(&host).unwrap();
     let hosted = std::fs::read_to_string(root().join(".github/agentic-job/hosted.toml")).unwrap();
     let mut hosted: toml::Table = toml::from_str(&hosted).unwrap();
-    let image = config["sandbox"]["check"]["container-image"]
+    let image = config["host"]["check"]["container-image"]
         .as_str()
-        .unwrap();
+        .unwrap()
+        .to_owned();
+    let image = image.as_str();
     let (registry, image_path) = image.split_once('/').unwrap();
     assert_eq!(registry, "registry.access.redhat.com");
     assert!(image_path.starts_with("ubi10/ubi-minimal@sha256:"));
     assert_eq!(image_path.rsplit_once(':').unwrap().1.len(), 64);
-    assert!(config["sandbox"]["check"].get("containers").is_none());
+    assert!(config["host"]["check"].get("containers").is_none());
     hosted["host"]["check"]
         .as_table_mut()
         .unwrap()
         .insert("container-image".into(), image.into());
-    // `config --host` writes [host] as [sandbox] for the pinned image.
-    assert_eq!(config["sandbox"], hosted["host"]);
+    // The secure-host image installs no agents: the file says the
+    // `sandbox prepare` step before it did.
+    let host_table = config["host"].as_table_mut().unwrap();
+    assert!(host_table.remove("prepared").is_some(), "{host}");
+    assert_eq!(config["host"], hosted["host"]);
     assert_eq!(config["egress"]["proxy"].as_bool(), Some(true));
     let policy = config["egress"]["policy"].as_str().unwrap();
     assert!(Path::new(policy).is_absolute(), "{policy}");
@@ -824,6 +829,15 @@ fn the_workflow_composes_the_private_path() {
         .position(|step| step["uses"].as_str() == Some("./.agentic-job-source/secure-host"))
         .unwrap();
     assert!(index("Admit the private run") < network && network < secure_host);
+    // As agent.yml does: the agents go on as root, before secure-host.
+    let prepare = index("agentic-job's part of the host's setup");
+    assert!(index("The host's configuration") < prepare && prepare < secure_host);
+    assert_eq!(
+        steps[prepare]["run"].as_str(),
+        Some(
+            "sudo /usr/local/bin/agentic-job sandbox prepare --config \"$RUNNER_TEMP/agentic-job-host.toml\""
+        )
+    );
     let temp = tempfile::tempdir().unwrap();
     assert!(!script(&steps[network], temp.path(), &[]).status.success());
     let admit = &steps[index("Admit the private run")];

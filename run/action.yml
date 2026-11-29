@@ -211,7 +211,7 @@ runs:
       run: |
         case "$PROFILE" in implement|comment|review) ;; *) echo '::error::unknown fake-profile'; exit 1 ;; esac
         mkdir -p -m 0700 "$RUNNER_HOME"
-        env -i -C "$RUNNER_HOME" HOME="$RUNNER_HOME" LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin sh -s < "$ACTION/../workflow/dispatch-$PROFILE.sh"
+        env -i -C "$RUNNER_HOME" HOME="$RUNNER_HOME" LANG=C.UTF-8 PATH=/usr/local/libexec:/usr/local/bin:/usr/bin:/bin sh -s < "$ACTION/../workflow/dispatch-$PROFILE.sh"
     # The agent holds the token and could leak it, so it must not write.
     # A classic personal access token names its scopes, and one with any
     # but read scopes is refused here. Job, App and fine-grained tokens

@@ -48,6 +48,9 @@ def main():
     # `agentic-job config` writes [host]; [sandbox] is its deprecated name
     # (agentic-job#2071), which the binary refuses beside it.
     env.update(config.get('host', config.get('sandbox', {})).get('env', {}))
+    # After secure-host setup, the prepared helper is the full CLI. Keep
+    # the image's /usr/local/bin alias for the host action itself.
+    env['PATH'] = '/usr/local/libexec:' + env['PATH']
     sys.exit(subprocess.run([str(installed)], cwd=home, env=env, check=False).returncode)
 
 

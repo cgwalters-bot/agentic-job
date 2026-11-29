@@ -535,8 +535,10 @@ jobs:
           AGENT_USER: runner
         run: python3 .agentic-job-source/workflow/runner-setup.py admit
       - run: agentic-job secure-host inference .agentic-job/config.toml
-      # The host's configuration but for the setup script, run below.
-      - run: agentic-job config --host --no-script --from .agentic-job/config.toml > "$RUNNER_TEMP/agentic-job-host.toml"
+      # The host's configuration but for the setup script, run below,
+      # and, as root, the agents and helper the secure-host image lacks.
+      - run: agentic-job config --host --prepared --from .agentic-job/config.toml > "$RUNNER_TEMP/agentic-job-host.toml"
+      - run: sudo /usr/local/bin/agentic-job sandbox prepare --config "$RUNNER_TEMP/agentic-job-host.toml"
       - uses: ./.agentic-job-source/secure-host
         with:
           config: ${{ runner.temp }}/agentic-job-host.toml
@@ -551,6 +553,8 @@ jobs:
           runner-home: ${{ runner.temp }}/agent-home
           github-token: ${{ github.token }}
       # Your later steps: the runner's user, without root.
+      # Use /usr/local/libexec/agentic-job if you need the full CLI;
+      # the image's /usr/local/bin/agentic-job is the host-only CLI.
       - env:
           EXIT: ${{ steps.run.outputs.exit }}
         run: echo "the agent's exit state was $EXIT"
@@ -691,7 +695,9 @@ after its network join and before secure-host, as
 Its secure-host step names `./.agentic-job-source/secure-host`, which
 forwards to `cgwalters-forge/actions/secure-host` and refuses `binary`;
 the old action with a second user is gone. Give it the policy job's
-configuration through `agentic-job config --host --no-script`, run the
+configuration through `agentic-job config --host --prepared`, after
+`sudo /usr/local/bin/agentic-job sandbox prepare` on that file (the
+pinned image, from v0.6.17, installs no agents), run the
 configuration's setup script after it with `workflow/runner-setup.py
 setup`, and give `run` a `runner-home`, which it requires, and drop
 `id-token` from the job, as

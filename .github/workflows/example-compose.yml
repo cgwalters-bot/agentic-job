@@ -95,7 +95,9 @@ jobs:
       allow: .github/agentic-job/allow.toml
       config: .github/agentic-job/hosted.toml
       agent: fake
-      fake-profile: comment
+      # Repository-local acceptance fixture: exercise the full CLI from
+      # setup.script. Other callers can use fake-profile: comment instead.
+      setup: workflow/dispatch-comment.sh
       # Nothing counts model requests without an inference proxy, and a
       # cap that nothing counts is refused. For claude, opencode or vibe, the
       # proxy and how the run proves itself, without fake-profile:
@@ -180,7 +182,12 @@ jobs:
       # The policy job's configuration for the host, but for
       # `setup.script`, which the step after secure-host runs.
       - name: The host's configuration
-        run: agentic-job config --host --no-script --from .agentic-job/config.toml > "$RUNNER_TEMP/agentic-job-host.toml"
+        run: agentic-job config --host --prepared --from .agentic-job/config.toml > "$RUNNER_TEMP/agentic-job-host.toml"
+      # As agent.yml does, as root: the agents and the helper `run` goes
+      # through, which the secure-host image does not install.
+      - name: agentic-job's part of the host's setup
+        # By path: sudo's secure_path on RHEL leaves out /usr/local/bin.
+        run: sudo /usr/local/bin/agentic-job sandbox prepare --config "$RUNNER_TEMP/agentic-job-host.toml"
       # cgwalters-forge/actions/secure-host, through the forwarder of the
       # policy job's commit, which pins it: the last step with root.
       - uses: ./.agentic-job-source/secure-host # zizmor: ignore[self-repository] Execute the policy-selected source checkout, not the caller repository.
@@ -188,7 +195,7 @@ jobs:
           config: ${{ runner.temp }}/agentic-job-host.toml
       # As agent.yml does: what `[preflight]` asks of the host, proved as
       # the agent's user before anything of the run's; without it, nothing.
-      # The policy-uploaded binary, not the host image's older CLI on PATH.
+      # The policy-uploaded binary, not the host-only CLI on PATH.
       - name: Capability preflight
         run: |
           chmod +x .agentic-job/agentic-job

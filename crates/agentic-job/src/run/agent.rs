@@ -699,11 +699,10 @@ pub fn claude_env(endpoint: &Endpoint, token: &Token) -> BTreeMap<&'static str, 
 /// a target repository's settings cannot then send the conversation
 /// elsewhere.
 ///
-/// `sandbox setup` writes them, and in an agent job that is the pinned
-/// secure-host image's binary, a release, while `run` is the policy
-/// job's, which may be newer: `run` refuses any difference, so a key
-/// added here stops every such run until the pin moves to a release that
-/// writes it (#2194); `front` already waits for one. What is not about
+/// `sandbox setup` or `sandbox prepare` writes them, and `run` refuses
+/// any difference. In an agent job `sandbox prepare` is the policy job's
+/// binary, as `run` is; a host set up by an older release lacks a key
+/// added here, which stops its runs (#2194). What is not about
 /// where inference goes or what the agent may run without asking belongs
 /// in [`claude_user_settings`].
 pub fn claude_managed_settings(endpoint: &Endpoint) -> Value {
