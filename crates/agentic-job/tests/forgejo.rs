@@ -93,8 +93,9 @@ fn step<'a>(doc: &'a Yaml, job: &str, id: &str) -> &'a Yaml {
 type Outputs = HashMap<String, String>;
 
 /// Runs step ID of JOB as a runner would, in the job's own TEMP, with
-/// ENV over the caller's environment, the checkout's binary first on
-/// `PATH` (ENV's, if it has one), and no proxy, job token or role bindings.
+/// ENV over the caller's environment, and no proxy, job token or role
+/// bindings. The checkout's binary is not on `PATH`: the job runs the one
+/// its install step placed in TEMP.
 fn run_step(
     doc: &Yaml,
     job: &str,
@@ -102,16 +103,6 @@ fn run_step(
     temp: &Path,
     env: &[(&str, String)],
 ) -> (Output, Outputs) {
-    let path = match env.iter().find(|(name, _)| *name == "PATH") {
-        Some((_, path)) => path.into(),
-        None => std::env::var_os("PATH").unwrap(),
-    };
-    let path = std::env::join_paths(
-        [Path::new(BIN).parent().unwrap().to_owned()]
-            .into_iter()
-            .chain(std::env::split_paths(&path)),
-    )
-    .unwrap();
     let file = temp.join(format!("{id}.output"));
     std::fs::write(&file, "").unwrap();
     let mut command = Command::new("bash");
@@ -132,7 +123,6 @@ fn run_step(
         .env("RUNNER_TEMP", temp)
         .env("FORGEJO_OUTPUT", &file)
         .envs(env.iter().map(|(name, value)| (name, value)))
-        .env("PATH", path)
         .output()
         .unwrap();
     let outputs: Outputs = std::fs::read_to_string(&file)
@@ -256,14 +246,190 @@ fn forgejo_dispatch_places_the_publishing_credential() {
     assert!(no_publishing_credentials(publish, &other));
     // The runner sets FORGEJO_TOKEN to the automatic token in every job.
     let script = step(&doc, "publish", "publish")["run"].as_str().unwrap();
-    assert!(script.contains("FORGEJO_TOKEN=\"$id_token\" agentic-job apply "));
+    assert!(script.contains("FORGEJO_TOKEN=\"$id_token\" \"$RUNNER_TEMP/bin/agentic-job\" apply "));
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The jobs of the trial, each of which installs `agentic-job`.
+const JOBS: [&str; 3] = ["produce", "check", "publish"];
+
+/// A `PATH` with the tools the install step needs, as on a stock image
+/// that supplies no `agentic-job`.
+const STOCK_PATH: &str = "/usr/bin:/bin";
+
+/// Runs JOB's install step into `runner_temp`, from there, on a stock
+/// image, with `overrides` in place of its own environment where given.
+fn install(doc: &Yaml, job: &str, runner_temp: &Path, overrides: &[(&str, &str)]) -> Output {
+    let step = step(doc, job, "install");
+    let mut command = Command::new("bash");
+    command
+        .args(["-eo", "pipefail", "-c", step["run"].as_str().unwrap()])
+        .current_dir(runner_temp)
+        .env("RUNNER_TEMP", runner_temp)
+        .env("PATH", STOCK_PATH);
+    for (name, value) in step["env"].as_hash().unwrap() {
+        command.env(name.as_str().unwrap(), value.as_str().unwrap());
+    }
+    command.envs(overrides.iter().copied());
+    command.output().unwrap()
+}
+
+/// What a mirror serving the checkout's binary at `url` sets in place of
+/// the release's URL, digest and size cap. A debug build is larger than
+/// the cap allows a release.
+fn checkout_mirror(url: &str) -> [(&'static str, String); 3] {
+    let bin = std::fs::read(BIN).unwrap();
+    [
+        ("AGENTIC_JOB_URL", url.to_owned()),
+        ("AGENTIC_JOB_SHA256", sha256_hex(&bin)),
+        ("MAX_BYTES", bin.len().to_string()),
+    ]
+}
+
+/// Installs the checkout's binary through JOB's install step, as a mirror
+/// would serve a release.
+fn install_checkout_binary(doc: &Yaml, job: &str, runner_temp: &Path) {
+    let mirror = checkout_mirror(&format!("file://{BIN}"));
+    let overrides: Vec<(&str, &str)> = mirror
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let output = install(doc, job, runner_temp, &overrides);
+    assert_success("install", &output);
+    assert_downloaded(runner_temp);
+}
+
+/// Asserts that the install step into `runner_temp` downloaded its
+/// binary rather than linking an image's.
+fn assert_downloaded(runner_temp: &Path) {
+    let installed = runner_temp.join("bin/agentic-job");
+    let meta = std::fs::symlink_metadata(&installed).unwrap();
+    assert!(meta.is_file(), "{installed:?}: {meta:?}");
+}
+
+/// The workflow as a caller mirroring the checkout's binary at `url`
+/// commits it.
+fn mirrored_dispatch_source(url: &str) -> String {
+    let mut source = dispatch_source();
+    for (name, value) in checkout_mirror(url) {
+        let pinned = regex::Regex::new(&format!("(?m)^( +{name}: ).*$")).unwrap();
+        assert_eq!(pinned.find_iter(&source).count(), JOBS.len(), "{name}");
+        source = pinned
+            .replace_all(&source, format!("${{1}}'{value}'"))
+            .into_owned();
+    }
+    let doc = dispatch(&source);
+    for job in JOBS {
+        assert_eq!(
+            step(&doc, job, "install")["env"]["AGENTIC_JOB_URL"].as_str(),
+            Some(url)
+        );
+    }
+    source
 }
 
 #[test]
-fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
+fn forgejo_dispatch_installs_only_the_pinned_binary() {
     let doc = dispatch(&dispatch_source());
+    // Every job installs the same release, so one pin moves them all.
+    let produce = step(&doc, "produce", "install");
+    for job in JOBS {
+        let install = step(&doc, job, "install");
+        assert_eq!(install["env"], produce["env"], "{job}");
+        assert_eq!(install["run"], produce["run"], "{job}");
+    }
+    let pinned = produce["env"]["AGENTIC_JOB_SHA256"].as_str().unwrap();
+    assert!(
+        regex::Regex::new("^[0-9a-f]{64}$")
+            .unwrap()
+            .is_match(pinned)
+    );
     let temp = tempfile::tempdir().unwrap();
-    let bounds = temp.path().join("bounds.toml");
+    // A mirror the workflow names installs without overrides.
+    let mirrored = dispatch(&mirrored_dispatch_source(&format!("file://{BIN}")));
+    let mirror = temp.path().join("mirror");
+    std::fs::create_dir(&mirror).unwrap();
+    assert_success("mirror", &install(&mirrored, "publish", &mirror, &[]));
+    assert_downloaded(&mirror);
+    let impostor = temp.path().join("impostor");
+    std::fs::write(&impostor, "#!/bin/sh\n").unwrap();
+    let impostor_url = format!("file://{}", impostor.display());
+    // An image's own binary is used as it is, without a download, whether
+    // PATH names its directory absolutely or relative to the step's.
+    for case in ["absolute", "relative"] {
+        let linked = temp.path().join(case);
+        let image = linked.join("image");
+        std::fs::create_dir_all(&image).unwrap();
+        let image_bin = image.join("agentic-job");
+        std::fs::write(&image_bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&image_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let entry = match case {
+            "absolute" => image.display().to_string(),
+            _ => "image".to_owned(),
+        };
+        let image_path = format!("{entry}:{STOCK_PATH}");
+        let output = install(
+            &doc,
+            "check",
+            &linked,
+            &[("PATH", &image_path), ("AGENTIC_JOB_URL", &impostor_url)],
+        );
+        assert_success(case, &output);
+        let installed = linked.join("bin/agentic-job");
+        assert_eq!(std::fs::read_link(&installed).unwrap(), image_bin, "{case}");
+        assert!(!linked.join("bin/download").exists(), "{case}");
+        // Later steps run it from elsewhere.
+        assert_success(case, &Command::new(&installed).output().unwrap());
+    }
+    let bin_url = format!("file://{BIN}");
+    let bin_digest = sha256_hex(&std::fs::read(BIN).unwrap());
+    type Overrides<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(&str, Overrides, &str); 2] = [
+        (
+            "wrong digest",
+            &[("AGENTIC_JOB_URL", &impostor_url)],
+            "is not the pinned agentic-job",
+        ),
+        (
+            "over the size cap",
+            &[
+                ("AGENTIC_JOB_URL", &bin_url),
+                ("AGENTIC_JOB_SHA256", &bin_digest),
+                ("MAX_BYTES", "1024"),
+            ],
+            "Exceeded the maximum allowed file size",
+        ),
+    ];
+    for (case, overrides, message) in cases {
+        let runner_temp = temp.path().join(case.replace(' ', "-"));
+        std::fs::create_dir(&runner_temp).unwrap();
+        let output = install(&doc, "produce", &runner_temp, overrides);
+        assert!(!output.status.success(), "{case}: {output:?}");
+        let said = [&output.stdout, &output.stderr].map(|out| String::from_utf8_lossy(out));
+        assert!(
+            said.iter().any(|s| s.contains(message)),
+            "{case}: {output:?}"
+        );
+        let bin = runner_temp.join("bin");
+        assert!(!bin.join("agentic-job").exists(), "{case}");
+        // Never made executable.
+        if let Ok(meta) = std::fs::metadata(bin.join("download")) {
+            assert_eq!(meta.permissions().mode() & 0o111, 0, "{case}");
+        }
+    }
+}
+
+/// Writes bounds without a byte limit under TEMP, pinned by the runner's
+/// configuration; their path and the environment the trial's jobs see.
+fn trial_without_a_byte_limit(temp: &Path) -> (PathBuf, Vec<(&'static str, String)>) {
+    let bounds = temp.join("bounds.toml");
     std::fs::write(
         &bounds,
         r#"hosts = ["forge.example"]
@@ -280,9 +446,10 @@ create_pull_request = { max = 1 }
 "#,
     )
     .unwrap();
+    let bounds_digest = sha256_hex(&std::fs::read(&bounds).unwrap());
     // Stub only the remote base lookup; policy, collect and check use the
-    // checkout binary exactly as they would a runner-provided binary.
-    let stub = temp.path().join("stub");
+    // binary the install step placed.
+    let stub = temp.join("stub");
     std::fs::create_dir(&stub).unwrap();
     let git = stub.join("git");
     std::fs::write(&git, "#!/bin/sh\nprintf '%040d\\trefs/heads/main\\n' 1\n").unwrap();
@@ -290,9 +457,10 @@ create_pull_request = { max = 1 }
     let path = std::env::var_os("PATH").unwrap();
     let path =
         std::env::join_paths([stub].into_iter().chain(std::env::split_paths(&path))).unwrap();
-    let env = [
+    let env = vec![
         ("PATH", path.into_string().unwrap()),
         ("AGENT_BOUNDS", bounds.to_str().unwrap().to_owned()),
+        ("AGENT_BOUNDS_SHA256", bounds_digest),
         ("FORGEJO_URL", "https://forge.example".to_owned()),
         ("TARGET_REPO", "example/target".to_owned()),
         ("TARGET_BASE", "main".to_owned()),
@@ -303,21 +471,29 @@ create_pull_request = { max = 1 }
         ("DEFAULT_BRANCH", "main".to_owned()),
         ("FORGEJO_REF", "refs/heads/main".to_owned()),
     ];
-    // Each job has a temporary directory of its own.
-    let produce = temp.path().join("produce");
-    let check = temp.path().join("check");
+    (bounds, env)
+}
+
+/// What the trial's produce and check steps wrote and logged, by step ID,
+/// run with ENV in PRODUCE and CHECK, where each job's install step ran;
+/// asserts that check accepted one draft.
+fn accepted_trial(
+    doc: &Yaml,
+    env: &[(&str, String)],
+    produce: &Path,
+    check: &Path,
+) -> (HashMap<String, Outputs>, HashMap<&'static str, Vec<u8>>) {
     let mut written = HashMap::new();
     let mut logs = HashMap::new();
     for (job, id, temp) in [
-        ("produce", "admit", &produce),
-        ("produce", "produce", &produce),
-        ("check", "verify", &check),
+        ("produce", "admit", produce),
+        ("produce", "produce", produce),
+        ("check", "verify", check),
     ] {
-        std::fs::create_dir_all(temp).unwrap();
-        let needed = needs_env(&doc, job, id, &written);
+        let needed = needs_env(doc, job, id, &written);
         let mut env = env.to_vec();
         env.extend(borrowed(&needed));
-        let (output, outputs) = run_step(&doc, job, id, temp, &env);
+        let (output, outputs) = run_step(doc, job, id, temp, &env);
         assert_success(id, &output);
         written.insert(id.to_owned(), outputs);
         logs.insert(id, output.stdout);
@@ -328,6 +504,61 @@ create_pull_request = { max = 1 }
     assert_eq!(report["ok"], true, "{report}");
     assert_eq!(report["items"][0]["draft"], true, "{report}");
     assert!(checked.join("aw-agent-run-451.patch").is_file());
+    (written, logs)
+}
+
+/// The workflow as shipped, with its pinned release fetched from where it
+/// names, accepts bounds the release supports.
+#[test]
+#[ignore = "downloads the pinned release; CI's forgejo job runs it"]
+fn forgejo_dispatch_pinned_release_accepts_bounds() {
+    let doc = dispatch(&dispatch_source());
+    let temp = tempfile::tempdir().unwrap();
+    let (_, env) = trial_without_a_byte_limit(temp.path());
+    let produce = temp.path().join("produce");
+    let check = temp.path().join("check");
+    for (job, temp) in [("produce", &produce), ("check", &check)] {
+        std::fs::create_dir(temp).unwrap();
+        assert_success("install", &install(&doc, job, temp, &[]));
+        assert_downloaded(temp);
+    }
+    accepted_trial(&doc, &env, &produce, &check);
+}
+
+#[test]
+fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
+    let doc = dispatch(&dispatch_source());
+    let temp = tempfile::tempdir().unwrap();
+    let (bounds, env) = trial_without_a_byte_limit(temp.path());
+    // Each job has a temporary directory of its own.
+    let produce = temp.path().join("produce");
+    let check = temp.path().join("check");
+    for (job, temp) in [("produce", &produce), ("check", &check)] {
+        std::fs::create_dir(temp).unwrap();
+        install_checkout_binary(&doc, job, temp);
+    }
+
+    // The pin holds for the file `policy` reads, whatever path names it:
+    // other valid bounds at a newline-suffixed name are refused.
+    let mut other = bounds.clone().into_os_string();
+    other.push("\n");
+    let other = PathBuf::from(other);
+    let widened = std::fs::read_to_string(&bounds)
+        .unwrap()
+        .replace("max_outputs = 1", "max_outputs = 2");
+    std::fs::write(&other, widened).unwrap();
+    let mut redirected = env.to_vec();
+    redirected.push(("AGENT_BOUNDS", other.to_str().unwrap().to_owned()));
+    let (refused, _) = run_step(&doc, "produce", "produce", &produce, &redirected);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("not the pinned"),
+        "{refused:?}"
+    );
+    assert!(!produce.join("handback").exists(), "{refused:?}");
+
+    let (written, logs) = accepted_trial(&doc, &env, &produce, &check);
+    let checked = check.join("checked");
 
     // Retention is off unless the runner names a directory.
     let run = |id: &str, retain: Option<&Path>| {
@@ -409,7 +640,8 @@ create_pull_request = { max = 1 }
         (&issuer, &issuer, true),
     ] {
         let publish = temp.path().join("publish");
-        std::fs::create_dir_all(&publish).unwrap();
+        std::fs::create_dir(&publish).unwrap();
+        install_checkout_binary(&doc, "publish", &publish);
         let mut env = env.to_vec();
         env.extend(borrowed(&needed));
         env.extend([
@@ -1036,6 +1268,7 @@ fn scripted_dispatch(forge: &Forge, dir: &Path) {
     let temp = dir.join("produce");
     let check = dir.join("check");
     std::fs::create_dir(&temp).unwrap();
+    install_checkout_binary(&doc, "produce", &temp);
 
     let caller = [
         ("FORGEJO_URL", forge.server.clone()),
@@ -1062,6 +1295,7 @@ fn scripted_dispatch(forge: &Forge, dir: &Path) {
     // The check job, given the hand-off HANDBACK.
     let verify = |handback: &Outputs| {
         std::fs::create_dir(&check).unwrap();
+        install_checkout_binary(&doc, "check", &check);
         let written = HashMap::from([("produce".to_owned(), handback.clone())]);
         let needed = needs_env(&doc, "check", "verify", &written);
         let env = with(&borrowed(&needed));
@@ -1200,12 +1434,7 @@ fn scripted_dispatch(forge: &Forge, dir: &Path) {
     assert!(!temp.join("handback").exists(), "{redirected:?}");
 
     // Bounds held to the pin the runner's configuration sets.
-    let bounds = std::fs::read(dir.join("publishing.toml")).unwrap();
-    let digest: String = ring::digest::digest(&ring::digest::SHA256, &bounds)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let digest = sha256_hex(&std::fs::read(dir.join("publishing.toml")).unwrap());
     let pinned = [("AGENT_BOUNDS_SHA256", digest)];
     // A pin set but empty is refused, not dropped.
     for (pin, refusal) in [
@@ -1782,7 +2011,7 @@ impl Drop for Runner {
 /// server's registration SECRET, and starts it in a directory of its own
 /// in DIR. A host runner hands its own environment to every job, so it
 /// starts from an empty one but for `HOME` and a `PATH` that finds the
-/// checkout's binary.
+/// checkout's binary, as an image's own.
 fn runner(forge: &Forge, dir: &Path, repo: &str, label: &str, secret: &str) -> Runner {
     let output = forge.cli(&[
         "forgejo-cli",

@@ -79,6 +79,38 @@ jobs:
             echo '::error::Only an opted-in implement trial on the default branch is supported; agent sessions are not wired'
             exit 1
           fi
+      # An image that supplies `agentic-job` on PATH, pinned with the image
+      # by the runner's configuration, keeps using it: bounds may need a
+      # newer build than the release. A stock image gets the pinned release.
+      # The digest is checked before the file is made executable, so a
+      # changed release or mirror never runs. To mirror without egress,
+      # upload the same file to your forge and change only the URL; keep
+      # the digest. Each job runs on a runner of its own and installs the
+      # same way.
+      - name: Install agentic-job
+        id: install
+        shell: bash
+        env:
+          AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.18/agentic-job-x86_64-unknown-linux-musl
+          AGENTIC_JOB_SHA256: dac057ebc2c246e675312c5ade48b8edf4460ed375a3c772fea1ef399f6e3f39
+          # Bounds what a wrong URL can write; the release is far smaller.
+          MAX_BYTES: '67108864'
+        run: |
+          bin="$RUNNER_TEMP/bin"
+          mkdir -m 700 -- "$bin"
+          if image=$(type -P agentic-job); then
+            # A relative PATH entry would leave the link dangling.
+            [[ $image == /* ]] || image="$PWD/$image"
+            echo "Using the image's $image instead of the pinned release"
+            ln -s -- "$image" "$bin/agentic-job"
+            exit 0
+          fi
+          curl -fsSL --retry 3 --max-time 120 --max-filesize "$MAX_BYTES" -- "$AGENTIC_JOB_URL" | head -c "$((MAX_BYTES + 1))" > "$bin/download"
+          [[ $(stat -c %s -- "$bin/download") -le $MAX_BYTES ]] || { echo "::error::$AGENTIC_JOB_URL is over $MAX_BYTES bytes"; exit 1; }
+          echo "$AGENTIC_JOB_SHA256  $bin/download" | sha256sum --check --strict --quiet - ||
+            { echo "::error::$AGENTIC_JOB_URL is not the pinned agentic-job (sha256 $AGENTIC_JOB_SHA256)"; exit 1; }
+          chmod 700 -- "$bin/download"
+          mv -- "$bin/download" "$bin/agentic-job"
       - name: Produce a deterministic hand-back
         id: produce
         shell: bash
@@ -88,7 +120,7 @@ jobs:
           # AGENT_BOUNDS_SHA256, when the runner's `runner.envs` sets it, holds
           # the bounds file to the runner operator's digest. Set but empty, it
           # is still passed, and policy refuses it rather than run unpinned.
-          agentic-job policy --allow "$AGENT_BOUNDS" ${AGENT_BOUNDS_SHA256+--allow-sha256 "$AGENT_BOUNDS_SHA256"} \
+          "$RUNNER_TEMP/bin/agentic-job" policy --allow "$AGENT_BOUNDS" ${AGENT_BOUNDS_SHA256+--allow-sha256 "$AGENT_BOUNDS_SHA256"} \
             --repo "$TARGET_REPO" --base "$TARGET_BASE" \
             --clone-url "$clone_url" --kind branch --outputs create_pull_request --max-outputs 1 > "$RUNNER_TEMP/policy.json"
           # Forgejo's automatic job credential can write to the dispatch repository.
@@ -136,6 +168,31 @@ jobs:
       report: ${{ steps.verify.outputs.report }}
       patch: ${{ steps.verify.outputs.patch }}
     steps:
+      # As in produce.
+      - name: Install agentic-job
+        id: install
+        shell: bash
+        env:
+          AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.18/agentic-job-x86_64-unknown-linux-musl
+          AGENTIC_JOB_SHA256: dac057ebc2c246e675312c5ade48b8edf4460ed375a3c772fea1ef399f6e3f39
+          # Bounds what a wrong URL can write; the release is far smaller.
+          MAX_BYTES: '67108864'
+        run: |
+          bin="$RUNNER_TEMP/bin"
+          mkdir -m 700 -- "$bin"
+          if image=$(type -P agentic-job); then
+            # A relative PATH entry would leave the link dangling.
+            [[ $image == /* ]] || image="$PWD/$image"
+            echo "Using the image's $image instead of the pinned release"
+            ln -s -- "$image" "$bin/agentic-job"
+            exit 0
+          fi
+          curl -fsSL --retry 3 --max-time 120 --max-filesize "$MAX_BYTES" -- "$AGENTIC_JOB_URL" | head -c "$((MAX_BYTES + 1))" > "$bin/download"
+          [[ $(stat -c %s -- "$bin/download") -le $MAX_BYTES ]] || { echo "::error::$AGENTIC_JOB_URL is over $MAX_BYTES bytes"; exit 1; }
+          echo "$AGENTIC_JOB_SHA256  $bin/download" | sha256sum --check --strict --quiet - ||
+            { echo "::error::$AGENTIC_JOB_URL is not the pinned agentic-job (sha256 $AGENTIC_JOB_SHA256)"; exit 1; }
+          chmod 700 -- "$bin/download"
+          mv -- "$bin/download" "$bin/agentic-job"
       - name: Check the hand-back against caller bounds
         id: verify
         shell: bash
@@ -157,11 +214,11 @@ jobs:
           base64 -d <<< "$HANDBACK_PATCH" > "$handback/$patch"
           # The policy comes from the runner's bounds, not the producer, and
           # an empty pin is refused as in produce.
-          agentic-job policy --allow "$AGENT_BOUNDS" ${AGENT_BOUNDS_SHA256+--allow-sha256 "$AGENT_BOUNDS_SHA256"} \
+          "$RUNNER_TEMP/bin/agentic-job" policy --allow "$AGENT_BOUNDS" ${AGENT_BOUNDS_SHA256+--allow-sha256 "$AGENT_BOUNDS_SHA256"} \
             --repo "$TARGET_REPO" --base "$TARGET_BASE" \
             --clone-url "${FORGEJO_URL%/}/$TARGET_REPO" --kind branch --outputs create_pull_request --max-outputs 1 > "$checked/policy.json"
-          agentic-job collect --policy "$checked/policy.json" --outputs "$handback" --collected "$RUNNER_TEMP/collected.json"
-          agentic-job check --policy "$checked/policy.json" --outputs "$handback" --collected "$RUNNER_TEMP/collected.json" \
+          "$RUNNER_TEMP/bin/agentic-job" collect --policy "$checked/policy.json" --outputs "$handback" --collected "$RUNNER_TEMP/collected.json"
+          "$RUNNER_TEMP/bin/agentic-job" check --policy "$checked/policy.json" --outputs "$handback" --collected "$RUNNER_TEMP/collected.json" \
             --report "$checked/report.json" --run-id "$FORGEJO_RUN_ID" --stage "$checked"
           # Masked as in produce.
           hand_off() { local value; value=$(base64 -w0 < "$2"); echo "::add-mask::$value"; printf '%s=%s\n' "$1" "$value" >> "$FORGEJO_OUTPUT"; }
@@ -212,6 +269,31 @@ jobs:
     timeout-minutes: 5
     enable-openid-connect: true
     steps:
+      # As in produce.
+      - name: Install agentic-job
+        id: install
+        shell: bash
+        env:
+          AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.18/agentic-job-x86_64-unknown-linux-musl
+          AGENTIC_JOB_SHA256: dac057ebc2c246e675312c5ade48b8edf4460ed375a3c772fea1ef399f6e3f39
+          # Bounds what a wrong URL can write; the release is far smaller.
+          MAX_BYTES: '67108864'
+        run: |
+          bin="$RUNNER_TEMP/bin"
+          mkdir -m 700 -- "$bin"
+          if image=$(type -P agentic-job); then
+            # A relative PATH entry would leave the link dangling.
+            [[ $image == /* ]] || image="$PWD/$image"
+            echo "Using the image's $image instead of the pinned release"
+            ln -s -- "$image" "$bin/agentic-job"
+            exit 0
+          fi
+          curl -fsSL --retry 3 --max-time 120 --max-filesize "$MAX_BYTES" -- "$AGENTIC_JOB_URL" | head -c "$((MAX_BYTES + 1))" > "$bin/download"
+          [[ $(stat -c %s -- "$bin/download") -le $MAX_BYTES ]] || { echo "::error::$AGENTIC_JOB_URL is over $MAX_BYTES bytes"; exit 1; }
+          echo "$AGENTIC_JOB_SHA256  $bin/download" | sha256sum --check --strict --quiet - ||
+            { echo "::error::$AGENTIC_JOB_URL is not the pinned agentic-job (sha256 $AGENTIC_JOB_SHA256)"; exit 1; }
+          chmod 700 -- "$bin/download"
+          mv -- "$bin/download" "$bin/agentic-job"
       - name: Publish the checked draft from the bot's fork
         id: publish
         shell: bash
@@ -242,6 +324,6 @@ jobs:
           id_token=$(curl -q -fsS --proto '=https,http' -G --data-urlencode "audience=$AUDIENCE" \
             -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" -- "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -er '.value')
           echo "::add-mask::$id_token"
-          FORGEJO_TOKEN="$id_token" agentic-job apply --forge forgejo --server "$server" --repo "$TARGET_REPO" \
+          FORGEJO_TOKEN="$id_token" "$RUNNER_TEMP/bin/agentic-job" apply --forge forgejo --server "$server" --repo "$TARGET_REPO" \
             --policy "$checked/policy.json" --checked "$checked" --push-repo "$push_repo" \
             --run-url "$server/$FORGEJO_REPOSITORY/actions/runs/$FORGEJO_RUN_NUMBER"
