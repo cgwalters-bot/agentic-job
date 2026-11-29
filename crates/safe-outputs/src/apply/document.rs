@@ -8,12 +8,16 @@ use super::roles::Role;
 use crate::contract::{COMMIT_RE, is_login};
 use crate::document::{Document, Settings, is_id};
 
+/// Writes DOCUMENT's gist and comments on ISSUE of REPO with its link and
+/// summary, ended by FOOTER, the policy's provenance footer, where there
+/// is one.
 pub(super) fn publish(
     github: &Github,
     document: &Document,
     settings: &Settings,
     repo: &str,
     issue: u64,
+    footer: Option<&str>,
 ) -> Result<Value> {
     document.authorize(settings)?;
     ensure!(
@@ -72,10 +76,13 @@ pub(super) fn publish(
         .context("document: gist response revision")?;
     let url = format!("https://gist.github.com/{login}/{id}");
     let revision_url = format!("{url}/{revision}");
-    let comment = format!(
+    let mut comment = format!(
         "[Document]({revision_url})\n\n{}",
         document.summary.join("\n")
     );
+    if let Some(footer) = footer {
+        comment = format!("{comment}\n\n{footer}");
+    }
     let posted = github.for_role(Role::Review).and_then(|review| {
         review.request(
             "POST",
@@ -95,6 +102,8 @@ pub(super) fn publish(
 mod tests {
     use super::*;
     use crate::apply::testing::forge;
+
+    const FOOTER: &str = "> Example footer";
 
     fn document(id: Option<&str>) -> Document {
         serde_json::from_value(json!({"type": "document", "title": "Findings", "files": {"findings.md": "Updated evidence."}, "summary": ["Added evidence.", "Corrected a claim.", "Recorded questions."], "gist_id": id})).unwrap()
@@ -134,6 +143,7 @@ mod tests {
                 &settings,
                 "example-org/example",
                 7,
+                update.then_some(FOOTER),
             )
             .unwrap();
             assert_eq!(result["url"], "https://gist.github.com/example-bot/abc123");
@@ -156,7 +166,13 @@ mod tests {
             assert_eq!(comments.len(), 1);
             let body = comments[0].body["body"].as_str().unwrap();
             assert!(body.contains(&format!("abc123/{}", "a".repeat(40))));
-            assert_eq!(body.lines().count(), 5);
+            // A policy's provenance footer ends the comment, after the
+            // summary; without one, the summary does.
+            if update {
+                assert!(body.ends_with(&format!("\nRecorded questions.\n\n{FOOTER}")));
+            } else {
+                assert!(body.ends_with("\nRecorded questions."));
+            }
         }
     }
 
@@ -180,7 +196,8 @@ mod tests {
                     &document(Some("abc123")),
                     &settings,
                     "example-org/example",
-                    7
+                    7,
+                    None
                 )
                 .is_err()
             );
@@ -207,6 +224,7 @@ mod tests {
             &Settings::default(),
             "example-org/example",
             7,
+            None,
         )
         .unwrap();
         assert_eq!(result["comment_posted"], false);
@@ -245,6 +263,7 @@ mod tests {
                 &Settings::default(),
                 "example-org/example",
                 7,
+                None,
             )
             .unwrap();
             assert_eq!(result["url"], "https://gist.github.com/example-bot/abc123");

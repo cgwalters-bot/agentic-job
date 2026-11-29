@@ -182,6 +182,11 @@ fn drop_collectors_incomplete(items: &mut Vec<Map<String, Value>>) {
 /// publishing hides the line naming it ([`crate::apply::publish`]).
 pub const APPLIED_MARKER: &str = "agentic-job-applied";
 
+/// The fields whose text a request publishes for readers, which the
+/// bounds' `[provenance] footer` is to end: a body, a check run's summary
+/// and text, and a project's draft issue body.
+const FOOTERED_FIELDS: &[&str] = &["body", "summary", "text", "draft_body"];
+
 fn holds_marker(value: &Value) -> bool {
     match value {
         Value::String(text) => text.to_ascii_lowercase().contains(APPLIED_MARKER),
@@ -305,21 +310,29 @@ pub fn redirections_to(
     // The bounds' `[provenance] footer` is the caller's attribution
     // policy, which apply writes last under every body it publishes. On
     // GitHub a type `native_handlers` does not route is gh-aw's handler's,
-    // which writes its own footer, so its body would publish without the
-    // policy's: refuse it here rather than publish text the policy does
-    // not allow. A request that publishes no body stays allowed.
+    // which writes its own footer or none, so its text would publish
+    // without the policy's: refuse it here rather than publish text the
+    // policy does not allow. A request that publishes no text, such as an
+    // update of a title alone, stays allowed.
     if policy.provenance_footer.is_some()
         && policy.forge == Forge::Github
         && !policy.native_handlers.iter().any(|routed| routed == output)
-        && item
-            .get("body")
-            .and_then(Value::as_str)
-            .is_some_and(|body| !body.is_empty())
     {
-        problems.push(format!(
-            "a {output} with a body, which native_handlers leaves to gh-aw's handler: it does \
-             not write the policy's provenance footer"
-        ));
+        problems.extend(
+            FOOTERED_FIELDS
+                .iter()
+                .filter(|field| {
+                    item.get(**field)
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.is_empty())
+                })
+                .map(|field| {
+                    format!(
+                        "a {output} with a {field}, which native_handlers leaves to gh-aw's \
+                         handler: it does not write the policy's provenance footer"
+                    )
+                }),
+        );
     }
     if output == "add_comment"
         && let Some((_, target)) = comment

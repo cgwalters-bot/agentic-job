@@ -2112,19 +2112,7 @@ mod tests {
                 "{body:?}"
             );
         }
-
-        // A comment carries it, and so does a pull request's body.
-        let mut policy = policy();
-        policy.provenance_footer = Some(TEMPLATE.to_owned());
-        // On GitHub, check leaves a comment to gh-aw's handler, which
-        // does not write it, unless `native_handlers` routes it here.
-        policy.forge = crate::Forge::Forgejo;
-        let dir = checked(&[json!({"type": "add_comment", "body": "Why."})]);
-        let ops = plan(&upload(dir.path()), &policy, &target(Some(64))).unwrap();
-        let [Op::Comment { body, .. }] = &ops[..] else {
-            panic!("{ops:?}")
-        };
-        assert_eq!(body, &format!("Why.\n\n{line}"));
+        // What a forge receives is `tests/provenance_footer.rs`'s.
     }
 
     /// Every refusal is decided before any write, and names its reason.

@@ -189,8 +189,8 @@ impl Classified {
 
 /// The one result in a verdict's BODY. The fence must open at the start of
 /// its line, as the pass finds it, and be the body's only code block; the
-/// body holds no HTML comment, so the submit job's run marker is its only
-/// one and no other block or comment can hide or forge a result.
+/// body holds no HTML comment, so the submit job's markers are its only
+/// ones and no other block or comment can hide or forge a result.
 pub(super) fn result(body: &str) -> Result<Classified> {
     ensure!(
         body.matches(FENCE).count() == 1,

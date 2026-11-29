@@ -951,9 +951,10 @@ fn own_author_comments_only_on_its_pull_request() {
 
 /// The bounds' `[provenance] footer` is the caller's attribution policy,
 /// which apply writes under every body it publishes. On GitHub, a body
-/// that gh-aw's handler would publish, without it, is refused; a type
-/// `native_handlers` routes, a request without a body and every other
-/// forge are left to the other rules, whatever they say of it.
+/// that gh-aw's handler would publish, without it, is refused; a request
+/// without a body and every other forge are left to the other rules,
+/// whatever they say of it. A routed type, and a check run's summary, are
+/// `tests/provenance_footer.rs`'s.
 #[test]
 fn a_configured_provenance_footer_refuses_unfootered_bodies() {
     let refused = |output: &str| {
@@ -966,16 +967,9 @@ fn a_configured_provenance_footer_refuses_unfootered_bodies() {
         (
             "a comment gh-aw's handler posts",
             Forge::Github,
-            &[][..],
+            &[] as &[&str],
             json!({"type": "add_comment", "body": "Why."}),
             true,
-        ),
-        (
-            "a comment agentic-job posts",
-            Forge::Github,
-            &["add_comment"][..],
-            json!({"type": "add_comment", "body": "Why."}),
-            false,
         ),
         (
             "an update's body",

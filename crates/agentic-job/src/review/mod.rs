@@ -327,7 +327,10 @@ impl Command {
                 history::write(&env, &submit::Github::from_env(&env)?, output)?;
             }
             Self::Submit { accepted, output } => {
-                let accepted = accepted.as_deref().map(read_output).transpose()?;
+                let accepted = accepted
+                    .as_deref()
+                    .map(with_provenance_footer)
+                    .transpose()?;
                 let api = submit::Github::from_env(&env)?;
                 let url = submit::submit(&env, accepted.as_ref(), &api)?;
                 submit::write_output(output, &url)?;
@@ -354,6 +357,24 @@ fn read_output(path: &Path) -> Result<Value> {
     let bytes = files::read_regular(path, MAX_OUTPUT_BYTES)
         .with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// The policy check.yml copies into its upload beside the accepted output.
+const POLICY_FILE: &str = "policy.json";
+
+/// Check's accepted output at PATH, with the `[provenance] footer` of the
+/// policy check's upload holds beside it as its `provenance_footer`, for
+/// [`submit::submit`] to end the verdict with.
+fn with_provenance_footer(path: &Path) -> Result<Value> {
+    let mut output = read_output(path)?;
+    let policy = path.with_file_name(POLICY_FILE);
+    if policy.try_exists()? {
+        let policy = <crate::policy::Policy as crate::policy::Load>::load(&policy)?;
+        if let Some(footer) = policy.provenance_footer {
+            output["provenance_footer"] = Value::String(footer);
+        }
+    }
+    Ok(output)
 }
 
 /// The policy job's event step: the decision, narrowed where the run is a
@@ -714,6 +735,31 @@ impl Dispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `review submit` takes the footer from the policy check's upload
+    /// holds beside the accepted output, which check.yml rebuilds without
+    /// it; with no footer, or no policy, the output is as read.
+    #[test]
+    fn the_provenance_footer_is_read_from_check_s_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let accepted = dir.path().join("agent_output.json");
+        let output = json!({"items": [], "errors": []});
+        std::fs::write(&accepted, output.to_string()).unwrap();
+        assert_eq!(with_provenance_footer(&accepted).unwrap(), output);
+        let mut policy = crate::policy::tests::policy();
+        let write = |policy: &crate::policy::Policy| {
+            let text = serde_json::to_string(policy).unwrap();
+            std::fs::write(dir.path().join(POLICY_FILE), text).unwrap();
+        };
+        write(&policy);
+        assert_eq!(with_provenance_footer(&accepted).unwrap(), output);
+        policy.provenance_footer = Some("> Example footer, [run]({run_url})".into());
+        write(&policy);
+        assert_eq!(
+            with_provenance_footer(&accepted).unwrap()["provenance_footer"],
+            "> Example footer, [run]({run_url})"
+        );
+    }
 
     fn environment() -> Value {
         json!({"REVIEW":"true", "EVENT":"false", "KIND":"analysis",
