@@ -325,34 +325,15 @@ enum Stage {
 /// trust in agent-writable settings, not a hostile same-uid supervisor.
 fn load_config(path: &Path, allow_writable: bool) -> Result<(Config, Option<isolation::Source>)> {
     use std::io::Read;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
 
-    use rustix::fs::{Access, AtFlags, CWD, OFlags, accessat};
-    use rustix::io::Errno;
-
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(path)
+    let mut file = crate::read_only::open_regular(rustix::fs::CWD, path)
         .with_context(|| format!("opening configuration {}", path.display()))?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "configuration {} must be a regular file",
-        path.display()
-    );
     if !allow_writable {
-        // /proc keeps this bound to the open inode, including its mount,
-        // without requiring faccessat2's AT_EMPTY_PATH support.
-        let opened = format!("/proc/self/fd/{}", file.as_raw_fd());
-        match accessat(CWD, opened.as_str(), Access::WRITE_OK, AtFlags::EACCESS) {
-            Ok(()) => bail!(
-                "configuration {} is writable by the run's uid; use a trusted read-only mount or explicitly acknowledge the risk with --allow-writable-config",
-                path.display()
-            ),
-            Err(Errno::ACCESS | Errno::ROFS) => {}
-            Err(error) => return Err(error).context("checking configuration write access"),
-        }
+        ensure!(
+            !crate::read_only::writable(&file).context("checking configuration write access")?,
+            "configuration {} is writable by the run's uid; use a trusted read-only mount or explicitly acknowledge the risk with --allow-writable-config",
+            path.display()
+        );
     }
     let mut text = String::new();
     file.read_to_string(&mut text)

@@ -378,6 +378,107 @@ fn pinned_bounds_digest() {
     }
 }
 
+/// `--allow-read-only` refuses a bounds file the job's uid could change,
+/// through the file, its directory or a symbolic link to it, and a path
+/// it cannot walk from `/`; without the flag the same files are admitted,
+/// as from a caller's checkout.
+#[test]
+fn job_writable_bounds() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let writable = temp.path().join("writable.toml");
+    let read_only = temp.path().join("read-only.toml");
+    let link = temp.path().join("link.toml");
+    for file in [&writable, &read_only] {
+        std::fs::copy(data("allow.toml"), file).unwrap();
+    }
+    std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::os::unix::fs::symlink(&read_only, &link).unwrap();
+    // A job could repoint this at another directory only root can change;
+    // it resolves to /etc/passwd, which gets past the check below.
+    std::os::unix::fs::symlink("/etc", temp.path().join("etc")).unwrap();
+    let alias = temp.path().join("etc/passwd");
+    let relative = PathBuf::from("allow.toml");
+    let parent = temp.path().join("..").join("allow.toml");
+    // The bounds file, whether the flag is given, the exit status and a
+    // part of the refusal.
+    for (file, flag, code, refusal) in [
+        (&writable, false, 0, ""),
+        (&read_only, false, 0, ""),
+        (&writable, true, 2, "which this uid can write"),
+        (&read_only, true, 2, "which this uid can write"),
+        (&link, true, 2, "which this uid can write"),
+        (&alias, true, 2, "goes through the symbolic link"),
+        (&relative, true, 2, "not an absolute path"),
+        (&parent, true, 2, "has a `..` in its path"),
+    ] {
+        let output = Command::new(BIN)
+            .arg("policy")
+            .arg("--allow")
+            .arg(file)
+            .args(flag.then_some("--allow-read-only"))
+            .args(REQUEST.iter().flat_map(|(flag, value)| [*flag, *value]))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{file:?} {flag}: {stderr}"
+        );
+        assert!(stderr.contains(refusal), "{file:?} {flag}: {stderr}");
+        assert_eq!(output.stdout.is_empty(), code != 0, "{file:?} {flag}");
+    }
+    // A file only root can change gets past the check, to be refused as
+    // bounds, and a symbolic link in a directory only root can change is
+    // refused by name; a root job could change either, so there they are
+    // refused first.
+    for (file, refusal) in [
+        ("/etc/passwd", "parsing the bounds file /etc/passwd"),
+        (
+            "/proc/self/status",
+            "goes through the symbolic link /proc/self ",
+        ),
+    ] {
+        let output = Command::new(BIN)
+            .args(["policy", "--allow", file, "--allow-read-only"])
+            .args(REQUEST.iter().flat_map(|(flag, value)| [*flag, *value]))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        // Root in a user namespace, or on a read-only root, may not own /etc.
+        assert!(
+            stderr.contains(refusal)
+                || (rustix::process::geteuid().is_root() && stderr.contains("this uid can write")),
+            "{stderr}"
+        );
+    }
+
+    // A directory this uid made read-only is still its own to `chmod`: the
+    // refusal names it, not the writable directory above it.
+    let owned = temp.path().join("owned");
+    std::fs::create_dir(&owned).unwrap();
+    std::fs::copy(&read_only, owned.join("allow.toml")).unwrap();
+    std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let output = Command::new(BIN)
+        .arg("policy")
+        .arg("--allow")
+        .arg(owned.join("allow.toml"))
+        .arg("--allow-read-only")
+        .args(REQUEST.iter().flat_map(|(flag, value)| [*flag, *value]))
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(&format!("is in {}, which", owned.display())),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn organization_bounds_cli() {
     for (file, code) in [("allow.toml", 0), ("absent.toml", 2)] {

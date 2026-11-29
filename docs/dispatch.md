@@ -337,6 +337,22 @@ container:
 The bounds limit what a run may ask for, so a job must not be able to
 choose them. A persistent runner keeps the file on its host, owned by
 another user and read-only to jobs, and passes its absolute path.
+`policy --allow-read-only` checks that: it refuses a path that is not
+absolute or goes through a symbolic link, and the file if the job's uid
+can write it or a directory on its path, or owns one outside a read-only
+mount, so an earlier job running as the same user cannot have replaced
+it or repointed its path. An earlier step of the same job can change
+the environment and tools the later steps run, so the check does not
+cover it. It is off by default, since bounds read from a caller's own
+checkout are writable by design; a caller adds it to its `policy`
+command. A job running as root is refused unless every directory on the
+path, `/` included, is on a read-only mount. The check assumes an
+unprivileged job and mounts the operator controls: it cannot see a job
+that may change mount flags, mount its own filesystem (such as FUSE,
+which reports whatever owner and mode it likes) on the path, write the
+file through another mount, or override file permissions as another uid
+(`CAP_FOWNER`, `CAP_DAC_OVERRIDE`), so it does not replace those
+controls.
 
 An ephemeral job container, such as a one-job Kubernetes pod, mounts nothing
 from the runner, and admission policy may allow only an `emptyDir` volume.
@@ -347,11 +363,14 @@ a repository variable naming another path can substitute other bounds.
 Set the digest in the runner's own configuration, never in a
 repository variable or secret that a job's token or a repository admin can
 change: on GitHub, an environment variable of the self-hosted runner
-service; on GitLab, the runner's `environment` setting in `config.toml`; on
-Forgejo, `runner.envs` in the runner's configuration file, which Forgejo
-Runner copies into each job's environment (a variable set only on the
-runner process or pod is not). For the [Forgejo trial](#scripted-forgejo-trial)
-with an image that holds the bounds at `/etc/agentic-job/bounds.toml`, set
+service; on Forgejo, `runner.envs` in the runner's configuration file, which
+Forgejo Runner copies into each job's environment (a variable set only on
+the runner process or pod does not reach a Docker job container).
+There is no GitLab recipe: GitLab Runner merges project and group CI/CD
+variables after its `environment` setting in `config.toml`, so a
+same-named project variable overrides it
+([gitlab#428513](https://gitlab.com/gitlab-org/gitlab/-/work_items/428513)).
+For the [Forgejo trial](#scripted-forgejo-trial) with an image that holds the bounds at `/etc/agentic-job/bounds.toml`, set
 `AGENT_BOUNDS` to that path, `TRIAL_RUNNER` to `["agentic-job"]`, and
 configure the runner with the image pinned by digest, since it also
 supplies the `agentic-job` that checks the pin:
@@ -367,9 +386,20 @@ runner:
 The caller's workflow, on the protected default branch, passes that
 variable as `--allow-sha256`; the [Forgejo trial](../workflow/forgejo/dispatch.yml)
 does when it is set, and other callers of `policy` need the same flag.
+Set but empty, the trial still passes it and `policy` refuses it.
 A runner without the variable runs unpinned, so set it on every runner the
 workflow's labels can select. A changed bounds file then needs a new digest
 from the runner's operator, not just a push.
+
+CI's `forgejo` job checks one of these patterns: it dispatches the trial
+through Forgejo Actions to Forgejo Runner v12.13.2 with a Docker job
+container whose image holds the bounds, and the job is accepted with the
+bounds' digest in `runner.envs` and refused at `policy` with another
+(crates/agentic-job/tests/forgejo.rs). Not checked in CI: one-job Kubernetes pods,
+GitHub's self-hosted runner service environment, the pin on Forgejo
+Runner's `host` label (whose jobs also inherit the runner process's
+environment), and a
+persistent runner's host file beyond the offline tests of `--allow-read-only`.
 
 The trial does not fetch bounds: `AGENT_BOUNDS` is always a path, since
 a repository-chosen URL would make the runner send requests on its

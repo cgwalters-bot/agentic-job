@@ -86,8 +86,9 @@ jobs:
           command -v jq >/dev/null || { echo '::error::The trial job image must provide jq'; exit 1; }
           clone_url="${FORGEJO_URL%/}/$TARGET_REPO"
           # AGENT_BOUNDS_SHA256, when the runner's `runner.envs` sets it, holds
-          # the bounds file to the runner operator's digest.
-          agentic-job policy --allow "$AGENT_BOUNDS" ${AGENT_BOUNDS_SHA256:+--allow-sha256 "$AGENT_BOUNDS_SHA256"} \
+          # the bounds file to the runner operator's digest. Set but empty, it
+          # is still passed, and policy refuses it rather than run unpinned.
+          agentic-job policy --allow "$AGENT_BOUNDS" ${AGENT_BOUNDS_SHA256+--allow-sha256 "$AGENT_BOUNDS_SHA256"} \
             --repo "$TARGET_REPO" --base "$TARGET_BASE" \
             --clone-url "$clone_url" --kind branch --outputs create_pull_request --max-outputs 1 > "$RUNNER_TEMP/policy.json"
           # Forgejo's automatic job credential can write to the dispatch repository.
@@ -154,8 +155,9 @@ jobs:
           base64 -d <<< "$HANDBACK_BASE" > "$handback/base.json"
           base64 -d <<< "$HANDBACK_OUTPUTS" > "$handback/outputs.jsonl"
           base64 -d <<< "$HANDBACK_PATCH" > "$handback/$patch"
-          # The policy comes from the runner's bounds, not the producer.
-          agentic-job policy --allow "$AGENT_BOUNDS" ${AGENT_BOUNDS_SHA256:+--allow-sha256 "$AGENT_BOUNDS_SHA256"} \
+          # The policy comes from the runner's bounds, not the producer, and
+          # an empty pin is refused as in produce.
+          agentic-job policy --allow "$AGENT_BOUNDS" ${AGENT_BOUNDS_SHA256+--allow-sha256 "$AGENT_BOUNDS_SHA256"} \
             --repo "$TARGET_REPO" --base "$TARGET_BASE" \
             --clone-url "${FORGEJO_URL%/}/$TARGET_REPO" --kind branch --outputs create_pull_request --max-outputs 1 > "$checked/policy.json"
           agentic-job collect --policy "$checked/policy.json" --outputs "$handback" --collected "$RUNNER_TEMP/collected.json"

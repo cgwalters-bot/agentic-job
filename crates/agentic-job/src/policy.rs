@@ -130,6 +130,11 @@ pub struct Args {
     /// a runner pins it where jobs read the bounds from their own image
     #[arg(long, value_name = "HEX")]
     pub allow_sha256: Option<String>,
+    /// Refuse `--allow` if it is relative, goes through a symbolic link,
+    /// or this uid could change the file or a directory on its path, as on
+    /// a persistent runner where earlier jobs share the job's uid
+    #[arg(long)]
+    pub allow_read_only: bool,
     /// Optional organization bounds; both files must admit the request
     #[arg(long, value_name = "FILE")]
     pub org_allow: Option<PathBuf>,
@@ -245,15 +250,112 @@ impl Load for Policy {
 
 impl Load for Bounds {
     fn load(path: &Path) -> Result<Self> {
-        load_bounds(path, None)
+        load_bounds(path, None, false)
     }
+}
+
+/// Opens PATH after refusing it if this process's uid could change what it
+/// reads: the file, or a directory on its path, which would let the job
+/// replace the file. Writable means writable now, or owned by this uid
+/// outside a read-only mount, since the owner can `chmod` it back. PATH is
+/// walked from `/` one entry at a time, refusing `..` and symbolic links,
+/// and each directory checked is the one the next entry is opened in, so
+/// no name the job controls can redirect it. A job that can change mount
+/// flags, or write as another uid (`CAP_FOWNER`, `CAP_DAC_OVERRIDE`), is
+/// beyond this check.
+fn open_read_only(path: &Path) -> Result<std::fs::File> {
+    use std::ffi::OsStr;
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::path::Component;
+
+    use rustix::fs::{
+        AtFlags, CWD, FileType, Mode, OFlags, StatVfsMountFlags, fstat, fstatvfs, openat, statat,
+    };
+
+    let euid = rustix::process::geteuid().as_raw();
+    let changeable = |fd: BorrowedFd<'_>| -> Result<bool> {
+        Ok(crate::read_only::writable(fd)?
+            || (fstat(fd)?.st_uid == euid
+                && !fstatvfs(fd)?.f_flag.contains(StatVfsMountFlags::RDONLY)))
+    };
+    // An open refused because NAME is a symbolic link says so.
+    let check_link = |dir: BorrowedFd<'_>, name: &OsStr, walked: &Path| {
+        let link = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Symlink);
+        ensure!(
+            !link,
+            "the bounds file {} goes through the symbolic link {} (--allow-read-only)",
+            path.display(),
+            walked.join(name).display()
+        );
+        Ok(())
+    };
+
+    ensure!(
+        path.is_absolute(),
+        "the bounds file {} is not an absolute path (--allow-read-only)",
+        path.display()
+    );
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => names.push(name),
+            _ => bail!(
+                "the bounds file {} has a `..` in its path (--allow-read-only)",
+                path.display()
+            ),
+        }
+    }
+    let Some(file_name) = names.pop() else {
+        bail!("the bounds file {} names no file", path.display());
+    };
+    // O_PATH needs only search permission on each directory.
+    let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = openat(CWD, "/", dir_flags, Mode::empty()).context("opening /")?;
+    let mut walked = PathBuf::from("/");
+    // The deepest directory this uid can change, which the refusal names.
+    let mut changeable_dir = None;
+    for name in names.into_iter().map(Some).chain([None]) {
+        if changeable(dir.as_fd()).with_context(|| format!("checking {}", walked.display()))? {
+            changeable_dir = Some(walked.clone());
+        }
+        let Some(name) = name else { break };
+        let next = openat(&dir, name, dir_flags, Mode::empty());
+        if next.is_err() {
+            check_link(dir.as_fd(), name, &walked)?;
+        }
+        walked.push(name);
+        dir = next.with_context(|| format!("opening {}", walked.display()))?;
+    }
+    if let Some(changeable_dir) = changeable_dir {
+        bail!(
+            "the bounds file {} is in {}, which this uid can write (--allow-read-only)",
+            path.display(),
+            changeable_dir.display()
+        );
+    }
+    let file = crate::read_only::open_regular(dir.as_fd(), Path::new(file_name));
+    if file.is_err() {
+        check_link(dir.as_fd(), file_name, &walked)?;
+    }
+    let file = file.with_context(|| format!("opening the bounds file {}", path.display()))?;
+    let changeable =
+        changeable(file.as_fd()).with_context(|| format!("checking {}", path.display()))?;
+    ensure!(
+        !changeable,
+        "the bounds file {} is writable by this uid (--allow-read-only)",
+        path.display()
+    );
+    Ok(file)
 }
 
 /// Reads a bounds file, refusing it unless its bytes have the SHA-256
 /// given in hex. A runner pins the digest in its own configuration where
 /// its jobs read the bounds from their image, so a job cannot widen them:
 /// it would have to change the runner's configuration, not just the file.
-fn load_bounds(path: &Path, sha256: Option<&str>) -> Result<Bounds> {
+/// READ_ONLY also refuses a file the job's uid could change (`open_read_only`).
+fn load_bounds(path: &Path, sha256: Option<&str>, read_only: bool) -> Result<Bounds> {
     if let Some(expected) = sha256 {
         ensure!(
             expected.len() == SHA256_HEX_LEN
@@ -263,8 +365,13 @@ fn load_bounds(path: &Path, sha256: Option<&str>) -> Result<Bounds> {
             "--allow-sha256 is not {SHA256_HEX_LEN} lowercase hex digits: {expected:?}"
         );
     }
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("reading the bounds file {}", path.display()))?;
+    let bytes = if read_only {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut open_read_only(path)?, &mut bytes).map(|_| bytes)
+    } else {
+        std::fs::read(path)
+    }
+    .with_context(|| format!("reading the bounds file {}", path.display()))?;
     if let Some(expected) = sha256 {
         let actual = crate::external::sha256(&bytes);
         let actual = actual.strip_prefix("sha256:").unwrap_or(&actual);
@@ -1063,7 +1170,11 @@ fn exempt(
 }
 
 pub fn run(args: &Args) -> Result<Exit> {
-    let bounds = load_bounds(&args.allow, args.allow_sha256.as_deref())?;
+    let bounds = load_bounds(
+        &args.allow,
+        args.allow_sha256.as_deref(),
+        args.allow_read_only,
+    )?;
     let org_bounds = args.org_allow.as_deref().map(Bounds::load).transpose()?;
     dispatch_admission(bounds.dedupe || org_bounds.as_ref().is_some_and(|b| b.dedupe))?;
     let mut fetch = context::forge();

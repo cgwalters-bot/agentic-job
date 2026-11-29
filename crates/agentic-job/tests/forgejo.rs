@@ -7,7 +7,9 @@
 //! Needs a fresh Forgejo at `AGENTIC_JOB_TEST_FORGEJO` (`http://127.0.0.1:3000`)
 //! running in the container `AGENTIC_JOB_TEST_FORGEJO_CONTAINER`, where
 //! `docker exec` makes its admin; a second run needs a new container.
-//! CI's `forgejo` job starts one and runs:
+//! The caller's dispatch through Forgejo Actions also needs Docker on the
+//! host and a `forgejo-runner` binary at `AGENTIC_JOB_TEST_FORGEJO_RUNNER`.
+//! CI's `forgejo` job provides them and runs:
 //!
 //! ```text
 //! cargo test --locked --test forgejo -- --include-ignored --nocapture
@@ -39,13 +41,13 @@ use support::{PROXY_VARS, assert_success, checked_items};
 
 const SERVER_VAR: &str = "AGENTIC_JOB_TEST_FORGEJO";
 const CONTAINER_VAR: &str = "AGENTIC_JOB_TEST_FORGEJO_CONTAINER";
+const RUNNER_VAR: &str = "AGENTIC_JOB_TEST_FORGEJO_RUNNER";
 
 /// A second fresh server, with authorized integrations (Forgejo 17 and
 /// later), its container, and a forgejo-runner binary to serve its Actions
 /// jobs on this host.
 const OIDC_SERVER_VAR: &str = "AGENTIC_JOB_TEST_FORGEJO_OIDC";
 const OIDC_CONTAINER_VAR: &str = "AGENTIC_JOB_TEST_FORGEJO_OIDC_CONTAINER";
-const RUNNER_VAR: &str = "AGENTIC_JOB_TEST_FORGEJO_RUNNER";
 
 /// How long a dispatched run has to finish.
 const RUN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -126,6 +128,7 @@ fn run_step(
         .env_remove("FORGEJO_TOKEN")
         .env_remove("APPLY_ROLE_BINDINGS")
         .env_remove("AGENT_RETAIN_DIR")
+        .env_remove("AGENT_BOUNDS_SHA256")
         .env("RUNNER_TEMP", temp)
         .env("FORGEJO_OUTPUT", &file)
         .envs(env.iter().map(|(name, value)| (name, value)))
@@ -1204,13 +1207,19 @@ fn scripted_dispatch(forge: &Forge, dir: &Path) {
         .map(|b| format!("{b:02x}"))
         .collect();
     let pinned = [("AGENT_BOUNDS_SHA256", digest)];
-    let refused = run_with("produce", &[("AGENT_BOUNDS_SHA256", "0".repeat(64))]).0;
-    assert!(!refused.status.success(), "{refused:?}");
-    assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("not the pinned"),
-        "{refused:?}"
-    );
-    assert!(!temp.join("handback").exists(), "{refused:?}");
+    // A pin set but empty is refused, not dropped.
+    for (pin, refusal) in [
+        ("0".repeat(64), "not the pinned"),
+        (String::new(), "lowercase hex"),
+    ] {
+        let refused = run_with("produce", &[("AGENT_BOUNDS_SHA256", pin)]).0;
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(refusal),
+            "{refused:?}"
+        );
+        assert!(!temp.join("handback").exists(), "{refused:?}");
+    }
     let (produced, handback) = run_with("produce", &pinned);
     assert_success("Forgejo producer", &produced);
 
@@ -1258,6 +1267,186 @@ fn scripted_dispatch(forge: &Forge, dir: &Path) {
         original
     );
     assert!(!checked.join("outputs.jsonl").exists());
+}
+
+/// How long a dispatched trial has to finish, its image already built.
+const TRIAL_RUN: Duration = Duration::from_secs(240);
+
+/// Ubuntu 26.04, as CI's host, so the checkout's `agentic-job` runs in it.
+const TRIAL_BASE_IMAGE: &str = "docker.io/library/ubuntu@sha256:0d5255be560e2d2ddcfbfda88549e9e815ef29e7cd7fc62183d5709e6e2963c6";
+
+const TRIAL_IMAGE: &str = "agentic-job-trial:test";
+
+/// Where the job image holds the bounds, as docs/dispatch.md has it.
+const TRIAL_BOUNDS: &str = "/etc/agentic-job/bounds.toml";
+
+/// The trial dispatched through Forgejo Actions to a Docker job container
+/// whose image holds the bounds, on a runner whose `runner.envs` pins
+/// their digest (docs/dispatch.md#bounds-the-runner-pins): accepted with
+/// the bounds' digest, and refused at `policy` with another one, which
+/// fails if the job never receives the runner's setting.
+fn runner_dispatch(forge: &Forge, dir: &Path) {
+    let runner = var(RUNNER_VAR);
+    let admin = Auth::Basic(ADMIN);
+    let repo = format!("{ADMIN}/{DISPATCH}");
+    forge.post(
+        &admin,
+        "/user/repos",
+        &json!({"name": DISPATCH, "auto_init": true, "default_branch": "main"}),
+    );
+    forge.post(
+        &admin,
+        &format!("/repos/{repo}/contents/.forgejo/workflows/dispatch.yml"),
+        &json!({"content": STANDARD.encode(dispatch_source()), "branch": "main"}),
+    );
+    let trial = dir.join("runner");
+    let image = trial.join("image");
+    std::fs::create_dir_all(&image).unwrap();
+    let bounds = std::fs::read(dir.join("publishing.toml")).unwrap();
+    std::fs::write(image.join("bounds.toml"), &bounds).unwrap();
+    std::fs::copy(BIN, image.join("agentic-job")).unwrap();
+    std::fs::write(
+        image.join("Containerfile"),
+        format!(
+            "FROM {TRIAL_BASE_IMAGE}\n\
+             RUN apt-get update && apt-get install -y --no-install-recommends git jq \
+             && rm -rf /var/lib/apt/lists/*\n\
+             COPY agentic-job /usr/local/bin/agentic-job\n\
+             COPY bounds.toml {TRIAL_BOUNDS}\n"
+        ),
+    )
+    .unwrap();
+    let output = Command::new("docker")
+        .args(["build", "--quiet", "--tag", TRIAL_IMAGE, "--file"])
+        .arg(image.join("Containerfile"))
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert_success("docker build", &output);
+    for (name, value) in [
+        ("TRIAL_SCRIPTED", "true"),
+        ("TRIAL_FORGEJO_URL", forge.server.as_str()),
+        ("AGENT_BOUNDS", TRIAL_BOUNDS),
+        ("TRIAL_RUNNER", r#"["agentic-job"]"#),
+    ] {
+        forge.post(
+            &admin,
+            &format!("/repos/{repo}/actions/variables/{name}"),
+            &json!({"value": value}),
+        );
+    }
+    let registered = forge.post(
+        &admin,
+        &format!("/repos/{repo}/actions/runners"),
+        &json!({"name": "trial"}),
+    );
+    let digest: String = ring::digest::digest(&ring::digest::SHA256, &bounds)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let authorization = format!("Basic {}", STANDARD.encode(format!("{ADMIN}:{PASSWORD}")));
+    for (pin, accepted) in [(digest, true), ("0".repeat(64), false)] {
+        // `docker_host: "-"` keeps the Docker socket out of the job.
+        let config = trial.join("config.yml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"log: {{level: info}}
+runner:
+  file: {state}
+  capacity: 1
+  envs:
+    AGENT_BOUNDS_SHA256: "{pin}"
+  labels: ["agentic-job:docker://{TRIAL_IMAGE}"]
+cache: {{enabled: false}}
+container:
+  network: host
+  docker_host: "-"
+  force_pull: false
+server:
+  connections:
+    trial:
+      url: {server}/
+      uuid: {uuid}
+      token: {token}
+"#,
+                state = trial.join(".runner").display(),
+                server = forge.server,
+                uuid = registered["uuid"].as_str().unwrap(),
+                token = registered["token"].as_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        let log_path = trial.join(format!("runner-{accepted}.log"));
+        let log = std::fs::File::create(&log_path).unwrap();
+        let mut daemon = Command::new(&runner);
+        for name in PROXY_VARS {
+            daemon.env_remove(name);
+        }
+        let daemon = Runner {
+            child: daemon
+                .arg("daemon")
+                .arg("--config")
+                .arg(&config)
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+            log: log_path,
+        };
+        let run = forge.post(
+            &admin,
+            &format!("/repos/{repo}/actions/workflows/dispatch.yml/dispatches"),
+            &json!({"ref": "main", "return_run_info": true, "inputs": {
+                "task": "Exercise the runner's pin", "repo": format!("{ADMIN}/{NAME}"),
+                "item": "1", "kind": "implement", "pool": "trial", "base": "main",
+            }}),
+        );
+        let start = Instant::now();
+        let status = loop {
+            let status =
+                forge.get(&admin, &format!("/repos/{repo}/actions/runs/{}", run["id"]))["status"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            if !["waiting", "running", "blocked"].contains(&status.as_str()) {
+                break status;
+            }
+            assert!(
+                start.elapsed() < TRIAL_RUN,
+                "run {run} is still {status}: {}",
+                std::fs::read_to_string(&daemon.log).unwrap()
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        };
+        drop(daemon);
+        // The log of the run's job INDEX: 0 is produce, 1 check.
+        let log = |index: usize| {
+            forge
+                .http
+                .get(format!(
+                    "{}/{repo}/actions/runs/{}/jobs/{index}/attempt/1/logs",
+                    forge.server, run["run_number"]
+                ))
+                .header("authorization", &authorization)
+                .call()
+                .unwrap_or_else(|err| panic!("run {run} ended {status}; job {index}'s log: {err}"))
+                .body_mut()
+                .read_to_string()
+                .unwrap()
+        };
+        let produced = log(0);
+        let expected = if accepted { "success" } else { "failure" };
+        assert_eq!(status, expected, "{produced}");
+        // Produce's `policy` checks the pin first.
+        assert_eq!(produced.contains("not the pinned"), !accepted, "{produced}");
+        if accepted {
+            // Check's summary, which only follows its own pinned `policy`.
+            let checked = log(1);
+            assert!(checked.contains("Safe outputs: accepted"), "{checked}");
+        }
+    }
 }
 
 #[test]
@@ -1359,6 +1548,7 @@ fn apply_publishes_to_forgejo() {
     assert_eq!(branches(&forge, &admin, &target), ["main"]);
     assert_eq!(branches(&forge, &admin, &fork), ["agent-run-2", "main"]);
     scripted_dispatch(&forge, dir.path());
+    runner_dispatch(&forge, dir.path());
 
     // Labels, where Forgejo's endpoints act on more than they name: a
     // removal takes a name before an ID, and an exclusive label replaces
