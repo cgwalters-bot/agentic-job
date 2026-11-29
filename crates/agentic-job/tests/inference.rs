@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use agentic_job::config::Register;
 use agentic_job::run::inference::{
-    Ended, Endpoint, Identity, Mode, NEVER, OIDC_TOKEN_VAR, OIDC_URL_VAR, OidcRequest,
-    RECORD_SCHEMA, Retry, Run, Token,
+    Ended, Endpoint, Identity, Mode, NEVER, NO_CREDENTIAL, OIDC_TOKEN_VAR, OIDC_URL_VAR,
+    OidcRequest, RECORD_SCHEMA, Retry, Run, Token,
 };
 use agentic_job::run::register::{DEBUG_VAR, FORGEJO_VAR, STEP_DEBUG_VAR};
 use support::{AUDIENCE, FORGEJO_OIDC, Fault, Proxy, REQUEST_BEARER};
@@ -709,6 +709,24 @@ fn a_given_token_has_no_run() {
         &Token::new("sk-a-given-token-0123456789").unwrap()
     );
     assert_eq!(run.register_mode(), Register::TokenFile);
+    assert!(!run.has_run_api() && run.registered().is_none() && run.usage().is_none());
+    assert!(run.count(Duration::from_millis(10)).is_none());
+    assert_eq!(run.end(QUICK).unwrap(), Ended::NoRunApi);
+    assert!(proxy.seen().is_empty(), "{:?}", proxy.seen());
+}
+
+/// `external`: the run holds no credential, only the public placeholder,
+/// and neither registers, counts nor ends anything. The proxy is never
+/// asked.
+#[test]
+fn an_external_run_holds_no_credential() {
+    let proxy = Proxy::start();
+    let run = Arc::new(register(&proxy, Mode::External).unwrap());
+    let placeholder = Token::new(NO_CREDENTIAL).unwrap();
+    assert_eq!(run.token(), &placeholder);
+    assert_eq!(run.agent_token(), &placeholder);
+    assert_eq!(run.register_mode(), Register::External);
+    assert!(run.credentialless());
     assert!(!run.has_run_api() && run.registered().is_none() && run.usage().is_none());
     assert!(run.count(Duration::from_millis(10)).is_none());
     assert_eq!(run.end(QUICK).unwrap(), Ended::NoRunApi);

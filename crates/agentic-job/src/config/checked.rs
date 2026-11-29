@@ -68,10 +68,11 @@ pub struct Checked {
 fn limits(table: &LimitsTable, endpoint: Option<&Endpoint>) -> Result<Limits> {
     let limits = Limits::from_config(table)?;
     let uncounted = match endpoint {
-        None => Some("the run has no inference proxy"),
-        Some(endpoint) if !endpoint.mode.has_run_api() => {
-            Some("register = \"token-file\" has no run API")
-        }
+        None => Some("the run has no inference proxy".to_owned()),
+        Some(endpoint) if !endpoint.mode.has_run_api() => Some(format!(
+            "register = {:?} has no run API",
+            endpoint.mode.register().as_str()
+        )),
         Some(_) => None,
     };
     if let (Some(cap), Some(why)) = (limits.max_requests, uncounted) {
@@ -1297,9 +1298,16 @@ model = \"m\"
             path: "/run/token".into(),
         });
         let counted = endpoint(Mode::Plain);
+        let external = endpoint(Mode::External);
         // (limits, endpoint, the cap kept or the refusal)
         type Case<'a> = (&'a str, Option<&'a Endpoint>, Result<Option<u64>, &'a str>);
-        let cases: [Case; 9] = [
+        let cases: [Case; 11] = [
+            (
+                "max-requests = 150\nbudget = 500",
+                Some(&external),
+                Err("register = \"external\" has no run API"),
+            ),
+            ("budget = 500", Some(&external), Ok(None)),
             ("max-requests = 150", Some(&counted), Ok(Some(150))),
             (
                 "max-requests = 150\nbudget = 500",
@@ -1350,5 +1358,15 @@ model = \"m\"
                 (got, want) => panic!("{text}: got {got:?}, wanted {want:?}"),
             }
         }
+        // Nothing counts an external run's requests, so vibe has no cap.
+        let text = format!(
+            "{agent}{PROXY}register = \"external\"\n[limits]\ntimeout-minutes = 10\n\
+             max-requests = 100\n{DIRECT}"
+        );
+        let err = format!("{:#}", checked(&text).unwrap_err());
+        assert!(
+            err.contains("register = \"external\" has no run API"),
+            "{err}"
+        );
     }
 }

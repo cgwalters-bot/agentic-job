@@ -83,7 +83,7 @@ provisioning a runner, or [interactive sessions](interactive.md) to join a run.
 | `[limits]` setting | What it controls |
 | --- | --- |
 | `timeout-minutes` | Required wall-clock limit, including retries and hand-back. |
-| `max-requests` | Model requests as counted by the inference broker. Refused if accounting is unavailable at startup (including `token-file` registration). If [accounting becomes unavailable](inference.md#what-run-does) during the run, the run stops. |
+| `max-requests` | Model requests as counted by the inference broker. Refused if accounting is unavailable at startup (including `token-file` and `external` registration). If [accounting becomes unavailable](inference.md#what-run-does) during the run, the run stops. |
 | `budget` | Spending in hundredths of a US dollar, based on cost reported by the agent after replies. It can't prevent the reply that takes the run over budget. |
 | `max-tasks` | Delegated tasks. With [named workers](skills.md#worker-subagents), their calls count separately under `max-worker-tasks`. |
 | `max-worker-tasks` | Tasks addressed to configured workers. Workers also require `max-requests`; the lead agent's reported cost can omit worker usage. |

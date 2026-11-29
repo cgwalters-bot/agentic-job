@@ -20,7 +20,7 @@ What the agent can still read:
 
 | Credential | Why it is there | How to limit it |
 | --- | --- | --- |
-| The broker's run token | The agent's model requests carry it | Broker caps, expiry and `run` ending the run at finish |
+| The broker's run token | The agent's model requests carry it | Broker caps, expiry and `run` ending the run at finish; none under [`external`](#credentialless-runs) |
 | A forge read token (GitHub workflow) | Lets the agent read issues, pull requests and logs | `github-reads: false` stops forwarding it |
 
 So broker inference is not credentialless inference
@@ -80,6 +80,30 @@ address from configuration or the environment; never copy it into code.
 | `github-oidc` | A separate job with `id-token: write` registers with its identity token; the agent job takes the run over through `AGENTIC_JOB_INFERENCE_RUN_TOKEN` | GitHub only. The agent job must not hold OIDC request credentials. |
 | `plain` | Registers with a name (`x-run-id`, up to 128 letters, digits, `.`, `_`, `-`) and no proof, if the broker admits unproven runs (off by default; otherwise 401) | The agent can register another run to reset its per-run cap; only broker-wide quotas and the job timeout bound it. A name stays taken for a day after expiry; a 409 is not retried. |
 | `token-file` | Reads a bearer token from a file | No counting and no ending the run. `limits.max-requests` is refused, so a workflow caller must pass `max-requests: "0"` (its default is 150). Not an isolation mechanism. |
+| `external` | Holds no credential; see [credentialless runs](#credentialless-runs) | No counting and no ending the run; `limits.max-requests` is refused, so Vibe cannot use it. Not a stable interface yet, and not supported through the reusable workflow. |
+
+### Credentialless runs
+
+With `register = "external"`, `run` contacts the broker for nothing. The
+agent gets only the broker's routes, plus the public placeholder
+`agentic-job-no-credential` wherever Claude Code or opencode require a key.
+Copying it grants nothing, so it is neither redacted nor treated as a secret.
+This removes the run token from what the agent can read: `run` never holds
+one, writes none into the agent's configuration, and refuses to start when
+`AGENTIC_JOB_INFERENCE_RUN_TOKEN` is set. It does not inventory other
+credentials on the machine.
+
+Admission, the request cap and cleanup belong to a trusted owner off the
+runner. That owner registers the run before the agent starts and ends it
+afterwards, and the broker's expiry ends it if the owner does not. The
+broker must admit the agent by an identity other than a bearer and must
+never admit the placeholder. An identity of the host or its network also
+admits every other process on that runner, so use it only for a disposable
+single-job runner. If it does not admit the agent, every model
+request fails and so does the run. No broker offers such admission yet: the
+identity and listener contract waits on
+[broker#60](https://github.com/cgwalters-bot/praxis-credential-broker/issues/60).
+Until it lands, this mode only fails closed.
 
 ### What you can rely on
 

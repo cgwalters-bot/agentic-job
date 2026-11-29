@@ -467,6 +467,7 @@ fn agent_credential_modes_fail_closed() {
     for inference in [
         "register = 'api-key'\nprovider = 'openai'\nurl = 'http://127.0.0.1:1'",
         "register = 'token-file'\ntoken-file = '/nonexistent'\nurl = 'http://127.0.0.1:1'",
+        "register = 'external'\nurl = 'http://127.0.0.1:1'",
     ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(

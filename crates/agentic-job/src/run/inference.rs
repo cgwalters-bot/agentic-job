@@ -13,7 +13,11 @@
 //! sends a name and no proof, and is
 //! for a client with no identity token. `token-file` has no run API: the
 //! token is read from a file, nothing counts the run's requests and
-//! nothing ends it. `api-key` has no broker: `run` serves the proxy
+//! nothing ends it. `external` has neither a run API nor a token: a
+//! trusted owner off the runner registers, caps and ends the run, the
+//! broker admits the agent by an identity other than a bearer, and the
+//! agent's configuration holds only [`NO_CREDENTIAL`], which grants
+//! nothing. `api-key` has no broker: `run` serves the proxy
 //! itself ([`super::api_key`]) and gives the agent its address.
 //!
 //! The old tree's `praxis.mjs` took a proxy without the run API (404) as
@@ -78,6 +82,10 @@ const NOT_CONFIGURED: &str = "run registration is not configured";
 const TOKEN_LEN: std::ops::RangeInclusive<usize> = 16..=4096;
 /// The longest name the proxy takes for a run registered without proof.
 const MAX_RUN_NAME: usize = 128;
+/// What an `external` run's agent sends where its clients want a key: a
+/// public value, so copying it grants nothing. A broker must never admit
+/// a request for it.
+pub const NO_CREDENTIAL: &str = "agentic-job-no-credential";
 
 /// A run token. It is never printed: `Debug` and `Display` do not show it.
 #[derive(Clone, PartialEq, Eq)]
@@ -136,6 +144,8 @@ pub enum Mode {
     TokenFile {
         path: PathBuf,
     },
+    /// The run holds no credential: see [`NO_CREDENTIAL`].
+    External,
     /// `url` is the provider's root, which only `run` reaches.
     ApiKey {
         provider: Provider,
@@ -148,13 +158,14 @@ impl Mode {
             Self::GithubOidc { .. } => Register::GithubOidc,
             Self::Plain => Register::Plain,
             Self::TokenFile { .. } => Register::TokenFile,
+            Self::External => Register::External,
             Self::ApiKey { .. } => Register::ApiKey,
         }
     }
 
     /// Whether the proxy counts the run's requests and can end it.
     pub fn has_run_api(&self) -> bool {
-        !matches!(self, Self::TokenFile { .. })
+        self.register().has_run_api()
     }
 }
 
@@ -331,7 +342,7 @@ impl Endpoint {
         let Some(register) = register else {
             bail!(
                 "inference.register is not set: say \"github-oidc\", \"plain\", \
-                 \"token-file\" or \"api-key\". There is no default, since \"plain\" lets whoever reaches the \
+                 \"token-file\", \"external\" or \"api-key\". There is no default, since \"plain\" lets whoever reaches the \
                  proxy register a run"
             );
         };
@@ -389,6 +400,14 @@ impl Endpoint {
                      the file that holds the token"
                 );
                 Mode::TokenFile { path }
+            }
+            Register::External => {
+                unused("audience", audience.is_some())?;
+                unused("token-file", token_file.is_some())?;
+                unused("identity-proxy", identity_proxy.is_some())?;
+                // There is no token for a proxy in front to send.
+                unused("front", front)?;
+                Mode::External
             }
             Register::ApiKey => {
                 unused("audience", audience.is_some())?;
@@ -858,7 +877,8 @@ pub enum Ended {
     /// it was done.
     Forgotten,
     /// `token-file`: there is nothing to end, and the token lives as long
-    /// as the proxy lets it.
+    /// as the proxy lets it. `external`: the run's owner off the runner
+    /// ends it.
     NoRunApi,
 }
 
@@ -1056,6 +1076,14 @@ impl Run {
                     path.display()
                 );
                 return Ok(run(token, None, None));
+            }
+            Mode::External => {
+                eprintln!(
+                    "warning: inference without a run credential: the agent is given the \
+                     broker's address alone, and whoever registered the run off this runner \
+                     must cap and end it; nothing here counts its model requests"
+                );
+                return Ok(run(Token::new(NO_CREDENTIAL)?, None, None));
             }
             Mode::GithubOidc {
                 audience,
@@ -1299,7 +1327,13 @@ impl Run {
 
     /// Whether the proxy counts this run's requests and can end it.
     pub fn has_run_api(&self) -> bool {
-        self.register != Register::TokenFile
+        self.register.has_run_api()
+    }
+
+    /// Whether the run holds no credential, only [`NO_CREDENTIAL`]: then
+    /// [`Self::token`] is public, and no secret to redact or refuse.
+    pub fn credentialless(&self) -> bool {
+        self.register == Register::External
     }
 
     pub fn registered(&self) -> Option<&Record> {
@@ -1611,6 +1645,7 @@ mod tests {
                 "register = 'github-oidc'\naudience = 'test'",
                 "register = 'plain'\nfront = true",
                 "register = 'token-file'\ntoken-file = '/run/token'",
+                "register = 'external'",
             ] {
                 let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1831,6 +1866,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(plain.mode, Mode::Plain);
+        let external = Endpoint::from_config(&inference(&format!("{URL}register = \"external\"")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(external.mode, Mode::External);
+        assert!(!external.mode.has_run_api());
         assert_eq!(Endpoint::from_config(&inference("")).unwrap(), None);
         let proxied = Endpoint::from_config(&inference(&format!(
             "{URL}register = \"github-oidc\"\naudience = \"a\"\n\
@@ -1946,6 +1986,26 @@ mod tests {
             (
                 format!("{URL}register = \"token-file\"\ntoken-file = \"/t\"\nfront = true"),
                 "inference.front is set",
+            ),
+            (
+                format!("{URL}register = \"external\"\nfront = true"),
+                "inference.front is set",
+            ),
+            (
+                format!("{URL}register = \"external\"\ntoken-file = \"/t\""),
+                "inference.token-file is set",
+            ),
+            (
+                format!("{URL}register = \"external\"\naudience = \"a\""),
+                "inference.audience is set",
+            ),
+            (
+                format!("{URL}register = \"external\"\nidentity-proxy = \"http://p:3128\""),
+                "inference.identity-proxy is set",
+            ),
+            (
+                format!("{URL}register = \"external\"\nprovider = \"openai\""),
+                "inference.provider is set",
             ),
             (
                 "url = \"https://api.example\"\nregister = \"api-key\"\nprovider = \"openai\"\n\

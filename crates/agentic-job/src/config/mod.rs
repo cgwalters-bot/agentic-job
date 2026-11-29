@@ -115,7 +115,7 @@ pub struct Inference {
     /// The proxy, as `http://HOST:PORT`. Empty: the run has no inference,
     /// which only an agent with no model behind it can do without.
     pub url: String,
-    /// How the run gets its token. There is no default: `plain` proves
+    /// How the run gets its token, if it gets one. There is no default: `plain` proves
     /// nothing about who registers, so it is never chosen by leaving a
     /// key out.
     pub register: Option<Register>,
@@ -154,6 +154,9 @@ pub enum Register {
     GithubOidc,
     /// No run API: the token is given.
     TokenFile,
+    /// No run API and no token: a trusted owner off the runner registers
+    /// and ends the run, and the broker admits the agent without a bearer.
+    External,
     /// No broker: `run` serves the proxy itself, with the provider's API
     /// key from its own environment.
     ApiKey,
@@ -165,8 +168,14 @@ impl Register {
             Self::Plain => "plain",
             Self::GithubOidc => "github-oidc",
             Self::TokenFile => "token-file",
+            Self::External => "external",
             Self::ApiKey => "api-key",
         }
+    }
+
+    /// Whether the run counts its requests and ends itself at the proxy.
+    pub const fn has_run_api(self) -> bool {
+        !matches!(self, Self::TokenFile | Self::External)
     }
 }
 

@@ -888,6 +888,55 @@ fn a_run_from_clone_to_the_end_of_its_run() {
     assert!(!job.path("out/safe-outputs").exists());
 }
 
+/// `register = "external"`: the run asks the broker for nothing, holds
+/// no credential to end, and says so in its record; a request cap, which
+/// nothing would count, is refused before anything starts.
+#[test]
+fn an_external_run_asks_the_broker_for_nothing() {
+    let proxy = Proxy::start();
+    let inference = format!(
+        "[inference]\nurl = \"{}\"\nregister = \"external\"\n",
+        proxy.url
+    );
+    let job = Job::new("external-inference");
+    job.own_repository();
+    let got = job.own_run(&own_config(&inference));
+    assert_eq!(got.code, Some(EXIT_ERROR), "{}", got.all());
+    assert!(
+        got.stderr
+            .contains("register = \"external\" has no run API"),
+        "{}",
+        got.all()
+    );
+    let budget = own_config(&inference).replace("max-requests = 50", "budget = 100");
+    // Nor may the job hold a run token the agent could read from run.
+    let mut command = job.own_command(&budget);
+    command.env(
+        "AGENTIC_JOB_INFERENCE_RUN_TOKEN",
+        "left-by-an-earlier-job-not-secret",
+    );
+    let got = Finished::of(command.output().unwrap());
+    assert_eq!(got.code, Some(EXIT_ERROR), "{}", got.all());
+    assert!(
+        got.stderr
+            .contains("holds no credential, but AGENTIC_JOB_INFERENCE_RUN_TOKEN is set"),
+        "{}",
+        got.all()
+    );
+    let got = job.own_run(&budget);
+    assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
+    assert!(
+        got.stderr.contains("inference without a run credential"),
+        "{}",
+        got.all()
+    );
+    assert!(proxy.seen().is_empty(), "{:?}", proxy.seen());
+    let inference = job.json("out/work/inference.json");
+    assert_eq!(inference["register"], "external");
+    assert_eq!(inference["run_api"], false);
+    assert_eq!(inference["ended"], false);
+}
+
 /// The fake agent runs as this user, with the home `--runner-home`
 /// gives and only the variables a run gives it. What would need a second
 /// user is refused before anything starts, and so is a run without the

@@ -1712,6 +1712,29 @@ mod tests {
         assert_eq!(file(&got, CLAUDE_INSTRUCTIONS_FILE), Some("Be brief.\n"));
     }
 
+    /// An `external` run's agents get the broker's address and the public
+    /// placeholder its clients need as a key, and nothing else that could
+    /// authenticate them.
+    #[test]
+    fn external_runs_give_the_agent_no_credential() {
+        let configured = endpoint(Mode::External);
+        let placeholder = Token::new(super::super::inference::NO_CREDENTIAL).unwrap();
+        let got = claude(&configured, &placeholder, &Source::default());
+        assert_eq!(
+            json_file(&got, CLAUDE_ENV_FILE),
+            json!({"env": {
+                "ANTHROPIC_BASE_URL": "http://100.64.0.1:18080/anthropic",
+                "ANTHROPIC_AUTH_TOKEN": "agentic-job-no-credential",
+            }})
+        );
+        let managed = written_managed_settings(&got, &configured);
+        assert_eq!(managed["env"].get("ANTHROPIC_AUTH_TOKEN"), None);
+        let got = opencode(&configured, &placeholder, None, &opencode_source("")).unwrap();
+        let options = &json_file(&got, OPENCODE_CONFIG_FILE)["provider"]["praxis"]["options"];
+        assert_eq!(options["apiKey"], "agentic-job-no-credential");
+        assert_eq!(options["baseURL"], "http://100.64.0.1:18080/v1");
+    }
+
     /// Under `inference.front` the managed settings `sandbox setup` writes
     /// from the configuration are those `run` expects of the proxy it
     /// serves at its fixed port, and pin Claude Code there: a target

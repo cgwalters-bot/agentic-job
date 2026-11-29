@@ -109,7 +109,10 @@ pub fn run(args: &Args) -> Result<Exit> {
     // Agent credentials must not reach this host. An enabled detector must
     // fail closed when it cannot register, regardless of credential mode.
     ensure!(
-        !matches!(endpoint.mode, Mode::TokenFile { .. } | Mode::ApiKey { .. }),
+        !matches!(
+            endpoint.mode,
+            Mode::TokenFile { .. } | Mode::External | Mode::ApiKey { .. }
+        ),
         "detector needs run registration"
     );
     // Registering and ending are retried through a proxy restart, as `run`

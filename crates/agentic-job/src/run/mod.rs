@@ -826,6 +826,17 @@ impl Plan {
         } else {
             None
         };
+        // A credentialless run must hold none: the agent could read one
+        // left in this process's environment.
+        ensure!(
+            !matches!(
+                endpoint.as_ref().map(|endpoint| &endpoint.mode),
+                Some(inference::Mode::External)
+            ) || std::env::var_os(inference::RUN_TOKEN_VAR).is_none_or(|value| value.is_empty()),
+            "inference.register = \"external\" holds no credential, but {} is set: the agent \
+             could read it from run's environment; do not pass a run token to this job",
+            inference::RUN_TOKEN_VAR
+        );
         // Likewise the provider's key, which only this process holds.
         let api_key = matches!(
             endpoint.as_ref().map(|endpoint| &endpoint.mode),
@@ -1253,9 +1264,12 @@ impl Plan {
         // The agent can read its token, and its words are in these lines
         // and in every file of the session.
         let mcp = mcp.zip(self.mcp_credential.as_deref());
+        // A credentialless run's token is public: refusing it would refuse
+        // a change to the source that names it.
+        let credential = run.filter(|run| !run.credentialless());
         let secrets = secrets(
-            run.map(|run| run.token()),
-            run.map(|run| run.agent_token()),
+            credential.map(|run| run.token()),
+            credential.map(|run| run.agent_token()),
             &self.identity,
             mcp.map(|(local, credential)| (local.token(), credential)),
         )
