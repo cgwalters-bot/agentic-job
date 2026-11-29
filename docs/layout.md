@@ -94,6 +94,7 @@ adapter-specific requirements.
 | Directory | Holds |
 | --- | --- |
 | `secure-host/` | The standalone action, its image's Containerfile, hosted configuration and binary-fetch script |
+| `job-container/` | A non-root [job container image](job-container.md) with nested rootless podman, and its privilege audit |
 | `prepare/`, `run/` | The composite actions that install the binary and inputs before setup, and run the agent on a locked host |
 | `workflow/` | Scripts and files the reusable workflows read |
 | `egress/` | The mitmproxy addon, its policy, hashed dependencies and Python tests; the default proxy is the Rust one in secure-host |

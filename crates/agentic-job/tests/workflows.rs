@@ -7408,6 +7408,48 @@ fn gitlab_ci_uses_only_a_disposable_local_forge() {
     assert!(!scripts.contains("gitlab.com"));
 }
 
+/// The job container's probes run with exactly the options it needs, as
+/// the image's user, under the read-only token, and publish nothing.
+#[test]
+fn job_container_probes_run_in_the_image_and_publish_nothing() {
+    const OPTIONS: &str = "--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined --device /dev/fuse";
+    const IN_IMAGE: &str = "docker exec job-container bash -e {0}";
+    let doc = definition("ci.yml");
+    let job = &doc["jobs"]["job-container"];
+    assert_eq!(doc["permissions"]["contents"].as_str(), Some("read"));
+    assert!(job["permissions"].is_badvalue());
+    assert!(job["environment"].is_badvalue());
+    let steps = job["steps"].as_vec().unwrap();
+    let start = steps
+        .iter()
+        .position(|step| step["name"].as_str() == Some("Start the image as a job container"))
+        .unwrap();
+    let options = Regex::new(r"--security-opt \S+|--device \S+|--privileged|--cap-add").unwrap();
+    let used: Vec<&str> = options
+        .find_iter(steps[start]["run"].as_str().unwrap())
+        .map(|found| found.as_str())
+        .collect();
+    assert_eq!(used.join(" "), OPTIONS);
+    let probes: Vec<_> = steps
+        .iter()
+        .filter(|step| step["shell"].as_str() == Some(IN_IMAGE))
+        .collect();
+    assert_eq!(probes.len(), 5);
+    assert!(
+        probes
+            .iter()
+            .all(|step| step["run"].as_str().unwrap().contains("PASS: "))
+    );
+    let scripts = workflow("ci.yml");
+    let section = &scripts[scripts.find("\n  job-container:\n").unwrap()..];
+    let section = &section[..section[1..].find("\n  # ").unwrap()];
+    for refused in ["docker push", "docker login", "secrets.", "packages:"] {
+        assert!(!section.contains(refused), "{refused}");
+    }
+    let image = workflow("job-container/Containerfile");
+    assert!(image.contains("\nFROM quay.io/podman/stable@sha256:"));
+}
+
 /// A job may be skipped only under its own gate, and only when that gate
 /// said "false"; anything else but success fails the aggregate. Every
 /// job but the sentinels, the push-only one and the disposable forges is aggregated,
@@ -7425,13 +7467,15 @@ fn the_aggregate_accepts_a_skip_only_under_a_gate_that_said_false() {
         .keys()
         .map(|name| name.as_str().unwrap())
         .filter(|name| {
-            // Disposable forge jobs are not required until proven stable.
+            // Disposable forge jobs and the job container's probes are
+            // not required until proven stable.
             ![
                 "required-checks",
                 "ci",
                 "secure-host-published",
                 "forgejo",
                 "gitlab",
+                "job-container",
             ]
             .contains(name)
         })

@@ -454,6 +454,100 @@ jobs:
         if: ${{ always() }}
         run: docker rm --force --volumes "$AGENTIC_JOB_TEST_GITLAB_CONTAINER"
 
+  # job-container/: builds the image and starts it as GitHub starts a job
+  # container (docker create with the job's options and the host's socket,
+  # then docker exec per step), so each probe step below runs in it as the
+  # image's user. Read-only token, nothing pushed; docs/job-container.md.
+  # Not required until proven stable, like forgejo.
+  job-container:
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' }}
+    runs-on: ubuntu-26.04
+    # Provisional: the image cannot be built in the development sandbox.
+    timeout-minutes: 20
+    env:
+      # Fedora 45, pinned by hand.
+      FEDORA: registry.fedoraproject.org/fedora@sha256:e211ec1185709f42dadf927dafd2bc672923511c7367c6747975f76878fb71e3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --tag job-container job-container
+      - name: The audit refuses each privileged file it must
+        run: |
+          docker run --rm --user 0 job-container sh /usr/local/libexec/job-container-audit.sh
+          for change in 'chmod u+s /usr/bin/tail' 'chmod g+s /usr/bin/tail' 'setcap cap_net_raw=ep /usr/bin/tail' 'setcap cap_setuid,cap_setgid=ep /usr/bin/newuidmap'; do
+            # The audit exits 1; a change that did not take exits 2.
+            rc=0; docker run --rm --user 0 job-container sh -c "$change || exit 2; sh /usr/local/libexec/job-container-audit.sh" || rc=$?
+            if [ "$rc" != 1 ]; then echo "FAIL: after $change the audit exited $rc"; exit 1; fi
+            echo "PASS: audit refused $change"
+          done
+      # The options are exactly those a job container needs for nested
+      # rootless podman. GitHub adds the socket too; the mounts approximate
+      # its /__w, /__t and /github/home at the host's paths.
+      - name: Start the image as a job container
+        run: |
+          mkdir -p "$RUNNER_TEMP/home"
+          docker run --detach --name job-container --entrypoint tail \
+            --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined --device /dev/fuse \
+            --volume /var/run/docker.sock:/var/run/docker.sock --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" --volume "$RUNNER_TEMP:$RUNNER_TEMP" \
+            --volume "$RUNNER_TEMP/home:/github/home" --env HOME=/github/home --env FEDORA --env GITHUB_WORKSPACE --env RUNNER_TEMP --workdir "$GITHUB_WORKSPACE" \
+            job-container -f /dev/null
+          # Controls: root in the container can use the socket, and the host has its own processes.
+          docker exec --user 0 job-container curl -sSf --unix-socket /var/run/docker.sock http://docker/_ping
+          pgrep -x dockerd
+      - name: The step is not root and has no sudo
+        shell: docker exec job-container bash -e {0}
+        run: |
+          if [ "$(id -u):$(id -g)" != 1001:1001 ]; then echo "FAIL: the step runs as $(id)"; exit 1; fi
+          echo "PASS: the step runs as uid and gid 1001"
+          if ! grep -qx 'CapEff:[[:space:]]*0*' /proc/self/status; then echo "FAIL: the step has capabilities"; exit 1; fi
+          echo "PASS: the step has no effective capabilities"
+          if command -v sudo; then echo "FAIL: sudo exists"; exit 1; fi
+          echo "PASS: sudo does not exist"
+      - name: The docker socket cannot be used, also from podman unshare
+        shell: docker exec job-container bash -e {0}
+        run: |
+          test -S /var/run/docker.sock || { echo "FAIL: no docker socket to probe"; exit 1; }
+          for wrap in "" "podman unshare"; do
+            # curl's 7 is a refused connection; the control step showed the socket works.
+            rc=0; $wrap curl -sSf --max-time 5 --unix-socket /var/run/docker.sock http://docker/_ping || rc=$?
+            if [ "$rc" != 7 ]; then echo "FAIL: docker socket ${wrap:-directly}: curl exited $rc"; exit 1; fi
+            echo "PASS: docker socket refused ${wrap:-directly}"
+          done
+      # actions/checkout itself can run in the image only once it is
+      # published; this is the workspace it checks out into.
+      - name: The checked-out workspace is the step's
+        shell: docker exec job-container bash -e {0}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          git status --short && touch .job-container-probe && rm .job-container-probe || { echo "FAIL: the workspace is not usable"; exit 1; }
+          echo "PASS: git works in the workspace and the step can write it"
+      - name: Nested rootless podman runs Fedora and builds a second user
+        shell: docker exec job-container bash -e {0}
+        run: |
+          map=$(podman unshare cat /proc/self/uid_map | tr -s ' ' | sed 's/^ //')
+          if [ "$map" != $'0 1001 1\n1 100000 65536' ]; then echo "FAIL: uid map is $map"; exit 1; fi
+          echo "PASS: podman maps the subordinate uid range"
+          podman run --rm "$FEDORA" grep -qx 'ID=fedora' /etc/os-release || { echo "FAIL: podman run of Fedora"; exit 1; }
+          echo "PASS: podman runs Fedora"
+          mkdir -p "$RUNNER_TEMP/build"
+          printf '%s\n' "FROM $FEDORA" 'RUN useradd --uid 2000 second' 'USER second' 'RUN test "$(id -u)" = 2000 && touch /home/second/made' 'CMD ["stat", "-c", "%U", "/home/second/made"]' > "$RUNNER_TEMP/build/Containerfile"
+          podman build --tag localhost/second "$RUNNER_TEMP/build" || { echo "FAIL: podman build"; exit 1; }
+          owner=$(podman run --rm localhost/second)
+          if [ "$owner" != second ]; then echo "FAIL: the built image's file is owned by '$owner'"; exit 1; fi
+          echo "PASS: podman builds and runs an image that creates and uses a second user"
+      - name: The container sees only its own processes
+        shell: docker exec job-container bash -e {0}
+        run: |
+          if [ "$(cat /proc/1/comm)" != tail ]; then echo "FAIL: PID 1 is $(cat /proc/1/comm)"; exit 1; fi
+          seen=$(cat /proc/[0-9]*/comm 2> /dev/null | sort -u)
+          if grep -xE 'dockerd|containerd|systemd|Runner\.(Worker|Listener)' <<< "$seen"; then echo "FAIL: host processes are visible"; exit 1; fi
+          echo "PASS: PID 1 is the container's own and no host process is visible"
+      - name: Remove the job container
+        if: ${{ always() }}
+        run: docker rm --force job-container
+
   # crates/agentic-job/tests/corpus: `collect` and `check` against gh-aw's
   # pinned handlers, with a mocked forge, and the old tree's check and the
   # new one on the same requests and hand-backs. The old tree is fetched

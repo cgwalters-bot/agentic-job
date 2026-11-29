@@ -36,6 +36,7 @@ nav:
       - docs/requirements.md
       - docs/sandbox.md
       - docs/secure-host.md
+      - docs/job-container.md
       - docs/sandbox-check.md
       - docs/workflow-ingress.md
       - docs/background-ghaw.md

@@ -1,0 +1,31 @@
+# An image for `jobs.<id>.container` whose steps run as the runner's uid,
+# not root, and can still run and build images with nested rootless podman.
+# docs/job-container.md says what it gives and what it does not.
+#
+# Podman's own image (Fedora 45) already configures nested rootless podman:
+# fuse-overlayfs, crun, and the host's namespaces for nested containers.
+FROM quay.io/podman/stable@sha256:6fc7e3c47e3f9f9552f8ae47467297f6e97b3cbb6149cea62b67a5dc65ca15da
+
+# uid 1001 is the hosted runner's, which owns the workspace and home GitHub
+# mounts in. The base's own user goes: its ranges include 1001.
+RUN dnf -y install git-core libstdc++ \
+    && dnf -y remove --setopt=protected_packages= sudo \
+    && dnf clean all \
+    && userdel --remove podman \
+    && useradd --uid 1001 --user-group runner \
+    && echo runner:100000:65536 > /etc/subuid \
+    && cp /etc/subuid /etc/subgid
+
+# GitHub mounts the host's Docker socket into every job container, and root
+# there can use it. So nothing may lead from the runner user back to root:
+# strip every setuid and setgid bit and file capability, give back only the
+# two mapping helpers theirs, and fail the build if anything else remains.
+COPY audit.sh /usr/local/libexec/job-container-audit.sh
+RUN find / -xdev -type f -perm /6000 -exec chmod ug-s {} + \
+    && find / -xdev -type f -exec getcap {} + | cut -d' ' -f1 | xargs -r -n 1 setcap -r \
+    && setcap cap_setuid=ep /usr/bin/newuidmap \
+    && setcap cap_setgid=ep /usr/bin/newgidmap \
+    && sh /usr/local/libexec/job-container-audit.sh
+
+USER 1001:1001
+WORKDIR /home/runner
