@@ -57,7 +57,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::check::{self, PatchReading, handler_limits};
-use crate::contract::{PatchRules, Policy};
+use crate::contract::{Detection, MAX_DETECTION_BYTES, PatchRules, Policy};
 use crate::{
     CREATE_PULL_REQUEST, CREATE_REVIEW_COMMENT, ITEM_NUMBER, KIND_TARGETS, MISSING_DATA, NOOP,
     PUSH_TO_PULL_REQUEST_BRANCH,
@@ -490,6 +490,9 @@ pub struct Upload<'a> {
     /// The content of the regular file at a path, if it is at most the
     /// given bytes: never through a link.
     pub read: &'a dyn Fn(&Path, u64) -> Result<Vec<u8>>,
+    /// A GitLab caller's detection result file, outside the upload: see
+    /// [`Policy::publishable`].
+    pub detection: Option<&'a Path>,
 }
 
 /// What [`check::redirections_to`] asks of the publishers here: whether
@@ -562,13 +565,16 @@ pub fn plan(
             policy.forge
         ));
     }
-    if let Err(err) = policy.publishable() {
-        errors.push(format!("{err:#}"));
-    }
     if let Err(err) = footer(target.provenance.name, target.run_url) {
         errors.push(format!("{err:#}"));
     }
-    let report = match read_report(checked) {
+    // The detection result is held to the very bytes parsed here.
+    let report = match report_bytes(checked).and_then(|bytes| {
+        if let Err(err) = publishable(checked, policy, &bytes) {
+            errors.push(format!("{err:#}"));
+        }
+        parse_report(checked, &bytes)
+    }) {
         Ok(report) => report,
         Err(err) => {
             errors.push(format!("{err:#}"));
@@ -729,11 +735,36 @@ pub fn plan(
 
 /// Check's report in the upload.
 pub fn read_report(checked: &Upload<'_>) -> Result<Report> {
+    parse_report(checked, &report_bytes(checked)?)
+}
+
+fn report_bytes(checked: &Upload<'_>) -> Result<Vec<u8>> {
     let path = checked.dir.join(REPORT_FILE);
-    let bytes = (checked.read)(&path, MAX_REPORT_BYTES)
-        .with_context(|| format!("check's report {}", path.display()))?;
-    serde_json::from_slice(&bytes)
-        .with_context(|| format!("{} is not check's report", path.display()))
+    (checked.read)(&path, MAX_REPORT_BYTES)
+        .with_context(|| format!("check's report {}", path.display()))
+}
+
+fn parse_report(checked: &Upload<'_>, bytes: &[u8]) -> Result<Report> {
+    serde_json::from_slice(bytes).with_context(|| {
+        format!(
+            "{} is not check's report",
+            checked.dir.join(REPORT_FILE).display()
+        )
+    })
+}
+
+/// [`Policy::publishable`], with the detection result CHECKED names, if
+/// any, held to REPORT, its report's bytes.
+pub fn publishable(checked: &Upload<'_>, policy: &Policy, report: &[u8]) -> Result<()> {
+    let result = checked
+        .detection
+        .map(|path| {
+            (checked.read)(path, MAX_DETECTION_BYTES)
+                .with_context(|| format!("detection result {}", path.display()))
+        })
+        .transpose()?;
+    let detection = result.as_deref().map(|result| Detection { result, report });
+    policy.publishable(detection.as_ref())
 }
 
 /// The pull request of `item`, with its patch read again and held to the
@@ -1253,7 +1284,11 @@ mod tests {
     }
 
     pub(super) fn upload(dir: &Path) -> Upload<'_> {
-        Upload { dir, read: &read }
+        Upload {
+            dir,
+            read: &read,
+            detection: None,
+        }
     }
 
     /// The collector's configuration for POLICY, as agentic-job's
@@ -1444,6 +1479,87 @@ mod tests {
     fn on_gitlab(_: &Path, policy: &mut Policy, target: &mut Target<'static>) {
         policy.forge = crate::Forge::Gitlab;
         target.forge = Forge::Gitlab;
+    }
+
+    /// A GitLab caller's external policy is planned only with a successful
+    /// detection result for its caller pipeline and the very report
+    /// planned. Without one, as the standalone CLI has none, it is refused.
+    #[test]
+    fn gitlab_external_needs_its_detection_result() {
+        let dir = checked(&[json!({"type": NOOP, "message": "No change"})]);
+        let report = std::fs::read(dir.path().join(REPORT_FILE)).unwrap();
+        let digest = |bytes: &[u8]| format!("sha256:{}", crate::replay::digest(bytes));
+        let result = |outcome: &str, pipeline: u64, report: &str| {
+            json!({"outcome": outcome, "caller_pipeline_id": pipeline, "report": report})
+                .to_string()
+        };
+        let matching = result("success", 5001, &digest(&report));
+        let refused = "requires the GitLab caller's detection result";
+        let cases: &[(bool, Option<String>, &str)] = &[
+            (true, None, refused),
+            (true, Some(matching.clone()), ""),
+            (
+                true,
+                Some(result("failure", 5001, &digest(&report))),
+                "did not succeed",
+            ),
+            (
+                true,
+                Some(result("skipped", 5001, &digest(&report))),
+                "did not succeed",
+            ),
+            (
+                true,
+                Some(result("success", 5002, &digest(&report))),
+                "another caller pipeline",
+            ),
+            (
+                true,
+                Some(result("success", 5001, &digest(b"{}"))),
+                "another checked report",
+            ),
+            (
+                true,
+                Some("{}".to_owned()),
+                "invalid GitLab detection result",
+            ),
+            (false, None, ""),
+            (false, Some(matching), "only for a GitLab caller's"),
+        ];
+        for (gitlab, file, want) in cases {
+            let (mut policy, mut target) = (policy(), target(None));
+            on_gitlab(dir.path(), &mut policy, &mut target);
+            policy.external = Some(crate::contract::ExternalRun {
+                caller_repository: "group/caller".to_owned(),
+                caller_run_id: 5001,
+                caller_attempt: 1,
+                repository: "group/producer".to_owned(),
+                run_id: 5002,
+                base_commit: BASE.to_owned(),
+                raw_digest: digest(b""),
+                files: BTreeMap::new(),
+                gitlab: gitlab.then(|| crate::contract::GitlabCaller {
+                    server: "https://gitlab.example.com".to_owned(),
+                    caller_project_id: 11,
+                }),
+            });
+            let path = dir.path().join("detection.json");
+            let _ = std::fs::remove_file(&path);
+            if let Some(file) = file {
+                std::fs::write(&path, file).unwrap();
+            }
+            let checked = Upload {
+                detection: file.as_ref().map(|_| path.as_path()),
+                ..upload(dir.path())
+            };
+            match plan(&checked, &policy, &target) {
+                Ok(_) if want.is_empty() => {}
+                Err(errors) if !want.is_empty() => {
+                    assert!(errors.join(";").contains(want), "{want}: {errors:?}")
+                }
+                other => panic!("{gitlab} {file:?}: {other:?}"),
+            }
+        }
     }
 
     /// On GitLab, bounds naming no fork whose `own-branch-repos` accept

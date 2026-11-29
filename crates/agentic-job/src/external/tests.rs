@@ -413,13 +413,13 @@ fn fetched_raw_passes_real_collect_check_git_trial_and_staged_apply() {
     let verdict = crate::check::check_run_outputs(&outputs, &collected, &policy, "90").unwrap();
     assert!(verdict.ok, "{:?}", verdict.errors);
     let report = serde_json::to_value(&verdict).unwrap();
-    assert!(authorize(&policy, &report, "success").is_ok());
+    assert!(authorize(&policy, &report, "success", None).is_ok());
     for detection in ["", "skipped", "failure", "cancelled"] {
-        assert!(authorize(&policy, &report, detection).is_err());
+        assert!(authorize(&policy, &report, detection, None).is_err());
     }
     let mut wrong_report = report.clone();
     wrong_report["patch"]["base_commit"] = "f".repeat(40).into();
-    assert!(authorize(&policy, &wrong_report, "success").is_err());
+    assert!(authorize(&policy, &wrong_report, "success", None).is_err());
     let mut wrong_policy = policy.clone();
     wrong_policy.external.as_mut().unwrap().base_commit = "f".repeat(40);
     assert!(

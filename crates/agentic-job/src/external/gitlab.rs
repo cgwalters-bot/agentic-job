@@ -32,7 +32,7 @@ const ACCEPT: &str = "application/json";
 const TOKEN: &str = "GITLAB_READ_TOKEN";
 const SERVER_ENV: &str = "CI_SERVER_URL";
 const PROJECT_ENV: &str = "CI_PROJECT_ID";
-const PIPELINE_ENV: &str = "CI_PIPELINE_ID";
+pub(crate) const PIPELINE_ENV: &str = "CI_PIPELINE_ID";
 /// The pipeline variables that pin the producer's agentic-job binary.
 const RELEASE_VARIABLE: &str = "AGENTIC_JOB_RELEASE";
 const SHA256_VARIABLE: &str = "AGENTIC_JOB_SHA256";

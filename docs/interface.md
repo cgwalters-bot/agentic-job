@@ -42,6 +42,9 @@ For host setup without an agent, use the separate
 For [external GitHub Actions runs](dispatch.md#binary-correlation-interface),
 use `external-fetch`, `policy --external-receipt` with `--output-repo`, and
 `external-release` to require trusted check and detection before apply.
+A [GitLab caller](../specs/gitlab-caller.md#detection-result) passes its
+detect job's `detect --result` file to `external-release` and `apply` as
+`--detection-file`.
 
 ## Files read
 

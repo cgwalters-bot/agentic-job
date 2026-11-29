@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::config::Config;
 use crate::exit::Exit;
+use crate::policy::DetectionResult;
 use crate::run::inference::{Endpoint, Identity, Mode, NEVER, OidcRequest, Retry, Run};
 
 const MAX_EVIDENCE: usize = 2 * 1024 * 1024;
@@ -28,6 +29,26 @@ pub struct Args {
     pub checked: PathBuf,
     #[arg(long)]
     pub model: String,
+    /// GitLab: a new file for the caller's apply job, written only once
+    /// the detector accepts, bound to this pipeline and the checked report
+    #[arg(long, value_name = "FILE")]
+    pub result: Option<PathBuf>,
+}
+
+/// The [`DetectionResult`] for CHECKED's report in caller pipeline
+/// PIPELINE, as `--result` holds it.
+fn detection_result(checked: &Path, pipeline: &str) -> Result<Vec<u8>> {
+    let report = crate::files::read_regular(
+        &checked.join(crate::apply::REPORT_FILE),
+        crate::apply::MAX_REPORT_BYTES,
+    )
+    .context("reading the checked report")?;
+    let pipeline = pipeline
+        .parse()
+        .with_context(|| format!("invalid {}", crate::external::PIPELINE_ENV))?;
+    Ok(serde_json::to_vec(&DetectionResult::success(
+        pipeline, &report,
+    ))?)
 }
 
 #[derive(Deserialize)]
@@ -60,6 +81,15 @@ pub fn run(args: &Args) -> Result<Exit> {
         !args.model.is_empty() && args.model.len() <= 256,
         "invalid detector model"
     );
+    // Before the detector runs: what it accepts is this report.
+    let written = match &args.result {
+        Some(path) => {
+            let pipeline = std::env::var(crate::external::PIPELINE_ENV)
+                .with_context(|| format!("--result needs {}", crate::external::PIPELINE_ENV))?;
+            Some((path, detection_result(&args.checked, &pipeline)?))
+        }
+        None => None,
+    };
     let mut remaining = MAX_EVIDENCE;
     let task = evidence_file(&args.task, &mut remaining)?;
     let outputs = evidence_file(&args.checked.join("agent_output.json"), &mut remaining)?;
@@ -146,12 +176,39 @@ pub fn run(args: &Args) -> Result<Exit> {
     let ended = run.end(Retry::end_of_run());
     result?;
     ended?;
+    if let Some((path, bytes)) = written {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
     Ok(Exit::Success)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_binds_the_pipeline_and_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = br#"{"ok":true}"#;
+        std::fs::write(dir.path().join(crate::apply::REPORT_FILE), report).unwrap();
+        let result: DetectionResult =
+            serde_json::from_slice(&detection_result(dir.path(), "5001").unwrap()).unwrap();
+        assert_eq!(
+            result,
+            DetectionResult {
+                outcome: "success".to_owned(),
+                caller_pipeline_id: 5001,
+                report: crate::external::sha256(report),
+            }
+        );
+        assert!(detection_result(dir.path(), "").is_err());
+        assert!(detection_result(&dir.path().join("missing"), "5001").is_err());
+    }
 
     #[test]
     fn verdict_is_fail_closed() {

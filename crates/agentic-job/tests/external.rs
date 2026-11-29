@@ -278,6 +278,7 @@ fn gitlab_command(dir: &Path, pipeline: &str, args: &[&str]) -> Output {
         .env("CI_PROJECT_ID", "11")
         .env("CI_PIPELINE_ID", pipeline)
         .env_remove("GITLAB_READ_TOKEN")
+        .env_remove("GITLAB_TOKEN")
         .output()
         .unwrap()
 }
@@ -331,7 +332,7 @@ fn gitlab_fetch_refuses_another_caller_pipeline_and_a_missing_token_before_any_r
 }
 
 #[test]
-fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_but_is_not_released() {
+fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_detection() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     std::fs::write(dir.join("bounds.toml"), "hosts = ['gitlab.example.com']\nrepos = ['group/sub/project']\nbases = ['main', 'other']\nmax_outputs = 2\nmax_patch_bytes = 1048576\nmax_patch_files = 50\n[gitlab]\npush_repo = 'bot/project'\n[gitlab.outputs]\ncreate_pull_request = { max = 1 }\nnoop = { max = 1 }\n").unwrap();
@@ -417,11 +418,10 @@ fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_but_is_not_relea
     status(&other, 2);
     let stderr = String::from_utf8_lossy(&other.stderr);
     assert!(stderr.contains("exact implement target/base"), "{stderr}");
-    // No publisher takes it, even if the caller leaves out external-release.
-    let apply = gitlab_command(
-        dir,
-        "5001",
-        &[
+    // Apply, with the detection result FILE if any, in the directory
+    // holding the checked report.
+    let apply = |file: Option<&str>| {
+        let mut args = vec![
             "apply",
             "--forge",
             "gitlab",
@@ -432,14 +432,20 @@ fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_but_is_not_relea
             "--policy",
             "policy.json",
             "--checked",
-            "checked",
+            ".",
             "--run-url",
             "https://gitlab.example.com/group/caller/-/pipelines/5001",
-        ],
-    );
-    status(&apply, 2);
-    let stderr = String::from_utf8_lossy(&apply.stderr);
-    assert!(stderr.contains("no GitLab detection result"), "{stderr}");
+        ];
+        args.extend(file.iter().flat_map(|file| ["--detection-file", file]));
+        gitlab_command(dir, "5001", &args)
+    };
+    // No publisher takes it without one, even if the caller leaves out
+    // external-release.
+    const NO_DETECTION: &str = "requires the GitLab caller's detection result";
+    let output = apply(None);
+    status(&output, 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(NO_DETECTION), "{stderr}");
     // Check raw FILES, fetched and receipted as they are.
     let check = |files: &[(&str, &str)]| {
         let _ = std::fs::remove_dir_all(dir.join("raw"));
@@ -506,11 +512,26 @@ fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_but_is_not_relea
     }
     let (output, _) = check(&[("outputs.jsonl", NOOP)]);
     status(&output, 0);
-    // How GitLab detection reaches this gate is not specified yet.
-    let release = gitlab_command(
-        dir,
-        "5001",
-        &[
+    // The caller's detect job's result releases exactly this report in
+    // this pipeline. GitHub's --detection-result string does not.
+    let report = std::fs::read(dir.join("report.json")).unwrap();
+    let result = |outcome: &str, pipeline: u64, report: &[u8]| json!({"outcome": outcome, "caller_pipeline_id": pipeline, "report": sha256(report)});
+    for (detection, refusal) in [
+        (None, NO_DETECTION),
+        (Some(result("failure", 5001, &report)), "did not succeed"),
+        (Some(result("skipped", 5001, &report)), "did not succeed"),
+        (
+            Some(result("success", 5002, &report)),
+            "another caller pipeline",
+        ),
+        (
+            Some(result("success", 5001, b"{}")),
+            "another checked report",
+        ),
+        (Some(result("success", 5001, &report)), ""),
+    ] {
+        let _ = std::fs::remove_file(dir.join("detection.json"));
+        let mut args = vec![
             "external-release",
             "--policy",
             "policy.json",
@@ -518,14 +539,26 @@ fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_but_is_not_relea
             "report.json",
             "--detection-result",
             "success",
-        ],
-    );
-    status(&release, 2);
-    assert!(
-        String::from_utf8_lossy(&release.stderr).contains("no GitLab detection result"),
-        "{}",
-        String::from_utf8_lossy(&release.stderr)
-    );
+        ];
+        if let Some(detection) = &detection {
+            std::fs::write(dir.join("detection.json"), detection.to_string()).unwrap();
+            args.splice(5.., ["--detection-file", "detection.json"]);
+        }
+        let release = gitlab_command(dir, "5001", &args);
+        let stderr = String::from_utf8_lossy(&release.stderr);
+        status(&release, if refusal.is_empty() { 0 } else { 2 });
+        assert!(stderr.contains(refusal), "{stderr}");
+        // Apply holds itself to the same result, before reading a token.
+        let output = apply(detection.is_some().then_some("detection.json"));
+        status(&output, 2);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let refusal = if refusal.is_empty() {
+            "GITLAB_TOKEN is not set"
+        } else {
+            refusal
+        };
+        assert!(stderr.contains(refusal), "{stderr}");
+    }
     let base =
         json!({"repo": "group/sub/project", "ref": "main", "commit": "f".repeat(40)}).to_string();
     let (output, report) = check(&[("outputs.jsonl", NOOP), ("base.json", &base)]);

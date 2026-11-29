@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::exit::Exit;
-use crate::policy::{COMMIT_RE, MAX_EXTERNAL_FILES, Policy, is_sha256_digest};
+use crate::policy::{
+    COMMIT_RE, Detection, MAX_DETECTION_BYTES, MAX_EXTERNAL_FILES, Policy, is_sha256_digest,
+};
 
 const MAX_RECORD: u64 = 64 << 10;
 // Room for a full record, 256 names and their digests, and the receipt
@@ -32,6 +34,8 @@ const POLL: Duration = Duration::from_secs(15);
 const STORAGE: &str = "https://";
 
 mod gitlab;
+
+pub(crate) use gitlab::PIPELINE_ENV;
 
 #[cfg(test)]
 mod tests;
@@ -73,6 +77,10 @@ pub struct ReleaseArgs {
     /// Trusted check.yml detection output, not an external report field
     #[arg(long, default_value = "")]
     pub detection_result: String,
+    /// GitLab, in place of --detection-result: the caller's detect job's
+    /// `detect --result`, through `needs:`
+    #[arg(long, value_name = "FILE")]
+    pub detection_file: Option<PathBuf>,
 }
 
 /// Apply-only retries keep their original record and idempotency names, but
@@ -101,17 +109,33 @@ pub fn release(args: &ReleaseArgs) -> Result<Exit> {
     use crate::policy::Load;
     let policy = Policy::load(&args.policy)?;
     caller_policy(&policy)?;
-    let report: Value =
-        serde_json::from_slice(&crate::files::read_regular(&args.report, MAX_PAGE)?)?;
-    authorize(&policy, &report, &args.detection_result)?;
+    let bytes = crate::files::read_regular(&args.report, MAX_PAGE)?;
+    let report: Value = serde_json::from_slice(&bytes)?;
+    let result = args
+        .detection_file
+        .as_deref()
+        .map(|path| crate::files::read_regular(path, MAX_DETECTION_BYTES))
+        .transpose()?;
+    let gitlab = result.as_deref().map(|result| Detection {
+        result,
+        report: &bytes,
+    });
+    authorize(&policy, &report, &args.detection_result, gitlab.as_ref())?;
     Ok(Exit::Success)
 }
 
-fn authorize(policy: &Policy, report: &Value, detection: &str) -> Result<()> {
-    policy.publishable()?;
+/// DETECTION is GitHub's check.yml output; GITLAB, a GitLab caller's
+/// result file and the bytes of REPORT, which stands in for it.
+fn authorize(
+    policy: &Policy,
+    report: &Value,
+    detection: &str,
+    gitlab: Option<&Detection<'_>>,
+) -> Result<()> {
+    policy.publishable(gitlab)?;
     if let Some(external) = &policy.external {
         ensure!(
-            detection == "success",
+            external.gitlab.is_some() || detection == "success",
             "external apply requires successful trusted detection (not skipped/absent)"
         );
         ensure!(

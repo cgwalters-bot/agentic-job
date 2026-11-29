@@ -223,6 +223,8 @@ impl Checked {
             &Upload {
                 dir: &PathBuf::new(),
                 read: &read_upload,
+                // So a GitLab caller's external policy is refused here.
+                detection: None,
             },
             policy,
             &target,

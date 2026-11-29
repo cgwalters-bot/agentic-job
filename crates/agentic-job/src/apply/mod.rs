@@ -74,6 +74,7 @@ pub(crate) fn upload(dir: &Path) -> Upload<'_> {
     Upload {
         dir,
         read: &read_checked,
+        detection: None,
     }
 }
 
@@ -94,6 +95,10 @@ pub struct Args {
     /// The check job's upload: its report.json and the patch it accepted
     #[arg(long, value_name = "DIR")]
     pub checked: PathBuf,
+    /// GitLab: the caller's detect job's `detect --result`, through
+    /// `needs:`, which a GitLab caller's external policy requires
+    #[arg(long, value_name = "FILE")]
+    pub detection_file: Option<PathBuf>,
     /// The issue or pull request a comment goes to, from the caller
     #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u64).range(1..))]
     pub comment_target: Option<u64>,
@@ -174,8 +179,17 @@ pub fn run(args: &Args) -> Result<Exit> {
         "--comment-target-kind is GitLab's: Forgejo numbers issues and pull requests together"
     );
     let policy = Policy::load(&args.policy)?;
+    let checked = Upload {
+        detection: args.detection_file.as_deref(),
+        ..upload(&args.checked)
+    };
     // Before any credential is read; `plan` refuses it again.
-    policy.publishable()?;
+    if checked.detection.is_none() {
+        policy.publishable(None)?;
+    } else {
+        let report = read_checked(&args.checked.join(REPORT_FILE), MAX_REPORT_BYTES)?;
+        publishable(&checked, &policy, &report)?;
+    }
     // Only the caller's environment binds roles: never a request or the
     // agent's output. With a mapping, the forge token is not read at all.
     let publisher: Box<dyn Publisher> = match roles::read(&|key| std::env::var(key).ok())? {
@@ -204,7 +218,7 @@ pub fn run(args: &Args) -> Result<Exit> {
         status: args.status.zip(args.status_sha.as_deref()),
         provenance: PROVENANCE,
     };
-    let mut ops = match plan(&upload(&args.checked), &policy, &target) {
+    let mut ops = match plan(&checked, &policy, &target) {
         Ok(ops) => ops,
         Err(errors) => {
             for error in errors {

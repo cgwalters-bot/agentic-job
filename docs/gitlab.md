@@ -20,8 +20,10 @@ and token issuance. Fetching a producer pipeline's hand-back across
 pipelines is specified in [the GitLab caller spec](../specs/gitlab-caller.md).
 Its fetch, `external-fetch --forge gitlab` with a read-only
 `GITLAB_READ_TOKEN`, and its policy and check are built and tested
-offline only; its release gate refuses until GitLab detection is specified,
-so it cannot publish yet.
+offline only. Its release gate and apply require the caller's
+[detection result](../specs/gitlab-caller.md#detection-result), which no
+GitLab detect job can produce yet without broker registration, so it
+cannot publish yet.
 
 **Agent inference on GitLab is unsupported.** GitLab has no supported
 registration proof for the broker.

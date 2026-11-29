@@ -154,7 +154,7 @@ under caller bounds; never execute them as code.
 | Forge | Available interfaces |
 | --- | --- |
 | GitHub | `external-fetch` verifies a caller-owned record and writes a receipt for one draft implement result. |
-| GitLab | `external-fetch --forge gitlab` and receipt checking are available; apply refuses GitLab receipts. See the [caller spec](../specs/gitlab-caller.md). |
+| GitLab | `external-fetch --forge gitlab` and receipt checking are available; `external-release` and apply take GitLab receipts only with the caller's `detect --result` file. See the [caller spec](../specs/gitlab-caller.md#detection-result). |
 
 On GitHub, compose the same-pinned policy, check and apply workflows:
 

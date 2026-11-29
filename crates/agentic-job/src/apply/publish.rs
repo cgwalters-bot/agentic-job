@@ -72,7 +72,9 @@ pub fn run(args: &Args) -> Result<Exit> {
 /// [`run`], which returns whether every request was published.
 fn publish_all(args: &Args) -> Result<bool> {
     let policy = Policy::load(&args.policy)?;
-    policy.publishable()?;
+    // GitHub's publisher: it takes no GitLab detection result, so it
+    // refuses a GitLab caller's external policy, which `agentic-job apply` publishes.
+    policy.publishable(None)?;
     ensure!(
         !policy.native_handlers.is_empty(),
         "the policy routes no output type to agentic-job publish"

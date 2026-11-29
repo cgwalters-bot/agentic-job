@@ -2,13 +2,15 @@
 
 > This text is LLM generated.
 
-**Status: fetch built, release refused, not run live.** Part of
+**Status: fetch and release built, not run live.** Part of
 [#3406](https://github.com/cgwalters-forge/agentic-job/issues/3406).
 `external-fetch --forge gitlab` ([gitlab.rs](../crates/agentic-job/src/external/gitlab.rs))
 implements the record, the re-derivation, the archive identity and the
 receipt, and policy and check take its receipt; offline API fixtures cover
-the [Acceptance](#acceptance) refusals. `external-release` refuses every
-GitLab receipt until detection is specified, the producer's `run` does not
+the [Acceptance](#acceptance) refusals. `external-release` and apply take
+a GitLab receipt only with the caller's [detection result](#detection-result),
+which no live detect job can produce yet, since GitLab has no broker
+registration for `detect`. The producer's `run` does not
 yet name its branch from `CI_PIPELINE_ID`, and the Testing Farm layer is
 not started. Nothing here has run against a live GitLab. GitLab facts are from GitLab's
 [jobs](https://docs.gitlab.com/api/jobs/),
@@ -260,14 +262,18 @@ Only caller jobs, on caller runners, under the caller's bounds:
    [external.rs](../crates/agentic-job/src/external.rs#L270-L280)).
 3. **Check** collects and checks the fetched files with the ordinary
    patch, protected-path and size checks.
-4. **Detect** runs the caller's own threat detection.
-5. **Apply** runs `external-release` before any write
-   ([external.rs](../crates/agentic-job/src/external.rs#L69-L108)). That
+4. **Detect** runs the caller's own threat detection with
+   `detect --result detection.json` and keeps that file as its artifact
+   ([detection result](#detection-result)).
+5. **Apply** takes check's and detect's artifacts through `needs:` and runs
+   `external-release --detection-file detection.json` before any write
+   ([external.rs](../crates/agentic-job/src/external.rs#L108-L164)). That
    gate holds the checked patch to `base_commit` and its branch to
    `agent-run-PIPELINE_ID`, the producer pipeline's ID. How the producer's
    `run` names that branch from `CI_PIPELINE_ID` is left to the
    implementation. Then it runs
-   `apply --forge gitlab`. A draft merge request is a `Draft:` title
+   `apply --forge gitlab --detection-file detection.json`, which checks
+   the result again. A draft merge request is a `Draft:` title
    ([publishing to GitLab](../docs/safe-outputs.md#publishing-to-gitlab)).
    The publisher token is scoped to apply's environment
    ([secrets](../docs/gitlab.md#publisher-secrets-and-lifecycle)).
@@ -319,6 +325,7 @@ is a separate decision.
 | `check_job`, `detect_job` succeed | same, by job name; `agent_job` added because artifacts belong to jobs |
 | page, archive, ZIP, timeout and redirect bounds | one-to-one |
 | `--external-receipt` narrowing, `external-release` gate | one-to-one |
+| `detection-result` job output, bound to the checked upload's digest | **new:** a `detect --result` file through `needs:`, bound to the caller pipeline and the checked `report.json`'s digest |
 | lifetime at most 330 minutes | one-to-one; must also fit the fetch job's `timeout` |
 | `GITHUB_REPOSITORY`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT` | `CI_SERVER_URL`, `CI_PROJECT_ID`, `CI_PIPELINE_ID`; **new:** the dispatch job `caller_job_id` not retried |
 | `dispatch_id`, run-name match, `returned_run_id` optional | dropped: `pipeline_id` is always returned and recorded |
@@ -341,12 +348,29 @@ without which GitLab withholds `ci_config_path`, and
 pipelines. These are role permissions, not token scopes. In the
 checked policy, `external.gitlab` holds `server` and `caller_project_id`,
 and `caller_repository`, `caller_run_id` and `caller_attempt` hold the
-caller project path, its pipeline ID and 1. Detection on GitLab is not
-shipped. How the caller's detect job reports its result to
-`external-release` is open. Until it is specified, `external-release`,
-`publish` and every apply, standalone `safe-outputs check` and `apply`
-included, refuse every GitLab caller's policy, so leaving the gate out of
-the caller's pipeline does not publish either.
+caller project path, its pipeline ID and 1.
+
+### Detection result
+
+GitLab has no job outputs, so the caller's detect job hands its result to
+apply as a file. `detect --result FILE` writes, only after the detector
+accepts the upload, `{"outcome": "success", "caller_pipeline_id": ID,
+"report": "sha256:HEX"}`: `CI_PIPELINE_ID` and the digest of the checked
+`report.json` it was given. `external-release --detection-file FILE` and
+`apply --detection-file FILE` refuse a GitLab caller's policy without that
+file, with any other outcome, for another caller pipeline, or for a report
+other than the one they read. A failed or skipped detect writes no file,
+so an optional `needs:` or `allow_failure` does not release either, as
+long as the detect job keeps the default `artifacts: when: on_success`
+and runs nothing after `detect` that could fail. The pipeline binding
+stops a result from another pipeline whose report has the same bytes, a
+`noop` for example. This binds less than GitHub's upload digest: apply
+holds the patch to the report's size and paths, not to its bytes, so the
+caller's own check and detect artifacts must not be replaced between the
+jobs, by a retried check job for example. `publish`, GitHub's, and the
+standalone `safe-outputs` CLI take no result and refuse every GitLab
+caller's policy, so leaving the gate out of the caller's pipeline does not
+publish either.
 
 ## Out of scope
 
@@ -373,8 +397,9 @@ another pipeline, a wrong
 project ID or path, a changed `ci_config_path`, a wrong `sha`, `ref`,
 `source` or user, a pipeline variable added, removed or changed, a retried,
 erased, missing or failed `agent_job`, `check_job` or `detect_job`, an
-expired archive, a size or digest mismatch, a result after the deadline, and a hand-back on another
-base or branch. A live proof against the disposable GitLab used by CI's
+expired archive, a size or digest mismatch, a result after the deadline, a hand-back on another
+base or branch, and a detection result that is missing, failed, skipped,
+another pipeline's or another report's. A live proof against the disposable GitLab used by CI's
 `gitlab` job follows the offline fixtures. The fixtures are in
 [gitlab/tests.rs](../crates/agentic-job/src/external/gitlab/tests.rs) and
 [tests/external.rs](../crates/agentic-job/tests/external.rs). A digest

@@ -999,6 +999,45 @@ impl GitlabCaller {
     }
 }
 
+/// The largest [`DetectionResult`] file read.
+pub const MAX_DETECTION_BYTES: u64 = 4 << 10;
+
+/// The only [`DetectionResult::outcome`] that releases.
+pub const DETECTION_SUCCESS: &str = "success";
+
+/// What a GitLab caller's detect job writes, only once the detector has
+/// accepted the checked upload, for its apply job to read through
+/// `needs:`. Binding the pipeline and the report's digest stops a result
+/// from another pipeline, or for another report, from releasing this one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetectionResult {
+    pub outcome: String,
+    pub caller_pipeline_id: u64,
+    /// `sha256:` and the hex digest of the checked `report.json`'s bytes.
+    pub report: String,
+}
+
+impl DetectionResult {
+    /// The success detect writes for REPORT, the checked report's bytes,
+    /// in caller pipeline PIPELINE.
+    pub fn success(pipeline: u64, report: &[u8]) -> Self {
+        Self {
+            outcome: DETECTION_SUCCESS.to_owned(),
+            caller_pipeline_id: pipeline,
+            report: format!("sha256:{}", crate::replay::digest(report)),
+        }
+    }
+}
+
+/// A [`DetectionResult`] file's bytes, and those of the checked report
+/// it must be for.
+#[derive(Debug, Clone, Copy)]
+pub struct Detection<'a> {
+    pub result: &'a [u8],
+    pub report: &'a [u8],
+}
+
 /// Admitted target and producer attempt supplied by the trusted caller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1444,16 +1483,36 @@ impl Policy {
         crate::keeps_link(&self.allowed_domains, host)
     }
 
-    /// How a GitLab caller's detect job reports its result is not specified
-    /// (specs/gitlab-caller.md), so no publisher takes a GitLab caller's
-    /// external policy yet, whether or not the caller runs a release gate.
+    /// A GitLab caller's external policy is published only with its
+    /// detect job's [`DetectionResult`] for this caller pipeline and the
+    /// checked report about to be published. GitLab has no job outputs,
+    /// so the result arrives as a file (specs/gitlab-caller.md), and a
+    /// front end without one, the standalone CLI among them, refuses.
     /// [`crate::apply::plan`] enforces this for every apply front end.
-    pub fn publishable(&self) -> Result<()> {
+    pub fn publishable(&self, detection: Option<&Detection<'_>>) -> Result<()> {
+        let Some(external) = self.external.as_ref().filter(|ext| ext.gitlab.is_some()) else {
+            ensure!(
+                detection.is_none(),
+                "a detection result file is only for a GitLab caller's external policy"
+            );
+            return Ok(());
+        };
+        let detection =
+            detection.context("external apply requires the GitLab caller's detection result")?;
+        let result: DetectionResult =
+            serde_json::from_slice(detection.result).context("invalid GitLab detection result")?;
+        let want = DetectionResult::success(external.caller_run_id, detection.report);
         ensure!(
-            self.external
-                .as_ref()
-                .is_none_or(|external| external.gitlab.is_none()),
-            "external apply has no GitLab detection result to require yet"
+            result.outcome == want.outcome,
+            "GitLab detection did not succeed"
+        );
+        ensure!(
+            result.caller_pipeline_id == want.caller_pipeline_id,
+            "GitLab detection result belongs to another caller pipeline"
+        );
+        ensure!(
+            result.report == want.report,
+            "GitLab detection result is for another checked report"
         );
         Ok(())
     }
