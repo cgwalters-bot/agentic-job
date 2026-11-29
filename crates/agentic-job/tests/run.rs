@@ -2872,8 +2872,8 @@ fn unchanged_candidate_crosses_producer_collector_checker_and_apply() {
 /// The whole path of a change: the agent edits the tree and words its
 /// pull request, `run` hands that back as gh-aw's safe outputs, `collect`
 /// reads the requests, and `check` accepts the hand-back. The
-/// commit's message is the request's title and body, and nothing in the
-/// body can end the message early or start a patch of its own.
+/// commit's message is the request's title and the trailers: nothing in
+/// the body, written for reviewers, reaches history.
 #[test]
 fn a_change_is_handed_back_and_the_check_accepts_it() {
     change_is_handed_back(None);
@@ -3152,14 +3152,10 @@ fn change_is_handed_back(delegation: Option<Delegation>) {
         "{patch}"
     );
     assert!(
-        patch.contains("Subject: [PATCH] docs: Add a greeting\n"),
+        patch.contains("Subject: [PATCH] docs: Add a greeting\n\nGenerated-by: AI\n---\n"),
         "{patch}"
     );
-    assert!(
-        patch.contains("\nThe greeting was missing, so add one.\n\n    ---\n    --- a/.github/"),
-        "{patch}"
-    );
-    assert!(patch.contains("\nGenerated-by: AI\n---\n"), "{patch}");
+    assert!(!patch.contains("The greeting was missing"), "{patch}");
     let summary = job.json("out/run/summary.json");
     let isolation = if external { "external" } else { "managed" };
     assert_eq!(summary["host_isolation"], isolation);

@@ -312,8 +312,8 @@ pub fn hand_back(
                 " A `push_to_pull_request_branch` line's `message` is the commit's; credit no tool or model in it."
             }
             (Some(_), None) => {
-                " A `create_pull_request` line's `title` and `body` are the pull request's and \
-                 its commit's; credit no tool or model in them."
+                " A `create_pull_request` line's `title` alone is the commit's message; credit \
+                 no tool or model in it or its `body`."
             }
             _ => "",
         };
@@ -515,13 +515,13 @@ pub fn guide(
              \"message\": \"...\"}`: the message's first line is the commit's subject and the \
              rest its body. Put no line in it that credits a tool or a model (\"Generated with \
              ...\", `Co-Authored-By:`): the run's own configuration adds the commit's trailers. \
-             Without one, the message is made from the `summary` below.\n",
+             Without one, the commit's message is a title made from the `summary` below.\n",
         );
     } else if carrier.is_some() {
         text.push_str(
             "  To word the pull request yourself, write `{\"type\": \"create_pull_request\", \
-             \"title\": \"...\", \"body\": \"...\"}`: the title and the body are also the \
-             message of the commit. Put no line in either that credits a tool or a model \
+             \"title\": \"...\", \"body\": \"...\"}`: the title is also the message of the \
+             commit, which has no body. Put no line in either that credits a tool or a model \
              (\"Generated with ...\", `Co-Authored-By:`): the run's own configuration adds the \
              commit's trailers. Without one, a pull request is made from the `summary` \
              below. A run for issue N gets `Closes #N` added to the body; if your change \
@@ -534,8 +534,8 @@ pub fn guide(
             text,
             "  For the second working tree's change, write `{{\"type\": \"create_pull_request\", \
              \"repo\": \"{}\", \"title\": \"...\", \"body\": \"...\"}}` as well: its title and \
-             body are that pull request's and its commit's, under the same rules, and nothing is \
-             made up for it. It is always a draft, and counts toward the requests in all.",
+             body are that pull request's, and its title alone its commit's message, under the \
+             same rules, and nothing is made up for it. It is always a draft, and counts toward the requests in all.",
             target.repo
         );
     }
@@ -804,7 +804,7 @@ mod tests {
             "At most 1024 KiB, 1000 lines and 3 requests in all",
             "This run allows: `create_pull_request` (at most 1), `noop` (at most 1).",
             "{\"type\": \"create_pull_request\", \"title\": \"...\", \"body\": \"...\"}",
-            "the message of the commit",
+            "the title is also the message of the commit, which has no body",
             "start a line of the body with `Part of #N`",
             "`/home/agent/out/outcome.json`: your report",
             "one JSON object of at most 64 KiB",
@@ -1093,7 +1093,7 @@ mod brief_tests {
             "`/home/agent/out/safe-outputs.jsonl`",
             "at most 3 in all: `create_pull_request` (1), `missing_data` (1), \
              `missing_tool` (1), `noop` (1).",
-            "`title` and `body`",
+            "`title` alone is the commit's message",
             "credit no tool or model",
             "`/home/agent/out/outcome.json`",
             "\"exit_code\": 0",

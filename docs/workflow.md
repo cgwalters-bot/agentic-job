@@ -1987,7 +1987,7 @@ The agent job passes with a warning, and `summary.json` still says
 `stopped_early`. Those words are the workflow's own, chosen by the exit
 state, not text from the agent's machine. The exit state does not say
 which of the request, task and spending limits or the error it was, so
-the marking does not either. `summary.json` does, and so does the commit's message
+the marking does not either. `summary.json` does, and so does the body of the request made up
 where the agent gave no reason of its own for stopping; the
 `failure-class` output ([below](#why-a-run-failed)) says the kind. A stopped run that handed
 back nothing that can carry that marking is not applied. Apply also refuses

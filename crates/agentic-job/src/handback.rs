@@ -876,7 +876,8 @@ fn scan_change(repo: &Path, base: &str) -> Result<Vec<Finding>> {
 /// the checkout REPO, which BASE the run started from is in.
 fn scan_out(home: &Path, repo: &Path, base: &str, found: &mut Vec<Finding>) -> Result<()> {
     // Whatever `run` reads from there: the requests, the report (a
-    // summary can become the commit message) and a replacement series.
+    // summary can become a request and its first line the commit's
+    // subject) and a replacement series.
     let names = [AGENT_OUTPUTS, AGENT_OUTCOME, REPLACEMENT_PATH];
     for name in names {
         let path = home.join(name);
