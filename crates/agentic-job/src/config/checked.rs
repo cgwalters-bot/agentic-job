@@ -219,6 +219,7 @@ impl Config {
     /// does not read, so it must say what they do ([`Self::prepared`]),
     /// or the agent would reach a broker this file means to close.
     pub fn check_host(&self) -> Result<Host> {
+        handback::check_drop_trailers(&self.commit)?;
         let host = self.host_tables()?;
         if let Some(said) = &self.sandbox.prepared {
             let sorted = |prepared: &Prepared| {
@@ -1064,6 +1065,10 @@ model = \"m\"
             (
                 format!("{FAKE}{CAPPED}[commit]\ntrailers = [\"no colon\"]\n"),
                 "commit.trailers: \"no colon\" is not one line",
+            ),
+            (
+                format!("{FAKE}{CAPPED}[commit]\ndrop-trailers = [\"Generated-by\"]\n"),
+                "commit.drop-trailers requires commit.trailers",
             ),
             (
                 format!("{FAKE}{CAPPED}[host]\nrunner-user = \"root\"\n"),

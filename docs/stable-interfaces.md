@@ -174,6 +174,9 @@ be outside the target's top-level group
 `agentic-job config --no-session` refuses a runner configuration whose
 effective `session.listen` is true, including one inherited from the file.
 
+`[commit] drop-trailers` is an optional list of keys to remove from synthesized
+push commits. See [commit attribution](safe-outputs.md#commit-attribution).
+
 `[host]` was called `[sandbox]` before #2071. `[sandbox]`, and a `sandbox.KEY`
 setting of `config`, are still read with a warning, and a file with both
 tables is refused. The alias stays at least until the release after the first

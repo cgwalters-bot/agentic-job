@@ -243,6 +243,24 @@ Such a workflow runs with the head repository's secrets before review, so check
 first that no organization secret it can read also reaches the calling
 repository. See [apply safeguards](workflow.md#what-the-apply-job-does-before-it-writes).
 
+#### Commit attribution
+
+When the runner supplies attribution, `drop-trailers` can prevent duplicate or
+conflicting credits in the commit synthesized from a push request's `message`:
+
+```toml
+[commit]
+trailers = ["Generated-by: AI"]
+drop-trailers = ["Generated-by", "Assisted-by", "Co-authored-by"]
+```
+
+Empty by default, the list requires configured `trailers` and takes up to 16
+keys of at most 64 ASCII letters, digits or hyphens. Matching ignores case.
+Only a final paragraph consisting entirely of trailers and their indented
+continuations is filtered; mixed prose and mail-quoted examples stay intact.
+The caller's trailers are never filtered, and replacement commits keep their
+original messages.
+
 #### Replacing the complete series
 
 To rewrite GitHub PR history, opt in with `replacement_max_commits` under the

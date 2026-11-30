@@ -551,7 +551,7 @@ impl Origin {
         let dir = self.clone_as(&format!("case-{number}"));
         let message_file = self.scratch.path().join(format!("message-{number}"));
         let message = match case.message {
-            Message::Run(title, body) => commit_message(title, body, &[], RUN_ID),
+            Message::Run(title, body) => commit_message(title, body, &[], &[], RUN_ID),
             Message::Raw(text) => text.to_owned(),
         };
         std::fs::write(&message_file, message).unwrap();

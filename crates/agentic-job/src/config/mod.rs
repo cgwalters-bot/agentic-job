@@ -382,6 +382,9 @@ pub struct Commit {
     /// Lines put at the end of the commit's message, each `Key: value`:
     /// `Generated-by: AI`, for one.
     pub trailers: Vec<String>,
+    /// Trailer keys to remove from synthesized push commits before adding `trailers`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drop_trailers: Vec<String>,
     /// Format the agent's Rust before the change is taken: `just fmt`
     /// where the checkout's Justfile has it, else `cargo fmt --all`, run
     /// as the sandbox user ([`crate::run::handback`]). Off by default.

@@ -335,14 +335,14 @@ fn compose(args: &Args) -> Result<String> {
     config.check_held()?;
     if args.host {
         config.check_host()?;
-        // Formatting and the upload exception belong to `run`, not host
-        // setup. The released secure-host image parses these tables strictly
-        // and does not know these run-only keys.
+        // The released secure-host image parses these tables strictly and
+        // does not know these run-only keys.
         // Validate first so an invalid setting is not silently discarded.
         if let Some(commit) = table.get_mut("commit").and_then(Value::as_table_mut) {
             commit.remove("format");
             commit.remove("allow-base-secret-lines");
             commit.remove("replay-redacted-endpoints");
+            commit.remove("drop-trailers");
         }
         if let Some(inference) = table.get_mut("inference").and_then(Value::as_table_mut) {
             inference.remove("allow-base-address-lines");
@@ -913,6 +913,40 @@ mod tests {
             }
             // Do not hide invalid run settings while making a host file.
             assert!(compose(&host_args(&[&format!("commit.{key}=not-a-boolean")], &[])).is_err());
+        }
+    }
+
+    #[test]
+    fn drop_trailers_is_bounded_and_omitted_from_the_host_config() {
+        let hosted = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../.github/agentic-job/hosted.toml"
+        );
+        let run = args(
+            Some(hosted),
+            RUN,
+            LIMITS,
+            &["commit.drop-trailers=Generated-by"],
+        );
+        assert_eq!(composed(&run).commit.drop_trailers, ["Generated-by"]);
+        let host = Args { host: true, ..run };
+        let table: Table = toml::from_str(&compose(&host).unwrap()).unwrap();
+        assert!(table["commit"].get("drop-trailers").is_none());
+        assert!(table["commit"].get("trailers").is_some());
+
+        for keys in ["Generated_by".into(), "x".repeat(65), "Key ".repeat(17)] {
+            let run = args(
+                Some(hosted),
+                RUN,
+                LIMITS,
+                &[&format!("commit.drop-trailers={keys}")],
+            );
+            assert!(
+                compose(&run)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("commit.drop-trailers")
+            );
         }
     }
 
