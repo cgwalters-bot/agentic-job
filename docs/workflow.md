@@ -102,10 +102,20 @@ unsuppressed fetch as a positive control; they do not depend on race timing.
 
 ## Which tokens reach what
 
-This table describes current credential-bearing behavior, **not** achievement
-of the operator's no-credentials goal. A read-only token can still be stolen.
-`github-reads: false` stops forwarding it, not the runner's access to same-UID
-CI processes. Endpoint-only inference and a fail-closed readiness gate remain
+A read-only, short-lived forge token within reach of the agent or a
+[session's listener](../specs/session.md#tokens-in-reach), both the runner's
+user in the agent job, is expected and not a threat: prompt injection already
+puts whatever the agent can read within its reach. So is the inference proxy's
+token for the run. Write-scoped forge tokens, long-lived credentials and
+anything that can publish to the forge must stay out of that reach; writes to
+issues, pull requests and branches happen only in `apply`. The runner's
+`ACTIONS_RUNTIME_TOKEN` can upload artifacts to the run itself, readable like
+the transcript; nothing the agent hands back is applied before `check`
+validates it. A caller that adds a step to the agent job keeps that
+step's credentials within the same rule.
+`github-reads: false` stops forwarding the job token to the agent, not the
+runner's access to same-UID CI processes. Endpoint-only inference and a
+fail-closed readiness gate remain open in
 [#2999](https://github.com/cgwalters-forge/agentic-job/issues/2999) and
 [#3000](https://github.com/cgwalters-forge/agentic-job/issues/3000).
 

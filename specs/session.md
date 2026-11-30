@@ -331,6 +331,16 @@ machine and applied only by `apply` ([safe outputs](../docs/safe-outputs.md)),
 during the session too once [writes during a session](#writes-during-a-session-specified-not-built)
 are built.
 
+### Tokens in reach
+
+A listening run follows [the job contract](../docs/workflow.md#which-tokens-reach-what):
+any read-only, short-lived job token within the agent's or `run`'s listener's
+reach is expected and not a threat. No write-scoped forge token or long-lived
+credential may be within their reach, and the reusable workflow passes none.
+The session's writes to issues, pull requests and branches happen only in
+`apply`, as [writes during a session](#writes-during-a-session-specified-not-built)
+requires.
+
 ## Limits
 
 A session run stays inside the run's timeout and budget. Hand-back near a limit
