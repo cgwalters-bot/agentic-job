@@ -1323,11 +1323,15 @@ fn runner_dispatch(forge: &Forge, dir: &Path) {
         .output()
         .unwrap();
     assert_success("docker build", &output);
+    // Forgejo 15 leaves the run waiting on a job whose `runs-on` matches no
+    // runner, as with `TRIAL_PUBLISHER` unset, even one its `if` skips:
+    // this runner takes publish and skips it, so nothing publishes here.
     for (name, value) in [
         ("TRIAL_SCRIPTED", "true"),
         ("TRIAL_FORGEJO_URL", forge.server.as_str()),
         ("AGENT_BOUNDS", TRIAL_BOUNDS),
         ("TRIAL_RUNNER", r#"["agentic-job"]"#),
+        ("TRIAL_PUBLISHER", r#"["agentic-job"]"#),
     ] {
         forge.post(
             &admin,
@@ -2131,7 +2135,10 @@ create_pull_request = {{ max = 1 }}
     assert_eq!(pull["head"]["ref"], branch.as_str(), "{pull}");
     assert_eq!(pull["base"]["ref"], "main", "{pull}");
     // The runner logs job outputs; the hand-off is masked in every log.
-    for ((id, name, _), count) in jobs.iter().zip([3, 3, 0]) {
+    // forgejo-runner v12.13.2 drops its own lines while a later step is
+    // still to finish, so check's outputs, set before its retain step, are
+    // not logged.
+    for ((id, name, _), count) in jobs.iter().zip([3, 0, 0]) {
         let log = job_log(&forge, *id);
         let outputs: Vec<&str> = log
             .lines()
