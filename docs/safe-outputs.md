@@ -268,7 +268,15 @@ edits the text, keeping those markers.
 
 GitHub's `ready_when_complete` keeps checkpoints draft and marks completed work
 ready. A continuation still needs a verified push; `noop` cannot make it ready.
-A [replacement series](#replacing-the-complete-series) takes its checkpoint from
+An ordinary push's commit carries the outcome's open checkpoint, which a poller
+reads on the new head, when the agent's message holds none; one it holds stays
+as written. When the agent's message ends in a trailer block (as
+`git interpret-trailers --parse` reads it), or that checkpoint is not all ASCII,
+holds a GitHub CI skip directive such as `[skip ci]`, or would put the patch
+over `max_patch_bytes`,
+the commit carries none, with a warning; the push request carries it either way.
+`agentic-job handback check` reads the checkpoint from the request
+and does not keep the patch it builds. A [replacement series](#replacing-the-complete-series) takes its checkpoint from
 the last commit's message, which a poller reads on the new head: if the push
 request has a checkpoint (including one copied from the outcome), check refuses
 the series unless that commit has a valid one too. Amend the last commit before

@@ -473,8 +473,15 @@ pub struct Outputs {
     /// agent's own or the one made up, and no body. A pull request's body
     /// is written for reviewers (run links, verification, review notes)
     /// and stays out of history; only a push's own `message`, which the
-    /// agent writes as a commit message, gives the commit a body.
+    /// agent writes as a commit message, gives the commit a body, with
+    /// any checkpoint the push request carries.
     pub message: Option<(String, String)>,
+    /// That body without the checkpoint hand-back added to it, and that
+    /// checkpoint: unless the body ends in no trailer block and the
+    /// checkpoint is all ASCII, holds no CI skip directive and fits the
+    /// patch's byte budget, the commit, as before, carries none; the push
+    /// request keeps it either way.
+    pub added: Option<(String, Checkpoint)>,
     /// Those of the agent's request for the policy's secondary pull
     /// request, which is never made up: the agent names its `repo`.
     pub secondary: Option<(String, String)>,
@@ -527,12 +534,16 @@ pub fn build_outputs(
     let (kind, branch) = carrier(policy, run_id);
     let push = kind == PUSH_TO_PULL_REQUEST_BRANCH;
     let mut fallback = default_pull_request(outcome, run_id);
-    if policy.safe_outputs.ready_when_complete()
-        && let Some(checkpoint) = fallback_checkpoint(outcome)
-    {
+    let fallback_open = policy
+        .safe_outputs
+        .ready_when_complete()
+        .then(|| fallback_checkpoint(outcome))
+        .flatten();
+    if let Some(checkpoint) = &fallback_open {
         fallback.body = format!("{}\n\n{}", fallback.body, checkpoint.markdown());
     }
     let mut message = None;
+    let mut bare = None;
     let mut secondary = None;
     let mut lines: Vec<String> = request_lines(agent_text)
         .map(|line| {
@@ -569,6 +580,10 @@ pub fn build_outputs(
                 .text("message")
                 .filter(|text| push && !text.trim().is_empty())
                 .map(split_message);
+            // The checkpoint put in the request here, which its commit
+            // carries too; one the agent's own message holds is in it
+            // already, wherever it splits into subject and body.
+            let mut added = None;
             // gh-aw's handler requires a message, which carries the outcome
             // and any checkpoint; apply commits the patch's own message.
             // Explicit invalid values stay for gh-aw's collector to refuse.
@@ -577,6 +592,7 @@ pub fn build_outputs(
                     "message",
                     json!(format!("{}\n\n{}", fallback.title, fallback.body)),
                 );
+                added.clone_from(&fallback_open);
             }
             // The agent's own words without a checkpoint, while its outcome
             // says the work is not done or the run stopped early, would
@@ -590,6 +606,7 @@ pub fn build_outputs(
             {
                 let words = format!("{}\n\n{}", words.trim_end(), open.markdown());
                 item.set(field, json!(words));
+                added = Some(open);
             }
             let text = |key: &str, default: &str| {
                 item.text(key)
@@ -598,11 +615,16 @@ pub fn build_outputs(
                     .to_owned()
             };
             // Of several, which the check refuses, the first.
-            message.get_or_insert_with(|| match own_message {
-                Some(own) => own,
-                None if push => (fallback.title.clone(), String::new()),
-                None => (text("title", &fallback.title), String::new()),
-            });
+            if message.is_none() {
+                let (title, body) = match own_message {
+                    Some(own) => own,
+                    None if push => (fallback.title.clone(), String::new()),
+                    None => (text("title", &fallback.title), String::new()),
+                };
+                let added = added.filter(|_| push);
+                bare = added.clone().map(|open| (body.clone(), open));
+                message = Some((title, with_checkpoint(body, added)));
+            }
             item.set("branch", json!(branch));
             serde_json::to_string(&item).unwrap_or_else(|_| line.to_owned())
         })
@@ -620,15 +642,75 @@ pub fn build_outputs(
         };
         if let Ok(line) = serde_json::to_string(&request) {
             lines.push(line);
-            message = Some((fallback.title, String::new()));
+            let body = if push {
+                bare = fallback_open.clone().map(|open| (String::new(), open));
+                with_checkpoint(String::new(), fallback_open)
+            } else {
+                String::new()
+            };
+            message = Some((fallback.title, body));
         }
     }
     Outputs {
         text: lines.iter().map(|line| format!("{line}\n")).collect(),
         wants_patch: message.is_some() && has_changes,
         message,
+        added: bare,
         secondary,
     }
+}
+
+/// A push's commit BODY, with the checkpoint ADDED to its request: the
+/// pushed commit, not the request, is what a poller reads, and it must
+/// not take unfinished work for done.
+fn with_checkpoint(body: String, added: Option<Checkpoint>) -> String {
+    match added {
+        Some(open) if body.trim().is_empty() => open.markdown(),
+        Some(open) => format!("{}\n\n{}", body.trim_end(), open.markdown()),
+        None => body,
+    }
+}
+
+/// GitHub's directives that, anywhere in a commit message, skip the
+/// `push` and `pull_request` workflows it would otherwise run.
+const SKIP_CI_DIRECTIVES: [&str; 5] = [
+    "[skip ci]",
+    "[ci skip]",
+    "[no ci]",
+    "[skip actions]",
+    "[actions skip]",
+];
+
+/// Why the commit cannot carry the OPEN checkpoint added to its push
+/// request, which then carries it alone, as before.
+fn request_only(open: &Checkpoint) -> Option<&'static str> {
+    let text = open.markdown();
+    // Git can write a commit message in the checkout's own encoding, and
+    // the mail check takes only UTF-8: ASCII is both.
+    if !text.is_ascii() {
+        return Some("is not all ASCII");
+    }
+    // The agent's prose must not skip the pushed commit's workflows.
+    let lower = text.to_ascii_lowercase();
+    let skips_checks = lower.match_indices("skip-checks:").any(|(at, key)| {
+        lower[at + key.len()..]
+            .trim_start_matches([' ', '\t'])
+            .starts_with("true")
+    });
+    if skips_checks || SKIP_CI_DIRECTIVES.iter().any(|d| lower.contains(d)) {
+        return Some("holds a CI skip directive");
+    }
+    None
+}
+
+/// Whether MESSAGE ends in a trailer block, as `git interpret-trailers`
+/// reads one, or git could not tell: a checkpoint after it would leave
+/// its trailers, such as `Co-authored-by:` or `skip-checks:`, mid-message.
+fn ends_in_trailers(git: &Git<'_>, message: &str) -> bool {
+    !matches!(
+        git.run(&["interpret-trailers", "--parse"], message.as_bytes()),
+        Some((0, out)) if out.is_empty()
+    )
 }
 
 fn request_lines(text: &str) -> impl Iterator<Item = &str> {
@@ -1094,11 +1176,14 @@ impl<'a> ReplacementBases<'a> {
 
 /// The working tree as one commit on top of BASE, formatted as gh-aw's
 /// patch. `Ok(None)` when nothing differs; `Err` is why it cannot be
-/// handed back.
+/// handed back. The commit takes MESSAGE, or FALLBACK, the same without
+/// the checkpoint hand-back added, which the push request still carries,
+/// if the whole patch, base header included, would be over MAX_BYTES.
 fn build_patch(
     git: &Git<'_>,
     base: &str,
     message: &str,
+    fallback: Option<&str>,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, String> {
     let failed = |what: &str| format!("git {what} failed");
@@ -1120,9 +1205,26 @@ fn build_patch(
     if !matches!(git.run(&commit, message.as_bytes()), Some((0, _))) {
         return Err(failed("commit"));
     }
-    let formatted = git
-        .limited(FORMAT_PATCH, max_bytes + 1)
-        .ok_or_else(|| failed("format-patch"))?;
+    let header = format!("{BASE_COMMIT_HEADER}: {base}\n");
+    let format_patch = || {
+        git.limited(FORMAT_PATCH, max_bytes + 1)
+            .ok_or_else(|| failed("format-patch"))
+    };
+    let mut formatted = format_patch()?;
+    if formatted.len() + header.len() > max_bytes
+        && let Some(fallback) = fallback
+    {
+        let amend = [commit.as_slice(), &["--amend"]].concat();
+        if !matches!(git.run(&amend, fallback.as_bytes()), Some((0, _))) {
+            return Err(failed("commit --amend"));
+        }
+        formatted = format_patch()?;
+        if formatted.len() + header.len() <= max_bytes {
+            eprintln!(
+                "warning: the open checkpoint would put the patch over max_patch_bytes ({max_bytes} bytes); only the push request carries it"
+            );
+        }
+    }
     if formatted.len() > max_bytes {
         return Err(format!("the change is over {max_bytes} bytes"));
     }
@@ -1131,7 +1233,7 @@ fn build_patch(
         .position(|&b| b == b'\n')
         .ok_or("git format-patch gave no patch")?;
     let mut patch = formatted[..=first].to_vec();
-    patch.extend_from_slice(format!("{BASE_COMMIT_HEADER}: {base}\n").as_bytes());
+    patch.extend_from_slice(header.as_bytes());
     patch.extend_from_slice(&formatted[first + 1..]);
     Ok(Some(patch))
 }
@@ -1981,9 +2083,28 @@ fn collect_change(request: &Request<'_>) -> Result<Change> {
     // patch its requests need, or, as in the old tree, none of its files.
     let mut patches = Vec::new();
     if let (true, Some((title, body))) = (outputs.wants_patch, &outputs.message) {
-        let message = commit_message(title, body, &request.commit.trailers, run_id);
+        let message = |body: &str| commit_message(title, body, &request.commit.trailers, run_id);
+        let (full, fallback) = match &outputs.added {
+            // The configured trailers follow the checkpoint; the agent's
+            // own would not.
+            Some((bare, open)) => {
+                match ends_in_trailers(&git, &commit_message(title, bare, &[], run_id))
+                    .then_some("would follow the message's trailers")
+                    .or_else(|| request_only(open))
+                {
+                    Some(why) => {
+                        eprintln!(
+                            "warning: the open checkpoint {why}; only the push request carries it"
+                        );
+                        (message(bare), None)
+                    }
+                    None => (message(body), Some(message(bare))),
+                }
+            }
+            None => (message(body), None),
+        };
         let max = usize::try_from(policy.patch_read_limit()).unwrap_or(usize::MAX - 1);
-        match staged.and_then(|_| build_patch(&git, base, &message, max)) {
+        match staged.and_then(|_| build_patch(&git, base, &full, fallback.as_deref(), max)) {
             Err(why) => {
                 // As in the old tree, the requests go with the change.
                 change.drop_patch(base, why);
@@ -2139,7 +2260,7 @@ fn secondary_patch(
     };
     let message = commit_message(title, body, &request.commit.trailers, request.run_id);
     let max = usize::try_from(target.max_patch_bytes).unwrap_or(usize::MAX - 1);
-    Ok(match build_patch(&git, base, &message, max)? {
+    Ok(match build_patch(&git, base, &message, None, max)? {
         Some(patch) => SecondaryChange::Patch(patch, omitted),
         None => SecondaryChange::Unchanged,
     })
@@ -2487,10 +2608,193 @@ mod tests {
                 "{case}"
             );
             let (_, body) = got.message.unwrap();
-            // The commit has a push's own body, without the checkpoint,
-            // and no pull request's.
-            assert_eq!(body, if field == "body" { "" } else { "B" }, "{case}");
+            // The commit has a push's own body with its request's
+            // checkpoint, and no pull request's.
+            if field == "body" {
+                assert_eq!(body, "", "{case}");
+            } else {
+                assert_eq!(body, words.strip_prefix("T\n\n").unwrap(), "{case}");
+            }
         }
+    }
+
+    fn replay_ordinary_push(
+        case: &str,
+        request: Option<Value>,
+        outcome: &Value,
+        line: &str,
+        left: &str,
+    ) -> String {
+        let home = Home::new();
+        let mut policy = crate::policy::tests::push_policy();
+        let push = policy
+            .safe_outputs
+            .push_to_pull_request_branch
+            .as_mut()
+            .unwrap();
+        push.head.clone_from(&home.checkout.base_commit);
+        push.ready_when_complete = true;
+        // The smallest patch budget the bounds admit.
+        policy.max_patch_bytes = Some(1024);
+        sh(
+            &home.checkout.dir,
+            &format!(
+                "git config i18n.commitEncoding ISO-8859-1 && \
+             git config i18n.logOutputEncoding ISO-8859-1 && echo {line} >> a.txt"
+            ),
+        );
+        if let Some(request) = request {
+            std::fs::write(home.path(AGENT_OUTPUTS), format!("{request}\n")).unwrap();
+        }
+        std::fs::write(home.path(AGENT_OUTCOME), outcome.to_string()).unwrap();
+
+        let change = home.collect(&policy, &config::Commit::default());
+        assert!(change.handed_back_patch(), "{case}: {:?}", change.dropped);
+        let name = patch_name(&policy, RUN_ID);
+        let bytes = std::fs::metadata(home.path(&format!("safe-outputs/{name}")))
+            .unwrap()
+            .len();
+        assert!(bytes <= 1024, "{case}: {bytes} bytes");
+        let verdict = home.verdict(&policy);
+        assert!(verdict.ok, "{case}: {:?}", verdict.errors);
+        assert_eq!(verdict.checkpoint.unwrap().left, left, "{case}");
+
+        sh(
+            home.dir.path(),
+            &format!(
+                "git clone -q work/r applied && cd applied && git checkout -q {} && \
+                 git -c user.name=apply -c user.email=apply@example.invalid am -q --3way ../safe-outputs/{name}",
+                home.checkout.base_commit
+            ),
+        );
+        sh(&home.path("applied"), "git log -1 --format=%B")
+    }
+
+    /// An ordinary push's commit, replayed as apply replays it, holds one
+    /// readable checkpoint: the outcome's, or the one its message holds
+    /// already, wherever that message splits into subject and body. One
+    /// not all ASCII, which a checkout's encoding could turn into a mail
+    /// the check refuses, stays in the push request alone, as before.
+    #[test]
+    fn an_ordinary_push_commits_one_checkpoint() {
+        let ascii = "Install the tool.";
+        let other = "Installer le café.";
+        let own = Checkpoint {
+            reason: "budget".into(),
+            done: "d".into(),
+            left: "mine".into(),
+            next: "n".into(),
+        };
+        let push = |message: &str| json!({"type": PUSH_TO_PULL_REQUEST_BRANCH, "message": message});
+        let made_up = || json!({"type": PUSH_TO_PULL_REQUEST_BRANCH});
+        // The outcome's `left`, the request's, and the commit's.
+        let cases = [
+            (
+                "subject and body",
+                Some(push("T\n\nB")),
+                ascii,
+                ascii,
+                Some(ascii),
+            ),
+            (
+                "only a checkpoint",
+                Some(push(&own.markdown())),
+                ascii,
+                "mine",
+                Some("mine"),
+            ),
+            (
+                "made-up message",
+                Some(made_up()),
+                ascii,
+                ascii,
+                Some(ascii),
+            ),
+            ("made-up request", None, ascii, ascii, Some(ascii)),
+            ("not ASCII", Some(push("T\n\nB")), other, other, None),
+            ("not ASCII, made up", Some(made_up()), other, other, None),
+        ];
+        for (case, request, left, requested, committed) in cases {
+            let outcome = json!({"summary": "Half.",
+                "checkpoint": {"complete": false, "done": "a", "left": left, "next": "b"}});
+            let log = replay_ordinary_push(case, request, &outcome, "two", requested);
+            let found = checkpoint::find(&log).unwrap();
+            assert_eq!(found.map(|c| c.left).as_deref(), committed, "{case}: {log}");
+        }
+    }
+
+    /// A push whose change fits the patch budget only without the
+    /// checkpoint added to its commit is handed back as before: its
+    /// commit with none, and its request with the checkpoint.
+    #[test]
+    fn an_added_checkpoint_over_the_patch_budget_is_left_out() {
+        let long = "Work ".repeat(8).trim_end().to_owned();
+        let outcome = json!({"summary": "Half.",
+            "checkpoint": {"complete": false, "done": long, "left": long, "next": long}});
+        // The line the change adds, and the `left` its commit carries.
+        let cases = [("two", Some(long.as_str())), (&*"y".repeat(580), None)];
+        for (line, committed) in cases {
+            let request = json!({"type": PUSH_TO_PULL_REQUEST_BRANCH, "message": "T\n\nB"});
+            let log = replay_ordinary_push(line, Some(request), &outcome, line, &long);
+            assert!(log.starts_with("T\n\nB\n"), "{log}");
+            let found = checkpoint::find(&log).unwrap();
+            assert_eq!(found.map(|c| c.left).as_deref(), committed, "{log}");
+        }
+    }
+
+    /// A checkpoint whose prose holds a CI skip directive stays in the
+    /// push request alone, so the pushed commit still runs its workflows.
+    #[test]
+    fn a_checkpoint_with_a_ci_skip_directive_is_left_out() {
+        let next = "Explain why contributors should avoid [skip ci] in commit messages.";
+        let outcome = json!({"summary": "Half.",
+            "checkpoint": {"complete": false, "done": "a", "left": "c", "next": next}});
+        let request = json!({"type": PUSH_TO_PULL_REQUEST_BRANCH, "message": "T\n\nB"});
+        let log = replay_ordinary_push("skip ci", Some(request), &outcome, "two", "c");
+        assert!(log.starts_with("T\n\nB\n"), "{log}");
+        assert!(!log.contains("[skip ci]"), "{log}");
+        assert_eq!(checkpoint::find(&log).unwrap(), None, "{log}");
+
+        let open = |next: &str| Checkpoint {
+            reason: "incomplete".into(),
+            done: "d".into(),
+            left: "l".into(),
+            next: next.into(),
+        };
+        for next in [
+            "[CI SKIP]",
+            "[no ci]",
+            "[Skip Actions]",
+            "[actions skip]",
+            "skip-checks:true",
+            "Skip-Checks:  true",
+        ] {
+            assert!(request_only(&open(next)).is_some(), "{next}");
+        }
+        for next in ["skip ci", "skip-checks: false", "Run the checks."] {
+            assert_eq!(request_only(&open(next)), None, "{next}");
+        }
+    }
+
+    /// A push whose own message ends in trailers keeps them at its end:
+    /// the checkpoint stays in the push request alone, as before.
+    #[test]
+    fn a_message_ending_in_trailers_keeps_the_checkpoint_in_the_request() {
+        let trailers = "Co-authored-by: Alex Example <alex@example.test>\nskip-checks: true";
+        let outcome = json!({"summary": "Half.",
+            "checkpoint": {"complete": false, "done": "a", "left": "c", "next": "b"}});
+        let request = json!({"type": PUSH_TO_PULL_REQUEST_BRANCH,
+            "message": format!("T\n\nB\n\n{trailers}")});
+        let log = replay_ordinary_push("trailers", Some(request), &outcome, "two", "c");
+        assert_eq!(checkpoint::find(&log).unwrap(), None, "{log}");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("message");
+        std::fs::write(&file, &log).unwrap();
+        let parsed = sh(
+            dir.path(),
+            &format!("git interpret-trailers --parse {}", file.display()),
+        );
+        assert_eq!(parsed.trim_end(), trailers, "{log}");
     }
 
     /// The reminder and the restatement after a compaction say what the
