@@ -18,8 +18,8 @@
 //! change. Nobody does that for a change applied by a job, so the message
 //! is the pull request's title with the configured trailers; only a
 //! push's own `message`, which the agent writes as a commit message,
-//! gives it a body. A pull request's body is written for reviewers and
-//! stays out of history.
+//! gives it a body, and a push's open checkpoint goes on its commit. A
+//! pull request's body is written for reviewers and stays out of history.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -473,7 +473,8 @@ pub struct Outputs {
     /// agent's own or the one made up, and no body. A pull request's body
     /// is written for reviewers (run links, verification, review notes)
     /// and stays out of history; only a push's own `message`, which the
-    /// agent writes as a commit message, gives the commit a body.
+    /// agent writes as a commit message, and the checkpoint of its
+    /// request give the commit a body.
     pub message: Option<(String, String)>,
     /// Those of the agent's request for the policy's secondary pull
     /// request, which is never made up: the agent names its `repo`.
@@ -599,8 +600,11 @@ pub fn build_outputs(
             };
             // Of several, which the check refuses, the first.
             message.get_or_insert_with(|| match own_message {
-                Some(own) => own,
-                None if push => (fallback.title.clone(), String::new()),
+                Some((title, body)) => (title, with_request_checkpoint(body, item.text(field))),
+                None if push => (
+                    fallback.title.clone(),
+                    with_request_checkpoint(String::new(), item.text(field)),
+                ),
                 None => (text("title", &fallback.title), String::new()),
             });
             item.set("branch", json!(branch));
@@ -620,7 +624,12 @@ pub fn build_outputs(
         };
         if let Ok(line) = serde_json::to_string(&request) {
             lines.push(line);
-            message = Some((fallback.title, String::new()));
+            let body = if push {
+                with_request_checkpoint(String::new(), Some(&fallback.body))
+            } else {
+                String::new()
+            };
+            message = Some((fallback.title, body));
         }
     }
     Outputs {
@@ -628,6 +637,24 @@ pub fn build_outputs(
         wants_patch: message.is_some() && has_changes,
         message,
         secondary,
+    }
+}
+
+/// BODY of a push's commit with the checkpoint its REQUEST's message
+/// carries, when BODY holds none, valid or not: apply commits the patch's message, so
+/// a checkpoint only in the request would leave the pushed head looking
+/// finished. The rest of the outcome stays out of history.
+fn with_request_checkpoint(body: String, request: Option<&str>) -> String {
+    let Some(Ok(Some(open))) = request.map(checkpoint::find) else {
+        return body;
+    };
+    if !matches!(checkpoint::find(&body), Ok(None)) {
+        return body;
+    }
+    if body.trim().is_empty() {
+        open.markdown()
+    } else {
+        format!("{}\n\n{}", body.trim_end(), open.markdown())
     }
 }
 
@@ -2487,9 +2514,67 @@ mod tests {
                 "{case}"
             );
             let (_, body) = got.message.unwrap();
-            // The commit has a push's own body, without the checkpoint,
-            // and no pull request's.
-            assert_eq!(body, if field == "body" { "" } else { "B" }, "{case}");
+            // The commit has a push's own body with its checkpoint, and
+            // no pull request's.
+            let push_body = words.strip_prefix("T\n\n").unwrap_or_default();
+            assert_eq!(body, if field == "body" { "" } else { push_body }, "{case}");
+        }
+    }
+
+    /// An ordinary push's commit carries the open checkpoint its request
+    /// does, as in v0.6.18: apply commits the patch's message, and a
+    /// poller reads the pushed head. The outcome's summary stays out.
+    #[test]
+    fn an_ordinary_push_keeps_its_open_checkpoint_on_the_commit() {
+        let mut push = crate::policy::tests::push_policy();
+        push.safe_outputs
+            .push_to_pull_request_branch
+            .as_mut()
+            .unwrap()
+            .ready_when_complete = true;
+        let open = object(json!({"summary": "Half.",
+            "checkpoint": {"complete": false, "done": "a", "left": "the tests", "next": "b"}}));
+        let done = object(json!({"summary": "All.", "checkpoint": {"complete": true}}));
+        let own = Checkpoint {
+            reason: "budget".into(),
+            done: "d".into(),
+            left: "mine".into(),
+            next: "n".into(),
+        };
+        let with_own = json!({"type": "push_to_pull_request_branch",
+            "message": format!("T\n\nB\n\n{}", own.markdown())})
+        .to_string();
+        let stopped = object(json!({"summary": "Half.", "stopped_early": "lost",
+            "checkpoint": {"complete": true}}));
+        let message =
+            json!({"type": "push_to_pull_request_branch", "message": "T\n\nB"}).to_string();
+        let missing = json!({"type": "push_to_pull_request_branch"}).to_string();
+        // (the case, the agent's text, the outcome, the commit's body
+        // before its checkpoint, what that checkpoint says is left)
+        let cases = [
+            (
+                "own message",
+                message.clone(),
+                &open,
+                "B",
+                Some("the tests"),
+            ),
+            ("own checkpoint", with_own, &open, "B", Some("mine")),
+            ("no message", missing, &open, "", Some("the tests")),
+            ("no request", String::new(), &open, "", Some("the tests")),
+            ("stopped", message.clone(), &stopped, "B", Some("lost")),
+            ("complete", message, &done, "B", None),
+        ];
+        for (case, agent_text, outcome, words, left) in cases {
+            let got = build_outputs(&agent_text, &push, true, outcome, RUN_ID);
+            let (_, body) = got.message.unwrap();
+            let found = checkpoint::find(&body).unwrap();
+            assert_eq!(found.map(|c| c.left), left.map(str::to_owned), "{case}");
+            assert!(body.starts_with(words), "{case}: {body}");
+            assert!(!body.contains("Half."), "{case}: {body}");
+            let item: Value = serde_json::from_str(got.text.trim()).unwrap();
+            let request = checkpoint::find(item["message"].as_str().unwrap()).unwrap();
+            assert_eq!(request, checkpoint::find(&body).unwrap(), "{case}");
         }
     }
 
