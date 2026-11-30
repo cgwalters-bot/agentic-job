@@ -468,9 +468,39 @@ connection closed and ends the run as they would a stuck one. Nothing that
 arrives over the bridge may authorise anything, so writes during a session
 wait for the end-of-run apply. [Job/token separation](../docs/workflow.md)
 and the [safe-output contract](../docs/safe-outputs.md) do not change. The
-agent job keeps read access and holds no write token. The agent still never
+agent job keeps read access and holds no write token
+([below](#a-listening-job-holds-only-read-scopes)). The agent still never
 gets the OIDC request credential, beside which `run` refuses to start. Check
 and apply run on other machines, and only `apply` holds `SAFE_OUTPUTS_PAT`.
+
+### A listening job holds only read scopes
+
+A listening run is an ordinary agent run plus a listener. Whoever attaches
+is the runner's user, as the agent is, for the rest of the job, so they can
+take what any later step of the job holds. That is the agent job's
+read-only, short-lived token, which a prompt-injected agent could leak
+anyway. No forge write scope is in the job, though the runner's user can
+still upload artifacts in the run's name
+([which tokens reach what](../docs/workflow.md#which-tokens-reach-what)),
+which is why writes during a session wait for apply:
+
+- [agent.yml](../.github/workflows/agent.yml)'s agent job is granted
+  `contents`, `issues`, `pull-requests` and `actions` reads, nothing else,
+  and no `id-token`. Its only secrets are the network secret and
+  the register job's inference run token, not forge credentials. Every
+  forge write stays in the apply job.
+- [run/action.yml](../run/action.yml)'s visibility recheck before the
+  uploads reads with that job token. The action cannot tell a job token's
+  scopes, so a caller's own agent job that listens must grant reads only
+  ([example-compose.yml](../.github/workflows/example-compose.yml)'s agent
+  job); one that grants a write scope hands it to whoever attaches.
+- The live watch reads the run's GitHub item with the same token, only with
+  `[session] watch-item`, `github-reads` and an item: an event on an issue
+  or pull request, or the `issue` input. A session dispatched without one is
+  not watched.
+
+`agent_credentials_stay_in_their_deterministic_jobs_and_steps` in
+[workflows.rs](../crates/agentic-job/tests/workflows.rs) holds the first two.
 
 ### Runtime code it needs
 

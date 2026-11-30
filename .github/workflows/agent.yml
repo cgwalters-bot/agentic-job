@@ -105,7 +105,9 @@ jobs:
     # these to the call, or GitHub refuses the whole workflow. No
     # `id-token`: the register job registered the run, and with it any
     # step here, or anything that became the runner's user, could mint
-    # identity tokens for any audience.
+    # identity tokens for any audience. Whoever attaches to a session is
+    # that user too, so these are all the scopes any step here can get,
+    # an action's default token included (specs/session.md).
     permissions:
       contents: read
       issues: read

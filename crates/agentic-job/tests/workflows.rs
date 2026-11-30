@@ -3121,6 +3121,10 @@ fn agent_credentials_stay_in_their_deterministic_jobs_and_steps() {
             }
         }
     }
+    // Reads only, the listening job's included
+    // (specs/session.md#a-listening-job-holds-only-read-scopes); `actions`
+    // keeps a fix run's `gh run view --log` working with the job token the
+    // run step passes below.
     let reads = Yaml::Hash(
         ["contents", "issues", "pull-requests", "actions"]
             .map(|key| (Yaml::String(key.into()), Yaml::String("read".into())))
@@ -3218,6 +3222,90 @@ fn agent_credentials_stay_in_their_deterministic_jobs_and_steps() {
             .filter(|l| l.contains("secrets.INFERENCE_RUN_TOKEN"))
             .collect::<Vec<_>>(),
         ["          inference-run-token: ${{ secrets.INFERENCE_RUN_TOKEN }}"]
+    );
+    // Whoever attaches to a session can take any credential the agent job
+    // holds, in its own keys, its steps or its local actions' steps. Each
+    // is the job token, capped to the reads above, or one of the two
+    // secrets above, neither a forge credential; an action's default token
+    // is the job token too
+    // (specs/session.md#a-listening-job-holds-only-read-scopes).
+    fn strings<'a>(yaml: &'a Yaml, found: &mut Vec<&'a str>) {
+        match yaml {
+            Yaml::String(text) => found.push(text),
+            Yaml::Array(items) => items.iter().for_each(|item| strings(item, found)),
+            Yaml::Hash(map) => map.iter().for_each(|(key, value)| {
+                strings(key, found);
+                strings(value, found);
+            }),
+            _ => {}
+        }
+    }
+    // Any expression, `}` inside it included, that names a secret, the
+    // token, or the whole `github` context.
+    let expression = Regex::new(r"\$\{\{(?:[^}]|\}[^}])*\}\}").unwrap();
+    let credential =
+        Regex::new(r"(?i)secrets|github\W*token|id-token|tojson\W*github\W*\)").unwrap();
+    let local = Regex::new(r"^\./\.agentic-job-source/(.+)$").unwrap();
+    let agent_doc = definition("agent.yml");
+    let agent_job = agent_doc["jobs"]["agent"].as_hash().unwrap();
+    let listening = agent_doc["jobs"]["agent"]["steps"].as_vec().unwrap();
+    let actions: Vec<_> = listening
+        .iter()
+        .filter_map(|step| local.captures(step["uses"].as_str()?))
+        .map(|uses| format!("{}/action.yml", &uses[1]))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "prepare/action.yml",
+            "secure-host/action.yml",
+            "run/action.yml"
+        ]
+    );
+    let actions: Vec<_> = actions
+        .iter()
+        .map(|file| (file, definition(file)))
+        .collect();
+    let agent_file = "agent.yml".to_owned();
+    let mut units: Vec<(&String, String, &Yaml)> = agent_job
+        .iter()
+        .filter(|(key, _)| key.as_str() != Some("steps"))
+        .map(|(key, value)| (&agent_file, format!("job {}", key.as_str().unwrap()), value))
+        .collect();
+    for (file, steps) in std::iter::once((&agent_file, listening.iter().collect()))
+        .chain(actions.iter().map(|(file, doc)| (*file, steps(doc))))
+    {
+        for step in steps {
+            let label = ["name", "id", "uses"]
+                .into_iter()
+                .find_map(|key| step[key].as_str())
+                .unwrap();
+            units.push((file, label.to_owned(), step));
+        }
+    }
+    let mut found = Vec::new();
+    for (file, label, yaml) in units {
+        let mut texts = Vec::new();
+        strings(yaml, &mut texts);
+        for text in texts {
+            for expression in expression.find_iter(text) {
+                if credential.is_match(expression.as_str()) {
+                    found.push(format!("{file}: {label}: {}", expression.as_str()));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        found,
+        [
+            "agent.yml: The pull request's earlier reviews: ${{ github.token }}",
+            "agent.yml: The caller's network step: ${{ secrets.NETWORK_SECRET }}",
+            "agent.yml: run: ${{ inputs.github-reads && github.token || '' }}",
+            "agent.yml: run: ${{ secrets.INFERENCE_RUN_TOKEN }}",
+            "run/action.yml: Refuse a GitHub token that can write: ${{ inputs.github-token }}",
+            "run/action.yml: Run the agent: ${{ inputs.github-token }}",
+            "run/action.yml: Check again that the repositories are public: ${{ github.token }}",
+        ]
     );
     let doc = definition("agentic-job.yml");
     let register = &doc["jobs"]["register"];

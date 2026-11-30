@@ -322,7 +322,9 @@ runs:
           echo "secret-at=$at" >> "$GITHUB_OUTPUT"
         fi
     # Re-check visibility before uploading: a repository can become private
-    # while the agent works. This credential stays with the runner user.
+    # while the agent works. This credential stays with the runner user,
+    # and in a session with whoever attaches: the caller must grant reads only
+    # (specs/session.md#a-listening-job-holds-only-read-scopes).
     # A policy the binary marked private admitted the calling repository,
     # private, as its target; that target may stay so, nothing else.
     - name: Check again that the repositories are public
