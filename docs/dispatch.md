@@ -246,10 +246,11 @@ create_pull_request = { max = 1 }
 
 #### Forgejo trial job image
 
-The image needs Bash, Git, curl, coreutils and `jq`; install them from the
-image's package repository if they are missing. An image that puts an
-`agentic-job` on the job's `PATH` keeps using it, pinned with the image by
-the runner's configuration. Otherwise the job downloads the pinned
+The image needs Bash, Git, curl, coreutils (including `base64` with `-w0`
+and `-d`) and `jq`; install them from the image's package repository if
+they are missing. An image that puts an `agentic-job` on the job's `PATH`
+keeps using it, pinned with the image by the runner's configuration.
+Otherwise the job downloads the pinned
 `agentic-job` v0.6.19 for Linux x86-64 into a directory it creates under
 the runner's temporary directory. It refuses a download over 64 MiB, and
 one whose SHA-256 differs from the digest written in the workflow before
@@ -296,6 +297,8 @@ job hands its files to the next as masked base64 job outputs. Each output
 reaches the next job as one environment variable, which Linux caps at
 128 KiB, so keep `max_patch_bytes` under 96 KiB (for example `98000`). A larger
 patch fails the job that receives it, and nothing is published.
+Set the Forgejo runners' `log.job_level` to `info` or quieter. Debug job
+logs can show a step's resolved environment before its script runs.
 
 Only `publish` sets `enable-openid-connect`, so only it can get an OIDC
 token. On Forgejo 17 or later, an authorized integration the bot owns lets
@@ -309,7 +312,9 @@ fresh container, so that no job leaves files or processes behind for
 there. Forgejo hands a job to whichever runner declares its labels, so a job
 that can read its runner's registration file (`.runner`) could claim the
 publisher's labels and take `publish`. Run every job in a container that
-cannot read its runner's files, never on a host-mode runner. Create the integration as the bot under **Settings → Authorized
+cannot read its runner's files, never on a host-mode runner. Do not give job
+containers the engine socket, privileged mode, or writable storage shared
+between jobs. Create the integration as the bot under **Settings → Authorized
 Integrations**, using the Forgejo Actions (Local) type with filters for the
 dispatch repository, workflow file, default branch and `workflow_dispatch`.
 Grant `write:repository` on the fork and the target. A Forgejo admin can do
@@ -334,12 +339,18 @@ so a claim rule cannot check protection.
 over plain HTTP for anonymous clones. It publishes only through Forgejo's own
 address (`ROOT_URL`, which jobs see as `FORGEJO_SERVER_URL`), and refuses
 before it asks for a token unless that address is HTTPS and the ID token
-request URL is under it. Plain HTTP is allowed only on a literal loopback
-address, for disposable fixtures. The publisher's runner must reach
-Forgejo at that HTTPS address. It only needs to reach the pinned release
-or its [mirror](#forgejo-trial-job-image) if it downloads the binary.
+request URL is under it. The clone and publication addresses may differ,
+but configure them to reach the same Forgejo instance. Plain HTTP is
+allowed only on a literal loopback address, for disposable fixtures.
+The publisher's runner must reach Forgejo at that HTTPS address. It only
+needs to reach the pinned release or its
+[mirror](#forgejo-trial-job-image) if it downloads the binary.
 
 #### Retained Forgejo evidence
+
+Use retained evidence only for a check-only trial. With the publisher
+enabled, leave `AGENT_RETAIN_DIR` unset and do not mount shared writable
+storage into job containers.
 
 Runner files disappear when the job ends, and an upload action would run
 with Forgejo's automatic token, which can write to the dispatch repository.

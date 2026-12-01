@@ -367,8 +367,8 @@ jobs:
   # aggregate test excludes it by name until then). The image is pinned
   # by hand: bump it to the next LTS release. A second container, the
   # first release with authorized integrations, runs the caller's workflow
-  # on a pinned forgejo-runner that the test starts on this host; the
-  # same runner also runs the trial in a Docker job container on the first.
+  # in Docker job containers managed by pinned Forgejo runners; the first
+  # container also exercises runner-pinned bounds in a Docker job.
   forgejo:
     needs: changes
     if: ${{ needs.changes.outputs.full == 'true' }}
@@ -401,7 +401,9 @@ jobs:
           curl -fL --retry 3 https://code.forgejo.org/forgejo/runner/releases/download/v12.13.2/forgejo-runner-12.13.2-linux-amd64 -o forgejo-runner
           echo '2b4c3751fc2f9a60f753ef97414949de25587dfa2b921870b0cb6cb7c9bf7080  forgejo-runner' | sha256sum -c -
           chmod +x forgejo-runner
-      - run: cargo test --locked --test forgejo -- --include-ignored --nocapture
+      # Both Forgejo servers share this Docker daemon. Runner container
+      # names use server-local task IDs and can collide across servers.
+      - run: cargo test --locked --test forgejo -- --include-ignored --nocapture --test-threads=1
         env:
           AGENTIC_JOB_TEST_FORGEJO: http://127.0.0.1:3000
           AGENTIC_JOB_TEST_FORGEJO_CONTAINER: ${{ job.services.forgejo.id }}

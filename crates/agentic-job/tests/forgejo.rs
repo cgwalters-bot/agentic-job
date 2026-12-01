@@ -12,7 +12,7 @@
 //! CI's `forgejo` job provides them and runs:
 //!
 //! ```text
-//! cargo test --locked --test forgejo -- --include-ignored --nocapture
+//! cargo test --locked --test forgejo -- --include-ignored --nocapture --test-threads=1
 //! ```
 
 // Helpers outside a #[test] function are still test code.
@@ -230,11 +230,19 @@ fn forgejo_dispatch_places_the_publishing_credential() {
     assert_eq!(jobs, ["produce", "check", "publish"]);
     for job in ["produce", "check"] {
         let job = &doc["jobs"][job];
+        assert_eq!(
+            job["runs-on"].as_str(),
+            Some("${{ fromJSON(vars.TRIAL_RUNNER) }}")
+        );
         assert!(no_publishing_credentials(job, &credential));
         assert!(job["if"].is_badvalue());
         assert!(job["continue-on-error"].is_badvalue());
     }
     let publish = &doc["jobs"]["publish"];
+    assert_eq!(
+        publish["runs-on"].as_str(),
+        Some("${{ fromJSON(vars.TRIAL_PUBLISHER) }}")
+    );
     assert_eq!(publish["enable-openid-connect"].as_bool(), Some(true));
     // Off by default: on only once the caller names its integration.
     assert_eq!(
@@ -1533,31 +1541,34 @@ const STOCK_IMAGE: &str = "agentic-job-stock-trial:test";
 /// Where the job image holds the bounds, as docs/dispatch.md has it.
 const TRIAL_BOUNDS: &str = "/etc/agentic-job/bounds.toml";
 
-fn build_trial_image(dir: &Path, bounds: &[u8], tag: &str, image_binary: bool) {
-    let image = dir.join("image");
-    std::fs::create_dir_all(&image).unwrap();
-    std::fs::write(image.join("bounds.toml"), bounds).unwrap();
+const REFUSING_BOUNDS: &str = "/etc/agentic-job/refusing-bounds.toml";
+
+fn build_trial_image(context: &Path, tag: &str, bounds: &[(&str, &[u8])], image_binary: bool) {
+    std::fs::create_dir_all(context).unwrap();
+    for (path, contents) in bounds {
+        std::fs::write(context.join(Path::new(path).file_name().unwrap()), contents).unwrap();
+    }
     let binary = if image_binary {
-        std::fs::copy(BIN, image.join("agentic-job")).unwrap();
+        std::fs::copy(BIN, context.join("agentic-job")).unwrap();
         "COPY agentic-job /usr/local/bin/agentic-job"
     } else {
         "RUN ! command -v agentic-job"
     };
+    let containerfile = context.join("Containerfile");
     std::fs::write(
-        image.join("Containerfile"),
+        &containerfile,
         format!(
             "FROM {TRIAL_BASE_IMAGE}\n\
-             RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git jq \
-             && rm -rf /var/lib/apt/lists/*\n\
+             RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git jq && rm -rf /var/lib/apt/lists/*\n\
              {binary}\n\
-             COPY bounds.toml {TRIAL_BOUNDS}\n"
+             COPY *.toml /etc/agentic-job/\n"
         ),
     )
     .unwrap();
     let output = Command::new("docker")
         .args(["build", "--quiet", "--tag", tag, "--file"])
-        .arg(image.join("Containerfile"))
-        .arg(&image)
+        .arg(containerfile)
+        .arg(context)
         .output()
         .unwrap();
     assert_success("docker build", &output);
@@ -1584,7 +1595,12 @@ fn runner_dispatch(forge: &Forge, dir: &Path) {
     );
     let trial = dir.join("runner");
     let bounds = std::fs::read(dir.join("publishing.toml")).unwrap();
-    build_trial_image(&trial, &bounds, TRIAL_IMAGE, true);
+    build_trial_image(
+        &trial.join("image"),
+        TRIAL_IMAGE,
+        &[(TRIAL_BOUNDS, &bounds)],
+        true,
+    );
     // Forgejo 15 leaves the run waiting on a job whose `runs-on` matches no
     // runner, as with `TRIAL_PUBLISHER` unset, even one its `if` skips:
     // this runner takes publish and skips it, so nothing publishes here.
@@ -1980,24 +1996,41 @@ jobs:
         env:
           AUDIENCE: ${{ vars.TRIAL_PUBLISH_AUDIENCE }}
         run: |
+          ISOLATION_PROBE
           [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" && -n "$ACTIONS_RUNTIME_TOKEN" ]]
           answer=$(curl -sS -w '\n%{http_code}' -G --data-urlencode "audience=$AUDIENCE" -H "Authorization: bearer $ACTIONS_RUNTIME_TOKEN" \
             -- "${FORGEJO_SERVER_URL%/}/api/actions/_apis/pipelines/workflows/$FORGEJO_RUN_ID/idtoken")
           [[ "${answer##*$'\n'}" == 500 && "$answer" == *'parsing custom claims'* && "$answer" != *'"value"'* ]]
   oidc:
-    runs-on: ${{ fromJSON(vars.TRIAL_RUNNER) }}
+    runs-on: ${{ fromJSON(vars.TRIAL_PUBLISHER) }}
     enable-openid-connect: true
     steps:
       - shell: bash
         env:
           AUDIENCE: ${{ vars.TRIAL_PUBLISH_AUDIENCE }}
         run: |
+          ISOLATION_PROBE
           [[ "$ACTIONS_ID_TOKEN_REQUEST_URL" == "${FORGEJO_SERVER_URL%/}/api/actions/_apis/pipelines/workflows/$FORGEJO_RUN_ID/idtoken?"* ]]
           token=$(curl -fsS -G --data-urlencode "audience=$AUDIENCE" -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             -- "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -er .value)
           answer=$(curl -sS -w '\n%{http_code}' -H "Authorization: token $token" -- "${FORGEJO_SERVER_URL%/}/api/v1/user")
           [[ "${answer##*$'\n'}" == 401 && "$answer" == *'claim mismatch'* ]]
 "#;
+
+// Repeat the probe on each label with the same marker names. The first job
+// cannot see host runner state; the next cannot see files that job wrote.
+const ISOLATION_PROBE: &str = r#"[[ -n "$FIXTURE_RUNNER_DIR" && ! -e "$FIXTURE_RUNNER_DIR/.runner" ]]
+          [[ ! -S /var/run/docker.sock && ! -S /run/podman/podman.sock ]]
+          dirs=("$HOME" "$RUNNER_TEMP" "$GITHUB_WORKSPACE" /tmp)
+          for dir in "${dirs[@]}"; do
+            [[ "$dir" == /* && ! -e "$dir/isolation-canary" ]]
+          done
+          for dir in "${dirs[@]}"; do
+            mkdir -p -- "$dir"
+            touch -- "$dir/isolation-canary"
+          done"#;
+
+const OIDC_IMAGE: &str = "agentic-job-oidc:test";
 
 /// A forgejo-runner daemon on this host, stopped when dropped.
 struct Runner {
@@ -2014,8 +2047,9 @@ impl Drop for Runner {
 
 /// Registers a runner for REPO's jobs labelled LABEL, with the throwaway
 /// server's registration SECRET, and starts it in a directory of its own
-/// in DIR. Without a stock image's bounds digest, use a host runner with
-/// the checkout's binary on PATH, as an image's own.
+/// in DIR. Docker jobs can reach the throwaway loopback Forgejo, but do
+/// not mount the engine socket or any runner directory. With a stock
+/// image's bounds digest, jobs run on that image and the runner pins it.
 fn runner(
     forge: &Forge,
     dir: &Path,
@@ -2041,16 +2075,12 @@ fn runner(
     let binary = var(RUNNER_VAR);
     let home = dir.join(format!("runner-{label}"));
     std::fs::create_dir(&home).unwrap();
-    let path = format!(
-        "{}:/usr/local/bin:/usr/bin:/bin",
-        Path::new(BIN).parent().unwrap().display()
-    );
     let command = |args: &[&str]| {
         let mut command = Command::new(&binary);
         command
             .env_clear()
             .env("HOME", &home)
-            .env("PATH", &path)
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .current_dir(&home)
             .args(args);
         command
@@ -2067,21 +2097,31 @@ fn runner(
     .output()
     .unwrap();
     assert_success("forgejo-runner create-runner-file", &output);
-    let config = match stock_bounds_digest {
-        // Host networking reaches the disposable forge on loopback. Keep
-        // the runner's Docker socket out of the job container.
-        Some(pin) => format!(
-            "  labels: [\"{label}:docker://{STOCK_IMAGE}\"]\n  envs:\n    AGENT_BOUNDS_SHA256: \"{pin}\"\n\
-             container:\n  network: host\n  docker_host: '-'\n  force_pull: false\n"
-        ),
-        None => format!(
-            "  labels: [\"{label}:host\"]\nhost:\n  workdir_parent: {}\n",
-            home.join("work").display()
-        ),
+    assert!(home.join(".runner").is_file());
+    let (image, pin) = match stock_bounds_digest {
+        Some(pin) => (STOCK_IMAGE, format!("\n    AGENT_BOUNDS_SHA256: \"{pin}\"")),
+        None => (OIDC_IMAGE, String::new()),
     };
     std::fs::write(
         home.join("config.yml"),
-        format!("runner:\n  file: .runner\n  capacity: 1\n{config}cache:\n  enabled: false\n"),
+        format!(
+            r#"log: {{job_level: info}}
+runner:
+  file: .runner
+  capacity: 1
+  envs:
+    FIXTURE_RUNNER_DIR: '{}'{pin}
+  labels: ["{label}:docker://{image}"]
+cache: {{enabled: false}}
+container:
+  network: host
+  privileged: false
+  valid_volumes: []
+  docker_host: "-"
+  force_pull: false
+"#,
+            home.display()
+        ),
     )
     .unwrap();
     let log = home.join("runner.log");
@@ -2399,20 +2439,18 @@ fn dispatch_publishes_only_from_its_publish_job() {
 
     let workflow = ".forgejo/workflows/dispatch.yml";
     let source = dispatch_source();
+    let probe = PROBE.replace("ISOLATION_PROBE", ISOLATION_PROBE);
     put_file(&forge, workflow, &source, "main");
-    put_file(&forge, ".forgejo/workflows/probe.yml", PROBE, "main");
+    put_file(&forge, ".forgejo/workflows/probe.yml", &probe, "main");
     // The caller's workflow file on a branch the integration does not name.
-    put_file(&forge, workflow, PROBE, "other");
+    put_file(&forge, workflow, &probe, "other");
 
     let dir = tempfile::tempdir().unwrap();
     let authority = forge.server.strip_prefix("http://").unwrap();
-    let bounds = dir.path().join("bounds.toml");
     // Bounds that protect PROTECTED, globs of paths no patch may touch.
-    let write_bounds = |protected: &str| {
-        std::fs::write(
-            &bounds,
-            format!(
-                r#"hosts = ["{authority}"]
+    let bounds = |protected: &str| {
+        format!(
+            r#"hosts = ["{authority}"]
 allow_http = ["{authority}"]
 repos = ["{target}"]
 bases = ["main"]
@@ -2430,11 +2468,20 @@ push_repo = "{fork}"
 [forgejo.outputs]
 create_pull_request = {{ max = 1 }}
 "#
-            ),
         )
-        .unwrap();
     };
-    write_bounds("");
+    build_trial_image(
+        &dir.path().join("image"),
+        OIDC_IMAGE,
+        &[
+            (TRIAL_BOUNDS, bounds("").as_bytes()),
+            (
+                REFUSING_BOUNDS,
+                bounds(r#""agentic-job-trial-*""#).as_bytes(),
+            ),
+        ],
+        true,
+    );
     let output = forge.cli(&[
         "admin",
         "user",
@@ -2475,13 +2522,12 @@ create_pull_request = {{ max = 1 }}
         ("TRIAL_SCRIPTED", "true"),
         ("TRIAL_RUNNER", r#"["trial"]"#),
         ("TRIAL_FORGEJO_URL", forge.server.as_str()),
-        ("AGENT_BOUNDS", bounds.to_str().unwrap()),
+        ("AGENT_BOUNDS", TRIAL_BOUNDS),
+        ("TRIAL_PUBLISHER", r#"["publisher"]"#),
     ] {
         set("POST", name, value);
     }
-    // Registration secrets of a throwaway server, not credentials. Host
-    // runners show the integration's claims and the hand-off, not runner
-    // isolation: a job on a host runner can read its runner's credential.
+    // Registration secrets of a throwaway server, not credentials.
     let runners = [
         ("trial", "0123456789abcdef0123456789abcdef01234567"),
         ("publisher", "76543210fedcba9876543210fedcba9876543210"),
@@ -2496,14 +2542,12 @@ create_pull_request = {{ max = 1 }}
         ("publish", "skipped"),
     ];
 
-    // Off by default: without the integration's audience, or the
-    // publisher's runner, nothing publishes and the rest still runs.
+    // Off by default: without the integration's audience, nothing publishes.
     let (_, jobs) = dispatched(&forge, &runners, "dispatch.yml", "main", &inputs);
     assert_jobs(&forge, "no audience", &jobs, &skipped);
-    set("POST", "TRIAL_PUBLISHER", r#"["publisher"]"#);
     set("POST", "TRIAL_PUBLISH_AUDIENCE", audience);
     // Nor does a hand-back check refuses: here, one adding a protected file.
-    write_bounds(r#""agentic-job-trial-*""#);
+    set("PUT", "AGENT_BOUNDS", REFUSING_BOUNDS);
     let (_, jobs) = dispatched(&forge, &runners, "dispatch.yml", "main", &inputs);
     assert_jobs(
         &forge,
@@ -2517,7 +2561,23 @@ create_pull_request = {{ max = 1 }}
     );
     assert!(job_log(&forge, jobs[1].0).contains("agentic-job-trial-"));
     assert_eq!(pulls(), json!([]));
-    write_bounds("");
+    set("PUT", "AGENT_BOUNDS", TRIAL_BOUNDS);
+
+    // Exercise both isolated runners before letting the publisher run.
+    for (workflow, git_ref) in [
+        ("probe.yml", "main"),
+        ("probe.yml", "main"),
+        ("dispatch.yml", "other"),
+    ] {
+        let (run, jobs) = dispatched(&forge, &runners, workflow, git_ref, &json!({}));
+        assert_jobs(
+            &forge,
+            &format!("{workflow} on {git_ref} (run {run})"),
+            &jobs,
+            &[("no-oidc", "success"), ("oidc", "success")],
+        );
+    }
+    assert_eq!(pulls(), json!([]));
 
     let (run, jobs) = dispatched(&forge, &runners, "dispatch.yml", "main", &inputs);
     assert_jobs(
@@ -2556,27 +2616,20 @@ create_pull_request = {{ max = 1 }}
         }
     }
 
-    // Another workflow file on the default branch, and the caller's
-    // workflow file on another branch: each job with OIDC is refused, and
-    // a job without it gets no token.
-    for (workflow, git_ref) in [("probe.yml", "main"), ("dispatch.yml", "other")] {
-        let (_, jobs) = dispatched(&forge, &runners, workflow, git_ref, &json!({}));
-        assert_jobs(
-            &forge,
-            &format!("{workflow} on {git_ref}"),
-            &jobs,
-            &[("no-oidc", "success"), ("oidc", "success")],
-        );
-    }
     assert_eq!(pulls().as_array().unwrap().len(), 1);
     assert_eq!(branches(&forge, &admin, &fork), [branch.as_str(), "main"]);
     assert_oidc_reads(&forge, &runners);
 
     // The same workflow and integration on a stock image: every job must
     // install the released binary, including apply reading check's policy.
-    let stock_bounds = std::fs::read(&bounds).unwrap();
-    build_trial_image(dir.path(), &stock_bounds, STOCK_IMAGE, false);
-    let digest = sha256_hex(&stock_bounds);
+    let stock_bounds = bounds("");
+    build_trial_image(
+        &dir.path().join("stock-image"),
+        STOCK_IMAGE,
+        &[(TRIAL_BOUNDS, stock_bounds.as_bytes())],
+        false,
+    );
+    let digest = sha256_hex(stock_bounds.as_bytes());
     let stock_runners = [
         ("stock", "123456789abcdef0123456789abcdef012345678"),
         (
@@ -2594,7 +2647,6 @@ create_pull_request = {{ max = 1 }}
             Some(&digest),
         )
     });
-    set("PUT", "AGENT_BOUNDS", TRIAL_BOUNDS);
     set("PUT", "TRIAL_RUNNER", r#"["stock"]"#);
     set("PUT", "TRIAL_PUBLISHER", r#"["stock-publisher"]"#);
     let (run, jobs) = dispatched(&forge, &stock_runners, "dispatch.yml", "main", &inputs);
