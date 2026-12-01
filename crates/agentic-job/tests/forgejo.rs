@@ -2195,6 +2195,85 @@ fn put_file(forge: &Forge, path: &str, content: &str, branch: &str) {
     );
 }
 
+const READ_PROBE: &str = r#"on: workflow_dispatch
+jobs:
+  read:
+    runs-on: ${{ fromJSON(vars.TRIAL_RUNNER) }}
+    enable-openid-connect: true
+    steps:
+      - shell: bash
+        env:
+          AUDIENCE: ${{ vars.TEST_READ_AUDIENCE }}
+        run: |
+          token=$(curl -fsS --max-time 15 -G --data-urlencode "audience=$AUDIENCE" -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" -- "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -er .value)
+          api="${FORGEJO_SERVER_URL%/}/api/v1/repos/bot"
+          request() { curl -sS --max-time 15 -H "Authorization: Bearer $token" "$@"; }
+          request --fail -- "$api/read-allowed/issues/1" | jq -e '.title == "Seed issue"'
+          hidden=$(request -o /dev/null -w '%{http_code}' -- "$api/read-unlisted/issues/1")
+          [[ "$hidden" == 403 || "$hidden" == 404 ]]
+          write=$(request -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data '{"title":"Unexpected write"}' -- "$api/read-allowed/issues")
+          [[ "$write" == 403 ]]
+"#;
+
+/// An integration must not inherit all the private reach or write access of
+/// its owner. Seed both repositories as that owner so neither denial can be
+/// explained by a missing issue or by the owner lacking access.
+fn assert_scoped_private_reads(forge: &Forge, runners: &[Runner]) {
+    let bot = Auth::Basic(BOT);
+    for name in ["read-allowed", "read-unlisted"] {
+        forge.post(
+            &bot,
+            "/user/repos",
+            &json!({"name": name, "private": true, "auto_init": true}),
+        );
+        let issue = forge.post(
+            &bot,
+            &format!("/repos/{BOT}/{name}/issues"),
+            &json!({"title": "Seed issue"}),
+        );
+        assert_eq!(issue["number"], 1);
+    }
+
+    let repo = format!("{ADMIN}/{DISPATCH}");
+    let workflow = "read-probe.yml";
+    let path = format!(".forgejo/workflows/{workflow}");
+    put_file(forge, &path, READ_PROBE, "main");
+    let output = forge.cli(&[
+        "admin",
+        "user",
+        "create-authorized-integration",
+        "--username",
+        BOT,
+        "--name",
+        "read-probe",
+        "--issuer",
+        "urn:forgejo:authorized-integrations:actions",
+        "--claim-eq",
+        &format!("repository={repo}"),
+        "--claim-eq",
+        &format!("workflow_ref={repo}/{path}@refs/heads/main"),
+        "--claim-eq",
+        "event_name=workflow_dispatch",
+        "--scope",
+        "read:issue",
+        "--repo",
+        &format!("{BOT}/read-allowed"),
+    ]);
+    assert_success("create read-only authorized integration", &output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let created: Value = serde_json::from_str(&stdout[stdout.find('{').unwrap()..]).unwrap();
+    forge.post(
+        &Auth::Basic(ADMIN),
+        &format!("/repos/{repo}/actions/variables/TEST_READ_AUDIENCE"),
+        &json!({"value": created["audience"].as_str().unwrap()}),
+    );
+
+    let (_, jobs) = dispatched(forge, runners, workflow, "main", &json!({}));
+    assert_jobs(forge, "scoped private reads", &jobs, &[("read", "success")]);
+    let issues = forge.get(&bot, &format!("/repos/{BOT}/read-allowed/issues?state=all"));
+    assert_eq!(issues.as_array().unwrap().len(), 1, "{issues}");
+}
+
 /// The caller's workflow on Actions: produce and check hand on to a
 /// publish job, whose OIDC token the caller's authorized integration lets
 /// act as the bot for this workflow file on the default branch alone.
@@ -2393,4 +2472,5 @@ create_pull_request = {{ max = 1 }}
     }
     assert_eq!(pulls().as_array().unwrap().len(), 1);
     assert_eq!(branches(&forge, &admin, &fork), [branch.as_str(), "main"]);
+    assert_scoped_private_reads(&forge, &runners);
 }
