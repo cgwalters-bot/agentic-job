@@ -130,6 +130,19 @@ class RepositoryLinksTest(unittest.TestCase):
         for forge in headings:
             self.assertIn(f'<td><a href="#{forge}">', page)
 
+    def test_legacy_inference_bookmarks(self):
+        docs = ROOT / "site/dist/docs"
+        inference = (docs / "inference/index.html").read_text()
+        praxis = (docs / "inference-praxis/index.html").read_text()
+        for fragment in ("configuration", "registration-modes", "what-you-can-rely-on", "forges"):
+            with self.subTest(fragment=fragment):
+                self.assertRegex(
+                    inference,
+                    rf'<h[23] id="{fragment}">.*?</h[23]>\s*<p>[^\n]*'
+                    rf'<a href="../inference-praxis/#{fragment}">',
+                )
+                self.assertRegex(praxis, rf'<h[23] id="{fragment}">')
+
     # Python-Markdown ends a list item at a nested list, or a paragraph or
     # code block after a blank line, indented less than 4 spaces; the forge
     # does not, so the site would show such a document's structure

@@ -155,10 +155,30 @@ See the [Praxis run API and default routes](inference-praxis.md#what-a-broker-pr
 
 See the [Praxis configuration and lifecycle](inference-praxis.md#what-run-does).
 
+### Configuration
+
+See [Praxis configuration](inference-praxis.md#configuration) for the current
+CLI keys and reusable workflow inputs.
+
+### Registration modes
+
+See [Praxis registration modes](inference-praxis.md#registration-modes) for
+how the current CLI gets a run token or skips registration.
+
 ### Credentialless runs
 
 See [the experimental `external` mode](inference-praxis.md#credentialless-runs)
 for what the current CLI does and what the owner must supply.
+
+### What you can rely on
+
+See [Praxis run behavior](inference-praxis.md#what-you-can-rely-on) for
+request accounting and cleanup.
+
+## Forges
+
+See [Praxis registration by forge](inference-praxis.md#forges) for the
+supported registration paths.
 
 ## Which workflows a broker admits
 
