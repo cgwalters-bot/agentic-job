@@ -91,8 +91,8 @@ jobs:
         id: install
         shell: bash
         env:
-          AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.18/agentic-job-x86_64-unknown-linux-musl
-          AGENTIC_JOB_SHA256: dac057ebc2c246e675312c5ade48b8edf4460ed375a3c772fea1ef399f6e3f39
+          AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.19/agentic-job-x86_64-unknown-linux-musl
+          AGENTIC_JOB_SHA256: 65358e6c6a5dd12a9d741ee70b6d02956fabb352df191a08ffdbec515b3881a9
           # Bounds what a wrong URL can write; the release is far smaller.
           MAX_BYTES: '67108864'
         run: |
@@ -173,8 +173,8 @@ jobs:
         id: install
         shell: bash
         env:
-          AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.18/agentic-job-x86_64-unknown-linux-musl
-          AGENTIC_JOB_SHA256: dac057ebc2c246e675312c5ade48b8edf4460ed375a3c772fea1ef399f6e3f39
+          AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.19/agentic-job-x86_64-unknown-linux-musl
+          AGENTIC_JOB_SHA256: 65358e6c6a5dd12a9d741ee70b6d02956fabb352df191a08ffdbec515b3881a9
           # Bounds what a wrong URL can write; the release is far smaller.
           MAX_BYTES: '67108864'
         run: |
@@ -274,8 +274,8 @@ jobs:
         id: install
         shell: bash
         env:
-          AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.18/agentic-job-x86_64-unknown-linux-musl
-          AGENTIC_JOB_SHA256: dac057ebc2c246e675312c5ade48b8edf4460ed375a3c772fea1ef399f6e3f39
+          AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.19/agentic-job-x86_64-unknown-linux-musl
+          AGENTIC_JOB_SHA256: 65358e6c6a5dd12a9d741ee70b6d02956fabb352df191a08ffdbec515b3881a9
           # Bounds what a wrong URL can write; the release is far smaller.
           MAX_BYTES: '67108864'
         run: |

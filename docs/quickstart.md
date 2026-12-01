@@ -201,11 +201,12 @@ substitute a provider key; GitLab has no supported inference registration path.
    target with an initialized base branch, and a bot fork distinct from the
    dispatch repository. Use a trusted, isolated runner with the
    [job image prerequisites](dispatch.md#forgejo-trial-job-image): Bash, Git,
-   curl and `jq`. Unless the image supplies its own `agentic-job`, the
-   workflow downloads v0.6.18 and checks its SHA-256 before running it.
-   [Check that release accepts your
-   bounds](dispatch.md#forgejo-trial-job-image) first; the same section says
-   how to mirror it without egress. It must reach Forgejo directly over HTTPS or
+   curl, coreutils and `jq`. Unless the image supplies its own `agentic-job`,
+   the workflow downloads v0.6.19 for Linux x86-64 and checks its SHA-256
+   before running it. Use a [binary compatible with your
+   bounds](dispatch.md#forgejo-trial-job-image) in every job. Only jobs that
+   download need access to the release or its mirror. The runner must reach
+   Forgejo directly over HTTPS or
    [plain HTTP inside a cluster](#plain-http-inside-a-cluster); the trial
    reads the base anonymously without a proxy or redirects.
 2. Copy the [trial workflow](../workflow/forgejo/dispatch.yml) from a

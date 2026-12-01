@@ -249,15 +249,17 @@ create_pull_request = { max = 1 }
 The image needs Bash, Git, curl, coreutils and `jq`; install them from the
 image's package repository if they are missing. An image that puts an
 `agentic-job` on the job's `PATH` keeps using it, pinned with the image by
-the runner's configuration; build it from the revision you took the
-workflow from when your bounds use keys newer than the pinned release,
-such as [`[provenance]`](safe-outputs.md#provenance-footer). Give the
-publisher's runner the same choice, since it applies what check wrote.
-On any other image, each job downloads the release the workflow pins,
-`agentic-job` v0.6.18 for Linux x86-64, into a directory it creates under
+the runner's configuration. Otherwise the job downloads the pinned
+`agentic-job` v0.6.19 for Linux x86-64 into a directory it creates under
 the runner's temporary directory. It refuses a download over 64 MiB, and
 one whose SHA-256 differs from the digest written in the workflow before
 making it executable, so a changed release or mirror never runs.
+
+Every job needs a binary compatible with the bounds, including `publish`,
+which reads the policy and report from `check`. For example, if the bounds
+use a [`[provenance]`](safe-outputs.md#provenance-footer) footer, all jobs
+need v0.6.19 or a compatible build. If your bounds need a feature newer
+than the pinned release, use a compatible image build in all jobs.
 
 Check that the pinned release accepts your bounds before the trial, with
 the same flags the workflow passes (replace the paths, repository and URL
@@ -266,15 +268,16 @@ download that fails its digest check is never run:
 
 ```sh
 mkdir agentic-job-check && cd agentic-job-check &&
-curl -fLO https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.18/agentic-job-x86_64-unknown-linux-musl &&
-echo 'dac057ebc2c246e675312c5ade48b8edf4460ed375a3c772fea1ef399f6e3f39  agentic-job-x86_64-unknown-linux-musl' | sha256sum --check &&
+curl -fLO https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.19/agentic-job-x86_64-unknown-linux-musl &&
+echo '65358e6c6a5dd12a9d741ee70b6d02956fabb352df191a08ffdbec515b3881a9  agentic-job-x86_64-unknown-linux-musl' | sha256sum --check &&
 chmod +x agentic-job-x86_64-unknown-linux-musl &&
 ./agentic-job-x86_64-unknown-linux-musl policy --allow /etc/agentic-job/bounds.toml --repo example/target --base main \
   --clone-url https://forge.example/example/target --kind branch --outputs create_pull_request --max-outputs 1
 ```
 
-v0.6.18 accepts bounds that omit `max_patch_bytes`; v0.6.16 does not.
+v0.6.19 accepts bounds that omit `max_patch_bytes`; v0.6.16 does not.
 
+Only jobs that download the binary need egress to the release or its mirror.
 Without egress to GitHub, upload the binary to your forge's releases or
 generic package registry, and keep the copy of the
 [workflow](../workflow/forgejo/dispatch.yml) you fetched from a reviewed
@@ -333,8 +336,8 @@ address (`ROOT_URL`, which jobs see as `FORGEJO_SERVER_URL`), and refuses
 before it asks for a token unless that address is HTTPS and the ID token
 request URL is under it. Plain HTTP is allowed only on a literal loopback
 address, for disposable fixtures. The publisher's runner must reach
-Forgejo at that HTTPS address, and the pinned release or its
-[mirror](#forgejo-trial-job-image).
+Forgejo at that HTTPS address. It only needs to reach the pinned release
+or its [mirror](#forgejo-trial-job-image) if it downloads the binary.
 
 #### Retained Forgejo evidence
 

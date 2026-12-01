@@ -694,7 +694,7 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
 }
 
 /// A loopback HTTP server that counts its connections and answers each
-/// request with ANSWER as JSON, or closes it unanswered; its URL and count.
+/// request with ANSWER, or closes it unanswered; its URL and count.
 fn listener(answer: Option<&'static str>) -> (String, Arc<AtomicUsize>) {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", socket.local_addr().unwrap());
@@ -1528,8 +1528,40 @@ const TRIAL_BASE_IMAGE: &str = "docker.io/library/ubuntu@sha256:0d5255be560e2d2d
 
 const TRIAL_IMAGE: &str = "agentic-job-trial:test";
 
+const STOCK_IMAGE: &str = "agentic-job-stock-trial:test";
+
 /// Where the job image holds the bounds, as docs/dispatch.md has it.
 const TRIAL_BOUNDS: &str = "/etc/agentic-job/bounds.toml";
+
+fn build_trial_image(dir: &Path, bounds: &[u8], tag: &str, image_binary: bool) {
+    let image = dir.join("image");
+    std::fs::create_dir_all(&image).unwrap();
+    std::fs::write(image.join("bounds.toml"), bounds).unwrap();
+    let binary = if image_binary {
+        std::fs::copy(BIN, image.join("agentic-job")).unwrap();
+        "COPY agentic-job /usr/local/bin/agentic-job"
+    } else {
+        "RUN ! command -v agentic-job"
+    };
+    std::fs::write(
+        image.join("Containerfile"),
+        format!(
+            "FROM {TRIAL_BASE_IMAGE}\n\
+             RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git jq \
+             && rm -rf /var/lib/apt/lists/*\n\
+             {binary}\n\
+             COPY bounds.toml {TRIAL_BOUNDS}\n"
+        ),
+    )
+    .unwrap();
+    let output = Command::new("docker")
+        .args(["build", "--quiet", "--tag", tag, "--file"])
+        .arg(image.join("Containerfile"))
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert_success("docker build", &output);
+}
 
 /// The trial dispatched through Forgejo Actions to a Docker job container
 /// whose image holds the bounds, on a runner whose `runner.envs` pins
@@ -1551,29 +1583,8 @@ fn runner_dispatch(forge: &Forge, dir: &Path) {
         &json!({"content": STANDARD.encode(dispatch_source()), "branch": "main"}),
     );
     let trial = dir.join("runner");
-    let image = trial.join("image");
-    std::fs::create_dir_all(&image).unwrap();
     let bounds = std::fs::read(dir.join("publishing.toml")).unwrap();
-    std::fs::write(image.join("bounds.toml"), &bounds).unwrap();
-    std::fs::copy(BIN, image.join("agentic-job")).unwrap();
-    std::fs::write(
-        image.join("Containerfile"),
-        format!(
-            "FROM {TRIAL_BASE_IMAGE}\n\
-             RUN apt-get update && apt-get install -y --no-install-recommends git jq \
-             && rm -rf /var/lib/apt/lists/*\n\
-             COPY agentic-job /usr/local/bin/agentic-job\n\
-             COPY bounds.toml {TRIAL_BOUNDS}\n"
-        ),
-    )
-    .unwrap();
-    let output = Command::new("docker")
-        .args(["build", "--quiet", "--tag", TRIAL_IMAGE, "--file"])
-        .arg(image.join("Containerfile"))
-        .arg(&image)
-        .output()
-        .unwrap();
-    assert_success("docker build", &output);
+    build_trial_image(&trial, &bounds, TRIAL_IMAGE, true);
     // Forgejo 15 leaves the run waiting on a job whose `runs-on` matches no
     // runner, as with `TRIAL_PUBLISHER` unset, even one its `if` skips:
     // this runner takes publish and skips it, so nothing publishes here.
@@ -2003,10 +2014,16 @@ impl Drop for Runner {
 
 /// Registers a runner for REPO's jobs labelled LABEL, with the throwaway
 /// server's registration SECRET, and starts it in a directory of its own
-/// in DIR. A host runner hands its own environment to every job, so it
-/// starts from an empty one but for `HOME` and a `PATH` that finds the
-/// checkout's binary, as an image's own.
-fn runner(forge: &Forge, dir: &Path, repo: &str, label: &str, secret: &str) -> Runner {
+/// in DIR. Without a stock image's bounds digest, use a host runner with
+/// the checkout's binary on PATH, as an image's own.
+fn runner(
+    forge: &Forge,
+    dir: &Path,
+    repo: &str,
+    label: &str,
+    secret: &str,
+    stock_bounds_digest: Option<&str>,
+) -> Runner {
     let output = forge.cli(&[
         "forgejo-cli",
         "actions",
@@ -2050,13 +2067,21 @@ fn runner(forge: &Forge, dir: &Path, repo: &str, label: &str, secret: &str) -> R
     .output()
     .unwrap();
     assert_success("forgejo-runner create-runner-file", &output);
-    std::fs::write(
-        home.join("config.yml"),
-        format!(
-            "runner:\n  file: .runner\n  capacity: 1\n  labels: [\"{label}:host\"]\n\
-             cache:\n  enabled: false\nhost:\n  workdir_parent: {}\n",
+    let config = match stock_bounds_digest {
+        // Host networking reaches the disposable forge on loopback. Keep
+        // the runner's Docker socket out of the job container.
+        Some(pin) => format!(
+            "  labels: [\"{label}:docker://{STOCK_IMAGE}\"]\n  envs:\n    AGENT_BOUNDS_SHA256: \"{pin}\"\n\
+             container:\n  network: host\n  docker_host: '-'\n  force_pull: false\n"
+        ),
+        None => format!(
+            "  labels: [\"{label}:host\"]\nhost:\n  workdir_parent: {}\n",
             home.join("work").display()
         ),
+    };
+    std::fs::write(
+        home.join("config.yml"),
+        format!("runner:\n  file: .runner\n  capacity: 1\n{config}cache:\n  enabled: false\n"),
     )
     .unwrap();
     let log = home.join("runner.log");
@@ -2373,7 +2398,8 @@ fn dispatch_publishes_only_from_its_publish_job() {
     );
 
     let workflow = ".forgejo/workflows/dispatch.yml";
-    put_file(&forge, workflow, &dispatch_source(), "main");
+    let source = dispatch_source();
+    put_file(&forge, workflow, &source, "main");
     put_file(&forge, ".forgejo/workflows/probe.yml", PROBE, "main");
     // The caller's workflow file on a branch the integration does not name.
     put_file(&forge, workflow, PROBE, "other");
@@ -2394,6 +2420,9 @@ max_outputs = 1
 max_patch_bytes = 65536
 max_patch_files = 1
 protected = [{protected}]
+
+[provenance]
+footer = "Forgejo trial fixture: {{run_url}}"
 
 [forgejo]
 push_repo = "{fork}"
@@ -2433,12 +2462,14 @@ create_pull_request = {{ max = 1 }}
     let stdout = String::from_utf8(output.stdout).unwrap();
     let created: Value = serde_json::from_str(&stdout[stdout.find('{').unwrap()..]).unwrap();
     let audience = created["audience"].as_str().unwrap();
-    let set = |name: &str, value: &str| {
-        forge.post(
+    let set = |method: &str, name: &str, value: &str| {
+        let (status, answer) = forge.call(
             &admin,
+            method,
             &format!("/repos/{dispatch_repo}/actions/variables/{name}"),
-            &json!({"value": value}),
+            Some(&json!({"value": value})),
         );
+        assert_eq!(status, 204, "{method} variable {name}: {answer}");
     };
     for (name, value) in [
         ("TRIAL_SCRIPTED", "true"),
@@ -2446,7 +2477,7 @@ create_pull_request = {{ max = 1 }}
         ("TRIAL_FORGEJO_URL", forge.server.as_str()),
         ("AGENT_BOUNDS", bounds.to_str().unwrap()),
     ] {
-        set(name, value);
+        set("POST", name, value);
     }
     // Registration secrets of a throwaway server, not credentials. Host
     // runners show the integration's claims and the hand-off, not runner
@@ -2455,7 +2486,7 @@ create_pull_request = {{ max = 1 }}
         ("trial", "0123456789abcdef0123456789abcdef01234567"),
         ("publisher", "76543210fedcba9876543210fedcba9876543210"),
     ]
-    .map(|(label, secret)| runner(&forge, dir.path(), &dispatch_repo, label, secret));
+    .map(|(label, secret)| runner(&forge, dir.path(), &dispatch_repo, label, secret, None));
     let inputs = json!({"task": "say hello", "repo": target, "item": "1",
                         "kind": "implement", "pool": "trial", "base": "main"});
     let pulls = || forge.get(&admin, &format!("/repos/{target}/pulls?state=all"));
@@ -2469,8 +2500,8 @@ create_pull_request = {{ max = 1 }}
     // publisher's runner, nothing publishes and the rest still runs.
     let (_, jobs) = dispatched(&forge, &runners, "dispatch.yml", "main", &inputs);
     assert_jobs(&forge, "no audience", &jobs, &skipped);
-    set("TRIAL_PUBLISHER", r#"["publisher"]"#);
-    set("TRIAL_PUBLISH_AUDIENCE", audience);
+    set("POST", "TRIAL_PUBLISHER", r#"["publisher"]"#);
+    set("POST", "TRIAL_PUBLISH_AUDIENCE", audience);
     // Nor does a hand-back check refuses: here, one adding a protected file.
     write_bounds(r#""agentic-job-trial-*""#);
     let (_, jobs) = dispatched(&forge, &runners, "dispatch.yml", "main", &inputs);
@@ -2540,4 +2571,99 @@ create_pull_request = {{ max = 1 }}
     assert_eq!(pulls().as_array().unwrap().len(), 1);
     assert_eq!(branches(&forge, &admin, &fork), [branch.as_str(), "main"]);
     assert_oidc_reads(&forge, &runners);
+
+    // The same workflow and integration on a stock image: every job must
+    // install the released binary, including apply reading check's policy.
+    let stock_bounds = std::fs::read(&bounds).unwrap();
+    build_trial_image(dir.path(), &stock_bounds, STOCK_IMAGE, false);
+    let digest = sha256_hex(&stock_bounds);
+    let stock_runners = [
+        ("stock", "123456789abcdef0123456789abcdef012345678"),
+        (
+            "stock-publisher",
+            "23456789abcdef0123456789abcdef0123456789",
+        ),
+    ]
+    .map(|(label, secret)| {
+        runner(
+            &forge,
+            dir.path(),
+            &dispatch_repo,
+            label,
+            secret,
+            Some(&digest),
+        )
+    });
+    set("PUT", "AGENT_BOUNDS", TRIAL_BOUNDS);
+    set("PUT", "TRIAL_RUNNER", r#"["stock"]"#);
+    set("PUT", "TRIAL_PUBLISHER", r#"["stock-publisher"]"#);
+    let (run, jobs) = dispatched(&forge, &stock_runners, "dispatch.yml", "main", &inputs);
+    assert_jobs(
+        &forge,
+        "stock image dispatch",
+        &jobs,
+        &[
+            ("produce", "success"),
+            ("check", "success"),
+            ("publish", "success"),
+        ],
+    );
+    for (id, name, _) in &jobs {
+        let log = job_log(&forge, *id);
+        assert!(
+            !log.contains("instead of the pinned release"),
+            "{name}: {log}"
+        );
+        if name == "check" {
+            assert!(log.contains("Safe outputs: accepted"), "{log}");
+        }
+    }
+    let stock_branch = format!("agent-run-{run}");
+    let published = pulls();
+    let pulls_list = published.as_array().unwrap();
+    assert_eq!(pulls_list.len(), 2, "{published}");
+    let pull = pulls_list
+        .iter()
+        .find(|pull| pull["head"]["ref"] == stock_branch)
+        .unwrap_or_else(|| panic!("no draft for {stock_branch}: {published}"));
+    assert_eq!(pull["draft"], true, "{pull}");
+    assert_eq!(pull["user"]["login"], BOT, "{pull}");
+    assert_eq!(pull["head"]["repo"]["full_name"], fork, "{pull}");
+    assert_eq!(pull["base"]["ref"], "main", "{pull}");
+    assert!(
+        pull["body"].as_str().unwrap().contains(&format!(
+            "Forgejo trial fixture: {}/{dispatch_repo}/actions/runs/",
+            forge.server
+        )),
+        "{pull}"
+    );
+
+    // Mirror the release URL but serve bytes that don't match the pin. If
+    // the installer executes them before verifying, the script logs it.
+    let (mirror, downloads) = listener(Some("#!/bin/sh\nprintf 'unexpected binary ran\\n'\n"));
+    let doc = dispatch(&source);
+    let url = step(&doc, "produce", "install")["env"]["AGENTIC_JOB_URL"]
+        .as_str()
+        .unwrap();
+    put_file(&forge, workflow, &source.replace(url, &mirror), "main");
+    let (_, jobs) = dispatched(&forge, &stock_runners, "dispatch.yml", "main", &inputs);
+    assert_jobs(
+        &forge,
+        "wrong release digest",
+        &jobs,
+        &[
+            ("produce", "failure"),
+            ("check", "skipped"),
+            ("publish", "skipped"),
+        ],
+    );
+    let log = job_log(&forge, jobs[0].0);
+    assert_eq!(downloads.load(Ordering::SeqCst), 1, "{log}");
+    assert!(log.contains("is not the pinned agentic-job"), "{log}");
+    assert!(!log.contains("unexpected binary ran"), "{log}");
+    assert!(!log.contains("::set-output::"), "{log}");
+    assert_eq!(pulls().as_array().unwrap().len(), 2);
+    let mut expected_branches = [branch.as_str(), stock_branch.as_str(), "main"];
+    expected_branches.sort_unstable();
+    assert_eq!(branches(&forge, &admin, &fork), expected_branches);
 }
