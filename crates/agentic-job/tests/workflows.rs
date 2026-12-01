@@ -8475,13 +8475,40 @@ fn the_image_holds_and_installs_the_secure_host_binary() {
     assert!(binary.contains(
         "cargo build --release --locked --target \"$TARGET\" -p agentic-job -p secure-host)"
     ));
-    // The prebuilt artifact's inventory enumerates the bootstrap's set,
-    // never the standalone binary that dist also holds.
-    let pin_yml = workflow("pin.yml");
-    let prebuilt = job(&pin_yml, "publish");
-    assert!(prebuilt.contains("dist/secure-host-x86_64-unknown-linux-musl"));
-    assert!(!prebuilt.contains("dist/*-x86_64-unknown-linux-musl"));
-    assert!(!prebuilt.contains("safe-outputs"));
+    // The prebuilt artifact's inventory is a literal six-file contract,
+    // parsed whole from the upload step rather than spotted with
+    // substrings, so a publisher that drops or adds a path fails here
+    // and in binary_sh's `get` fixture, which serves this same list.
+    // The standalone CLI that dist also holds belongs to the versioned
+    // release, never to the artifact a reader verifies.
+    let pin = definition("pin.yml");
+    let upload = pin["jobs"]["publish"]["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .find(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("actions/upload-artifact"))
+        })
+        .unwrap()["with"]["path"]
+        .as_str()
+        .unwrap();
+    let uploaded: Vec<&str> = upload
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("dist/"))
+        .collect();
+    assert_eq!(
+        uploaded,
+        [
+            "release.json",
+            "provenance.jsonl",
+            "agentic-job-x86_64-unknown-linux-musl",
+            "fake-agent-x86_64-unknown-linux-musl",
+            "secure-host-x86_64-unknown-linux-musl",
+            "world_write.bpf.o",
+        ]
+    );
     // The release publishes the standalone with its checksum, and its
     // version parity runs in the read-only check job, not in publish.
     let release = workflow("release.yml");

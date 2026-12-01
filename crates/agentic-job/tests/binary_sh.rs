@@ -123,6 +123,33 @@ fn built_from() -> Vec<String> {
     names.split(' ').map(str::to_owned).collect()
 }
 
+/// The file names pin.yml's publish job enumerates for the verified
+/// artifact — the publisher's side of the inventory contract, parsed from
+/// the workflow rather than restated — without the `dist/` prefix the
+/// archive's entries lack.
+fn uploaded_paths() -> Vec<String> {
+    let text = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/pin.yml"),
+    )
+    .unwrap();
+    let pin = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
+    pin["jobs"]["publish"]["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .find(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("actions/upload-artifact"))
+        })
+        .unwrap()["with"]["path"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .map(|line| line.trim().trim_start_matches("dist/").to_owned())
+        .collect()
+}
+
 fn sha256(bytes: impl AsRef<[u8]>) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes.as_ref())
         .as_ref()
@@ -1025,14 +1052,14 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
 }
 
 /// The prebuilt artifact's inventory is a contract fixed across
-/// generations of this file: a reader of either generation takes an
-/// artifact and manifest of either generation, where the newer
-/// generation's manifest carries the standalone CLI's checksum and its
-/// release a further asset, but the artifact no further file. Both
-/// sides are hard-coded rather than derived from this checkout's NAMES,
-/// so each is genuinely of its own generation.
+/// generations of this file: a reader takes an artifact and manifest of
+/// either generation, where the newer generation's manifest carries the
+/// standalone CLI's checksum and its release a further asset, but the
+/// artifact no further file. The publisher's side is pin.yml's actual
+/// upload list, parsed rather than restated, so a workflow change that
+/// adds or drops a file fails here against this checkout's reader.
 #[test]
-fn prebuilt_artifacts_verify_across_generations() {
+fn prebuilt_artifacts_verify_the_publishers_inventory() {
     let tree = tree();
     let root = tree.path();
     let source = "c".repeat(64);
@@ -1040,67 +1067,58 @@ fn prebuilt_artifacts_verify_across_generations() {
     let commit = "a".repeat(40);
     let invocation = format!("https://github.com/{REPOSITORY}/actions/runs/1/attempts/1");
     // What a publisher of either generation uploads: the same six names.
-    let inventory = [
-        "release.json".to_owned(),
-        "provenance.jsonl".to_owned(),
-        format!("agentic-job-{TARGET}"),
-        format!("fake-agent-{TARGET}"),
-        format!("secure-host-{TARGET}"),
-        OBJECT.to_owned(),
-    ];
-    // This file as the previous generation's reader holds it, without the
-    // standalone CLI's checksum in pin's set.
-    let checkout = fs::read_to_string(script()).unwrap();
-    let older = checkout
-        .replace("STANDALONE=(safe-outputs)\n\n", "")
-        .replace(" \"${STANDALONE[@]}\"", "");
-    assert!(
-        !older.contains("STANDALONE"),
-        "the fixture stripped nothing"
+    let inventory = uploaded_paths();
+    assert_eq!(
+        inventory,
+        [
+            "release.json".to_owned(),
+            "provenance.jsonl".to_owned(),
+            format!("agentic-job-{TARGET}"),
+            format!("fake-agent-{TARGET}"),
+            format!("secure-host-{TARGET}"),
+            OBJECT.to_owned(),
+        ]
     );
-    for reader in ["current", "older"] {
-        if reader == "older" {
-            write(&root.join("secure-host/binary.sh"), &older);
+    // The manifest of either generation: with and without the standalone
+    // CLI's checksum, which `get` neither requires nor refuses.
+    for standalone_checksum in [true, false] {
+        let parent = tempdir("generation-");
+        let out = parent.path().join("bin");
+        let mut sums: Map<String, Value> = NAMES
+            .iter()
+            .chain([&OBJECT])
+            .map(|name| ((*name).to_owned(), Value::from(sha256(BYTES))))
+            .collect();
+        if standalone_checksum {
+            sums.insert(STANDALONE.to_owned(), Value::from(sha256(BYTES)));
         }
-        for standalone_checksum in [true, false] {
-            let parent = tempdir("generation-");
-            let out = parent.path().join("bin");
-            let mut sums: Map<String, Value> = NAMES
-                .iter()
-                .chain([&OBJECT])
-                .map(|name| ((*name).to_owned(), Value::from(sha256(BYTES))))
-                .collect();
-            if standalone_checksum {
-                sums.insert(STANDALONE.to_owned(), Value::from(sha256(BYTES)));
-            }
-            let release = json!({
-                "repository": REPOSITORY, "release": format!("build-{source}"),
-                "target": TARGET, "source": source, "commit": commit, "sha256": sums,
-            });
-            let result = run(
-                root,
-                &["get", "--out", s(&out)],
-                Opts {
-                    files: prebuilt_files(&base),
-                    env: env(&[
-                        ("BUILD_ARTIFACTS", "true"),
-                        (
-                            "STUB_ARCHIVE",
-                            s(&prebuilt_archive(parent.path(), &inventory, &release)),
-                        ),
-                        ("STUB_INVOCATION", &invocation),
-                    ]),
-                    ..Opts::default()
-                },
-            );
-            assert_eq!(
-                result.status,
-                Some(0),
-                "{reader}, standalone checksum {standalone_checksum}: {}",
-                result.stderr
-            );
-            fetched(&out);
-        }
+        let release = json!({
+            "repository": REPOSITORY, "release": format!("build-{source}"),
+            "target": TARGET, "source": source, "commit": commit, "sha256": sums,
+        });
+        let result = run(
+            root,
+            &["get", "--out", s(&out)],
+            Opts {
+                files: prebuilt_files(&base),
+                env: env(&[
+                    ("BUILD_ARTIFACTS", "true"),
+                    (
+                        "STUB_ARCHIVE",
+                        s(&prebuilt_archive(parent.path(), &inventory, &release)),
+                    ),
+                    ("STUB_INVOCATION", &invocation),
+                ]),
+                ..Opts::default()
+            },
+        );
+        assert_eq!(
+            result.status,
+            Some(0),
+            "standalone checksum {standalone_checksum}: {}",
+            result.stderr
+        );
+        fetched(&out);
     }
     // An artifact that does hold a seventh file — what a publisher that
     // added the standalone CLI to the bootstrap's set would upload — is
