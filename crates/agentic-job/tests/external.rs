@@ -70,7 +70,7 @@ const POLICY_ARGS: [&str; 19] = [
     "owner/target",
 ];
 
-fn check_args(report: &str) -> [&str; 11] {
+fn check_args<'a>(report: &'a str, run_id: &'a str) -> [&'a str; 11] {
     [
         "check",
         "--policy",
@@ -82,7 +82,7 @@ fn check_args(report: &str) -> [&str; 11] {
         "--report",
         report,
         "--run-id",
-        "90",
+        run_id,
     ]
 }
 
@@ -158,7 +158,7 @@ fn receipt_is_caller_owned_and_does_not_bypass_policy_check_or_detection() {
         ),
         0,
     );
-    let check = check_args("report.json");
+    let check = check_args("report.json", "90");
     status(&command(dir, &check), 0);
     for (result, expected) in [
         ("success", 0),
@@ -286,6 +286,22 @@ fn receipt_is_caller_owned_and_does_not_bypass_policy_check_or_detection() {
     status(&retry.output().unwrap(), 2);
 }
 
+fn mail_patch(base: &str) -> String {
+    format!(
+        "From 2222222222222222222222222222222222222222 Mon Sep 17 00:00:00 2001\n\
+         X-GH-AW-Base-Commit: {base}\n\
+         From: agent <agent@localhost>\n\
+         Date: Tue, 6 Oct 2026 21:02:35 -0400\n\
+         Subject: [PATCH] Change things\n\
+         \n\
+         ---\n \
+         src/a.rs | 1 +\n\
+         \n\
+         diff --git a/src/a.rs b/src/a.rs\nnew file mode 100644\nindex 0000000..c600332\n\
+         --- /dev/null\n+++ b/src/a.rs\n@@ -0,0 +1 @@\n+x\n"
+    )
+}
+
 /// Run the workflow's check step with the real binary and a caller-owned
 /// receipt. Staging must not depend on the workflow's external run ID.
 /// At the CLI boundary, a staging error is distinct from a refusal.
@@ -302,19 +318,7 @@ fn check_stages_a_receipted_patch_and_log_or_refuses() {
     )
     .unwrap();
     let item = json!({"type": "create_pull_request", "title": "Change", "body": "Why.", "branch": "agent-run-7"});
-    let patch = format!(
-        "From 2222222222222222222222222222222222222222 Mon Sep 17 00:00:00 2001\n\
-         X-GH-AW-Base-Commit: {BASE}\n\
-         From: agent <agent@localhost>\n\
-         Date: Tue, 6 Oct 2026 21:02:35 -0400\n\
-         Subject: [PATCH] Change things\n\
-         \n\
-         ---\n \
-         src/a.rs | 1 +\n\
-         \n\
-         diff --git a/src/a.rs b/src/a.rs\nnew file mode 100644\nindex 0000000..c600332\n\
-         --- /dev/null\n+++ b/src/a.rs\n@@ -0,0 +1 @@\n+x\n"
-    );
+    let patch = mail_patch(BASE);
     let manifest = json!({
         "schema": "agentic-job/test-evidence/v1", "base": BASE, "head": BASE, "tree": "2".repeat(40),
         "image": "quay.io/example/image@sha256:abc", "test": "unit", "command": "cargo test",
@@ -365,7 +369,7 @@ fn check_stages_a_receipted_patch_and_log_or_refuses() {
         0,
     );
     let cli_stage = |stage: &str, expected: i32| {
-        let args = [&check_args("report.json")[..], &["--stage", stage]].concat();
+        let args = [&check_args("report.json", "90")[..], &["--stage", stage]].concat();
         let output = command(dir, &args);
         status(&output, expected);
         let report: Value =
@@ -389,7 +393,7 @@ fn check_stages_a_receipted_patch_and_log_or_refuses() {
     let report = format!("overlap/{PATCH}");
     let output = command(
         dir,
-        &[&check_args(&report)[..], &["--stage", "overlap"]].concat(),
+        &[&check_args(&report, "90")[..], &["--stage", "overlap"]].concat(),
     );
     status(&output, 2);
     assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("staging {report}")));
@@ -486,9 +490,16 @@ fn check_stages_a_receipted_patch_and_log_or_refuses() {
 
 /// Run in GitLab caller pipeline PIPELINE, with no GitHub context.
 fn gitlab_command(dir: &Path, pipeline: &str, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .current_dir(dir)
+    gitlab_caller_command(dir, pipeline)
         .args(args)
+        .output()
+        .unwrap()
+}
+
+fn gitlab_caller_command(dir: &Path, pipeline: &str) -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .current_dir(dir)
         .env_remove("GITHUB_REPOSITORY")
         .env_remove("GITHUB_RUN_ID")
         .env_remove("GITHUB_RUN_ATTEMPT")
@@ -497,8 +508,8 @@ fn gitlab_command(dir: &Path, pipeline: &str, args: &[&str]) -> Output {
         .env("CI_PIPELINE_ID", pipeline)
         .env_remove("GITLAB_READ_TOKEN")
         .env_remove("GITLAB_TOKEN")
-        .output()
-        .unwrap()
+        .env_remove("APPLY_ROLE_BINDINGS");
+    command
 }
 
 #[test]
@@ -553,7 +564,9 @@ fn gitlab_fetch_refuses_another_caller_pipeline_and_a_missing_token_before_any_r
 fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_detection() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    std::fs::write(dir.join("bounds.toml"), "hosts = ['gitlab.example.com']\nrepos = ['group/sub/project']\nbases = ['main', 'other']\nmax_outputs = 2\nmax_patch_bytes = 1048576\nmax_patch_files = 50\n[gitlab]\npush_repo = 'bot/project'\n[gitlab.outputs]\ncreate_pull_request = { max = 1 }\nnoop = { max = 1 }\n").unwrap();
+    let (server, requests) = safe_outputs::apply::testing::mock(vec![(403, "{}".into())]);
+    let host = server.strip_prefix("http://").unwrap();
+    std::fs::write(dir.join("bounds.toml"), format!("hosts = ['gitlab.example.com', '{host}']\nallow_http = ['{host}']\nrepos = ['group/sub/project']\nbases = ['main', 'other']\nmax_outputs = 2\nmax_patch_bytes = 1048576\nmax_patch_files = 50\n[gitlab]\npush_repo = 'bot/project'\n[gitlab.outputs]\ncreate_pull_request = {{ max = 1 }}\nnoop = {{ max = 1 }}\n")).unwrap();
     let receipt = json!({
         "record": {
             "forge": "gitlab", "server": "https://gitlab.example.com",
@@ -666,7 +679,7 @@ fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(NO_DETECTION), "{stderr}");
     // Check raw FILES, fetched and receipted as they are.
-    let check = |files: &[(&str, &str)]| {
+    let check = |files: &[(&str, &str)], stage: bool| {
         let _ = std::fs::remove_dir_all(dir.join("raw"));
         std::fs::create_dir(dir.join("raw")).unwrap();
         for (name, content) in files {
@@ -695,41 +708,35 @@ fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_
             ),
             0,
         );
-        let output = gitlab_command(
-            dir,
-            "5001",
-            &[
-                "check",
-                "--policy",
-                "policy.json",
-                "--outputs",
-                "raw",
-                "--collected",
-                "collected.json",
-                "--report",
-                "report.json",
-                "--run-id",
-                "5001",
-            ],
-        );
+        let report = if stage {
+            "staged/report.json"
+        } else {
+            "report.json"
+        };
+        let mut args = check_args(report, "5001").to_vec();
+        if stage {
+            std::fs::create_dir(dir.join("staged")).unwrap();
+            args.extend(["--stage", "staged"]);
+        }
+        let output = gitlab_command(dir, "5001", &args);
         let report: Value =
-            serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(dir.join(report)).unwrap()).unwrap();
         (output, report)
     };
-    let (output, _) = check(&[("outputs.jsonl", NOOP)]);
+    let (output, _) = check(&[("outputs.jsonl", NOOP)], false);
     status(&output, 0);
     // The producer pipeline names the branch, not the caller's.
     const BRANCH_ERROR: &str = "external request branch is not the trusted external run's";
     for (branch, refused) in [("agent-run-5001", true), ("agent-run-5002", false)] {
         let item = json!({"type": "create_pull_request", "title": "Change", "body": "Why.", "branch": branch});
-        let (_, report) = check(&[("outputs.jsonl", &format!("{item}\n"))]);
+        let (_, report) = check(&[("outputs.jsonl", &format!("{item}\n"))], false);
         assert_eq!(
             report["errors"].to_string().contains(BRANCH_ERROR),
             refused,
             "{branch}: {report}"
         );
     }
-    let (output, _) = check(&[("outputs.jsonl", NOOP)]);
+    let (output, _) = check(&[("outputs.jsonl", NOOP)], false);
     status(&output, 0);
     // The caller's detect job's result releases exactly this report in
     // this pipeline. GitHub's --detection-result string does not.
@@ -791,7 +798,7 @@ fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_
     );
     let base =
         json!({"repo": "group/sub/project", "ref": "main", "commit": "f".repeat(40)}).to_string();
-    let (output, report) = check(&[("outputs.jsonl", NOOP), ("base.json", &base)]);
+    let (output, report) = check(&[("outputs.jsonl", NOOP), ("base.json", &base)], false);
     status(&output, 1);
     assert!(
         report["errors"]
@@ -818,5 +825,84 @@ fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_
             ],
         ),
         2,
+    );
+
+    // Use the same checked report and detection result for both staged
+    // patches. Only the bytes of the staged patch change.
+    const PATCH: &str = "aw-agent-run-5002.patch";
+    let item = json!({"type": "create_pull_request", "title": "Change", "body": "Why.", "branch": "agent-run-5002"});
+    let commit = receipt["record"]["base_commit"].as_str().unwrap();
+    let patch = mail_patch(commit);
+    let base = json!({"repo": "group/sub/project", "ref": "main", "commit": commit});
+    let (output, _) = check(
+        &[
+            ("outputs.jsonl", &format!("{item}\n")),
+            (PATCH, &patch),
+            ("base.json", &base.to_string()),
+        ],
+        true,
+    );
+    status(&output, 0);
+    let report = std::fs::read(dir.join("staged/report.json")).unwrap();
+    std::fs::write(
+        dir.join("detection.json"),
+        result("success", 5001, &report).to_string(),
+    )
+    .unwrap();
+    let publish = || {
+        gitlab_caller_command(dir, "5001")
+            .args([
+                "apply",
+                "--forge",
+                "gitlab",
+                "--server",
+                &server,
+                "--repo",
+                "group/sub/project",
+                "--push-repo",
+                "bot/project",
+                "--policy",
+                "policy.json",
+                "--checked",
+                "staged",
+                "--run-url",
+                "https://gitlab.example.com/group/caller/-/pipelines/5001",
+                "--detection-file",
+                "detection.json",
+            ])
+            .env("GITLAB_TOKEN", "fixture")
+            .output()
+            .unwrap()
+    };
+    let staged = dir.join("staged").join(PATCH);
+    assert_eq!(std::fs::read_to_string(&staged).unwrap(), patch);
+    let substitute = patch.replace("\n+x\n", "\n+y\n");
+    assert_ne!(substitute, patch);
+    assert_eq!(substitute.len(), patch.len());
+    std::fs::write(&staged, substitute).unwrap();
+    let output = publish();
+    assert!(
+        matches!(
+            requests.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ),
+        "a changed patch reached the publisher"
+    );
+    status(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("differs from the external receipt's digest"),
+        "{stderr}"
+    );
+
+    // The receipted bytes get as far as the mock API, which refuses the
+    // first call so the test never needs to push anything.
+    std::fs::write(staged, patch).unwrap();
+    let output = publish();
+    status(&output, 2);
+    assert!(
+        requests.try_recv().is_ok(),
+        "the original patch did not reach the publisher: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

@@ -255,9 +255,10 @@ Only caller jobs, on caller runners, under the caller's bounds:
 
 1. **Fetch** writes the receipt and the extracted raw files as its own
    artifact. Like `external-fetch` today, it writes no policy or command.
-2. **Policy** runs `policy --external-receipt` with the caller's bounds.
+2. **Policy** runs `policy --external-receipt RECEIPT --output-repo TARGET`
+   with the caller's bounds. `TARGET` is the receipt's target project.
    The receipt narrows only as it does on GitHub: `implement` only, the
-   exact target and base, no push or secondary target, and drafts only
+   exact target and base, no direct push or secondary target, and drafts only
    ([policy.rs](../crates/agentic-job/src/policy.rs#L840-L863),
    [external.rs](../crates/agentic-job/src/external.rs#L270-L280)).
 3. **Check** collects and checks the fetched files with the ordinary
@@ -274,10 +275,11 @@ Only caller jobs, on caller runners, under the caller's bounds:
    `agent-run-PIPELINE_ID`, the producer pipeline's ID. How the producer's
    `run` names that branch from `CI_PIPELINE_ID` is left to the
    implementation. Then it runs
-   `apply --forge gitlab --detection-file detection.json`, which checks
-   the result again. Apply itself also refuses the policy in another
-   caller pipeline before reading any credential, and a staged patch
-   whose bytes differ from the receipt's digest for it. A draft merge
+   `apply --forge gitlab --repo TARGET --push-repo FORK --detection-file detection.json`
+   for a merge request, with `FORK` matching the caller's `[gitlab] push_repo`
+   in bounds. Apply checks the detection result again and refuses the policy
+   in another caller pipeline before reading any credential. It also refuses
+   a staged patch whose bytes differ from the receipt's digest. A draft merge
    request is a `Draft:` title
    ([publishing to GitLab](../docs/safe-outputs.md#publishing-to-gitlab)).
    The publisher token is scoped to apply's environment
@@ -369,13 +371,16 @@ so an optional `needs:` or `allow_failure` does not release either, as
 long as the detect job keeps the default `artifacts: when: on_success`
 and runs nothing after `detect` that could fail. The pipeline binding
 stops a result from another pipeline whose report has the same bytes, a
-`noop` for example. This binds less than GitHub's upload digest: apply
-holds the patch to the report's size and paths, not to its bytes, so the
-caller's own check and detect artifacts must not be replaced between the
-jobs, by a retried check job for example. `publish`, GitHub's, and the
-standalone `safe-outputs` CLI take no result and refuse every GitLab
-caller's policy, so leaving the gate out of the caller's pipeline does not
-publish either.
+`noop` for example. Apply checks the staged patch bytes against the
+external receipt's digest, but the detection result binds only the
+report, not the full upload as on GitHub. It does not prove that detect
+saw the same patch bytes that apply will publish. Detect must take the
+trusted check artifact through `needs:`, and apply must take that same
+check artifact together with its matching detect artifact through `needs:`.
+Do not let a retried check supply a different artifact after detect runs.
+GitHub's `publish` and the standalone `safe-outputs` CLI take no result and
+refuse every GitLab caller's policy, so leaving the gate out of the caller's
+pipeline does not publish either.
 
 ## Out of scope
 

@@ -1,4 +1,5 @@
 use super::*;
+use ring::digest::{SHA256, digest};
 use serde_json::json;
 use std::io::Write;
 

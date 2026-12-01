@@ -57,7 +57,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::check::{self, PatchReading, handler_limits};
-use crate::contract::{Detection, MAX_DETECTION_BYTES, PatchRules, Policy};
+use crate::contract::{Detection, MAX_DETECTION_BYTES, PatchRules, Policy, sha256};
 use crate::{
     CREATE_PULL_REQUEST, CREATE_REVIEW_COMMENT, ITEM_NUMBER, KIND_TARGETS, MISSING_DATA, NOOP,
     PUSH_TO_PULL_REQUEST_BRANCH,
@@ -1001,8 +1001,7 @@ fn checked_patch(
     // staged after check.
     if let Some(external) = &policy.external {
         anyhow::ensure!(
-            external.files.get(&name).map(String::as_str)
-                == Some(format!("sha256:{}", crate::replay::digest(&bytes)).as_str()),
+            external.files.get(&name) == Some(&sha256(&bytes)),
             "the patch {name} differs from the external receipt's digest"
         );
     }
@@ -1513,7 +1512,7 @@ mod tests {
             repository: "group/producer".to_owned(),
             run_id: 5002,
             base_commit: BASE.to_owned(),
-            raw_digest: format!("sha256:{}", crate::replay::digest(b"")),
+            raw_digest: sha256(b""),
             files,
             gitlab: Some(crate::contract::GitlabCaller {
                 server: "https://gitlab.example.com".to_owned(),
@@ -1528,15 +1527,14 @@ mod tests {
     fn external_patch_is_the_receipted_one() {
         let dir = checked(&[pull_request_item()]);
         let report = std::fs::read(dir.path().join(REPORT_FILE)).unwrap();
-        let digest = |bytes: &[u8]| format!("sha256:{}", crate::replay::digest(bytes));
         let detection = dir.path().join("detection.json");
         let result = json!({"outcome": "success", "caller_pipeline_id": 5001,
-            "report": digest(&report)});
+            "report": sha256(&report)});
         std::fs::write(&detection, result.to_string()).unwrap();
         let receipted = patch();
         let substitute = receipted.replace("+x\n", "+y\n");
         assert_eq!(substitute.len(), receipted.len());
-        let manifest = BTreeMap::from([(PATCH_NAME.to_owned(), digest(receipted.as_bytes()))]);
+        let manifest = BTreeMap::from([(PATCH_NAME.to_owned(), sha256(receipted.as_bytes()))]);
         let refused = "differs from the external receipt's digest";
         for (staged, files, want) in [
             (&receipted, manifest.clone(), ""),
@@ -1570,34 +1568,33 @@ mod tests {
     fn gitlab_external_needs_its_detection_result() {
         let dir = checked(&[json!({"type": NOOP, "message": "No change"})]);
         let report = std::fs::read(dir.path().join(REPORT_FILE)).unwrap();
-        let digest = |bytes: &[u8]| format!("sha256:{}", crate::replay::digest(bytes));
         let result = |outcome: &str, pipeline: u64, report: &str| {
             json!({"outcome": outcome, "caller_pipeline_id": pipeline, "report": report})
                 .to_string()
         };
-        let matching = result("success", 5001, &digest(&report));
+        let matching = result("success", 5001, &sha256(&report));
         let refused = "requires the GitLab caller's detection result";
         let cases: &[(bool, Option<String>, &str)] = &[
             (true, None, refused),
             (true, Some(matching.clone()), ""),
             (
                 true,
-                Some(result("failure", 5001, &digest(&report))),
+                Some(result("failure", 5001, &sha256(&report))),
                 "did not succeed",
             ),
             (
                 true,
-                Some(result("skipped", 5001, &digest(&report))),
+                Some(result("skipped", 5001, &sha256(&report))),
                 "did not succeed",
             ),
             (
                 true,
-                Some(result("success", 5002, &digest(&report))),
+                Some(result("success", 5002, &sha256(&report))),
                 "another caller pipeline",
             ),
             (
                 true,
-                Some(result("success", 5001, &digest(b"{}"))),
+                Some(result("success", 5001, &sha256(b"{}"))),
                 "another checked report",
             ),
             (

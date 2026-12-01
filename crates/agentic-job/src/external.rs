@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
-use ring::digest::{SHA256, digest};
+pub(crate) use safe_outputs::contract::sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -370,16 +370,6 @@ fn hex(text: &str, len: usize) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-/// BYTES' digest as the Actions API and the receipt write one.
-pub(crate) fn sha256(bytes: &[u8]) -> String {
-    let hex: String = digest(&SHA256, bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    format!("sha256:{hex}")
 }
 
 /// A name the raw archive may hold: a flat hand-back file, never a path.

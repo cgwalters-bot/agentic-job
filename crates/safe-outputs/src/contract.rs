@@ -983,6 +983,11 @@ pub struct StackBase {
 /// entries of an [`ExternalRun`]'s manifest.
 pub const MAX_EXTERNAL_FILES: usize = 256;
 
+/// SHA-256 of BYTES as written in an external receipt.
+pub fn sha256(bytes: &[u8]) -> String {
+    format!("sha256:{}", crate::replay::digest(bytes))
+}
+
 /// `sha256:` and 64 lowercase hex digits, as the Actions API and the
 /// external receipt write a digest.
 pub fn is_sha256_digest(text: &str) -> bool {
@@ -1069,7 +1074,7 @@ impl DetectionResult {
         Self {
             outcome: DETECTION_SUCCESS.to_owned(),
             caller_pipeline_id: pipeline,
-            report: format!("sha256:{}", crate::replay::digest(report)),
+            report: sha256(report),
         }
     }
 }
