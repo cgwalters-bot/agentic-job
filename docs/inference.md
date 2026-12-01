@@ -30,9 +30,120 @@ add a second user or a local proxy to work around a
 A disposable container job can take over host controls, not credentials; see
 [external host isolation](gitlab.md#explicit-external-host-isolation).
 
+## Standalone AWF compatibility spike
+
+**Go for the tested wire protocols; no-go as a drop-in inference backend.**
+The [AWF api-proxy at `ceeeaf9`](https://github.com/github/gh-aw-firewall/tree/ceeeaf9d3457472021c36d234070b37d4a910d82/containers/api-proxy)
+ran standalone from its unmodified source, without the AWF firewall or a
+runner configuration change. The spike ran with Node 24.22.3 and synthetic
+credentials in a rootless, loopback-only network namespace.
+
+| Surface | Observed result |
+| --- | --- |
+| Claude Code wire shape | `ANTHROPIC_BASE_URL` is the Anthropic listener origin, **without** `/v1`. `GET /v1/models` returned the mock model and `POST /v1/messages` streamed SSE. The mock saw AWF's stored Anthropic key, not the client's placeholder bearer. |
+| OpenCode wire shape | The OpenAI listener base ends in `/v1`; use it as OpenCode's provider `options.baseURL` (`OPENAI_BASE_URL` in the probe). `GET /v1/models` returned the mock model. Chat Completions and Responses both streamed SSE with AWF's stored OpenAI key upstream. |
+| Anthropic federation | AWF requested and exchanged a mock identity assertion with the configured audience. A short lifetime triggered a second mint and exchange, and a subsequent Messages stream used the refreshed bearer. |
+| Vibe | No dedicated Mistral adapter among this pin's standalone defaults. A Chat Completions pass is not Vibe compatibility: the current launcher expects `/mistral/v1`, and `external` cannot satisfy Vibe's request-cap requirement. Not tested. |
+| Azure Entra | AWF has an Entra flow, but this pin selects a Microsoft login host from the configured cloud rather than accepting a local exchange URL. A separate offline DNS/TLS fixture or a supported endpoint override is needed to test exchange and refresh. Not tested. |
+
+The stream fixture waits for the client to see the first event before sending
+the last one. This checks incremental delivery, not just SSE formatting after
+a buffered response. The probes use HTTP clients with the same base URL and
+auth shape, not Claude Code or OpenCode binaries. Full agent sessions, live
+federation, release images, and production TLS were not verified.
+
+### Reproduce the mock check
+
+Run only on an already permitted disposable Linux host with no live credentials
+in use for the check. It needs rootless Podman, `unshare`, `timeout`, `ip`, Git, Node and
+npm, and the usual Rust build tools. Fetch public build dependencies first;
+the actual check runs offline. From the repository root, with `AWF_CHECKOUT`
+set to an empty scratch path outside this repository:
+
+```sh
+git init "$AWF_CHECKOUT"
+git -C "$AWF_CHECKOUT" fetch --depth=1 https://github.com/github/gh-aw-firewall.git \
+    ceeeaf9d3457472021c36d234070b37d4a910d82
+git -C "$AWF_CHECKOUT" checkout --detach FETCH_HEAD
+npm --prefix "$AWF_CHECKOUT/containers/api-proxy" ci --ignore-scripts --omit=dev --no-audit --no-fund
+cargo fetch --locked
+just awf-spike "$AWF_CHECKOUT"
+```
+
+The fresh network namespace prevents accidental calls to live upstreams. The
+check supplies only synthetic process credentials and a dynamically bound
+loopback mock; it kills and reaps the sidecar between cases and removes its
+scratch logs on normal exit. The four-minute deadline covers the build and the
+probe; a PID namespace also tears down processes on timeout. This is traffic
+containment for the fixture, not isolation
+between an agent and production secrets. If the namespace cannot be created,
+leave the capabilities unverified on that host; don't run the check on its
+normal network. Ordinary workspace checks leave the spike off.
+
+### Contract for an externally managed service
+
+Start with a client contract, not a proxy implementation. This is a proposal,
+not a new configuration option:
+
+- The agent receives only configured, per-run provider base URLs and a public
+  placeholder where its SDK requires a key. Use the provider's normal model
+  routes and streaming. The service must not treat the placeholder as proof
+  of admission. No identity exchange, token refresh or control API is part of
+  the agent-facing contract.
+- A trusted owner off the agent machine provisions the endpoint and picks
+  the credential source: stored key, provider federation or external broker.
+  It limits admission to the assigned job and keeps the upstream route, control
+  plane and credentials outside the agent's reach. A loopback URL alone does
+  not do this; use a job-scoped transport or an isolated disposable job network
+  with no route to other runs' listeners.
+- The owner waits for usable credentials and the requested model path before
+  launch, failing closed if readiness is late or unknown. A bound listener or
+  health response is not proof of model access. AWF has health, validation
+  and discovery signals; the spike waited for model listing and verified a
+  stream, not a production readiness gate.
+- The owner enforces the run's request and spending limits on the service
+  path, obtains usage separately from agent output, and reports missing usage
+  explicitly rather than assuming zero. AWF has usage logs, rate limits and
+  credit-budget settings, but this check proves neither their accounting
+  semantics nor parity with `limits.max-requests`. Agent-side polling is not
+  a hard cap.
+- On success, failure or cancellation, the owner stops admission, reaps the
+  sidecar or revokes the run, and collects final usage before discarding its
+  state. Set an independent expiry so a lost owner cannot leave inference
+  open. Process exit in this check does not verify revocation or that expiry.
+
+Keep AWF a candidate for the service's forwarding component, outside the
+runner. Recommend reuse only after the externally managed service demonstrates
+this contract and the required client/provider combinations. The mock result
+does not justify starting a credentialed sidecar from `run` or trading away a
+runner refusal or cap.
+
+### Migrate the current Praxis backend without changing it
+
+Keep existing inputs, defaults and workflow jobs. Behind the current modes,
+move the Praxis protocol into an adapter, without changing registration proof,
+run-token handoff, usage polling, or retry and end-before-handback behavior.
+In particular, do not map current Praxis callers to `external`:
+that mode does not count requests or end a run.
+
+1. Keep [route defaults, registration headers, and usage schema](../crates/agentic-job/src/run/inference.rs#L47-L56)
+   in the Praxis adapter and retain its register, poll and end semantics.
+   Keep the separately registered workflow token and `plain`/`token-file`
+   behavior as they are. Cover the adapter with the existing mock broker tests.
+2. Share only client endpoint rendering across backends: today
+   [Claude Code](../crates/agentic-job/src/run/agent.rs#L658-L675) and
+   [OpenCode](../crates/agentic-job/src/run/agent.rs#L941) already take resolved
+   URLs; [Vibe](../crates/agentic-job/src/run/agent.rs#L630) derives a Praxis
+   path. Keep existing redaction and the compatibility fields in
+   [`summary.json`](../crates/agentic-job/src/run/summary.rs#L475-L486), which
+   the [audit reader](../crates/agentic-job/src/audit.rs#L144) consumes.
+3. Prove the external owner's isolation, readiness, metering, caps and
+   teardown on disposable mocks, then verify real client protocol behavior
+   and close the Vibe and Entra gaps before proposing new caller settings.
+
 ## What a broker provides
 
-The client speaks
+The current backend speaks
 [praxis-credential-broker](https://github.com/cgwalters-bot/praxis-credential-broker)'s
 run API.
 

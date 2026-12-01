@@ -132,6 +132,14 @@ world-write-test:
 test-binary:
     cargo test --locked -p agentic-job --test binary_sh
 
+# Opt-in AWF protocol spike. Use a disposable host with rootless Podman;
+# the fresh loopback-only namespace prevents accidental live upstream calls.
+# The PID namespace tears down descendants if the deadline kills its init.
+awf-spike checkout:
+    AWF_SPIKE_CHECKOUT="$1" ANTHROPIC_BASE_URL=http://127.0.0.1:10001 OPENAI_BASE_URL=http://127.0.0.1:10000/v1 \
+        timeout --kill-after=5s 4m podman unshare unshare --pid --fork --kill-child --net \
+        sh -ec 'ip link set lo up; exec cargo test --offline --locked -p agentic-job --test awf_spike -- --ignored --nocapture'
+
 # Disposable GitLab CE supplied by CI; no external forge access. Up to 25 minutes.
 test-gitlab:
     cargo build --locked -p safe-outputs --bin safe-outputs
