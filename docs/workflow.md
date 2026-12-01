@@ -2756,7 +2756,12 @@ that evidence. Leave all historical releases and Git tags intact.
 
 A version is released by hand: raise the
 workspace's version in `Cargo.toml` and its packages in `Cargo.lock`,
-merge, and run the `release`
+and with it the member crates that keep their own literal versions
+rather than inheriting the workspace's — `secure-host`, and the
+standalone-exported `safe-outputs`, whose separate manifests and
+`Cargo.lock` entries must reach the same version; the release
+workflow's read-only parity check refuses a tag any one of them misses.
+Merge, and run the `release`
 workflow on main with that version (`0.1.0`, no `v`). It refuses a run
 off main, a version that is not `MAJOR.MINOR.PATCH`, not the workspace's
 or not newer than every `v` tag (`just release-check`), and a run whose
@@ -2770,6 +2775,9 @@ entries or fragments. [CHANGELOG.md](../CHANGELOG.md) is only a pointer to
 releases and the history through v0.6.14; nothing updates it on a bump.
 The agent-board release train likewise bumps only the Cargo files and
 dispatches this workflow; it does not compose a separate release body.
+It must bump the two literal-version manifests above with the
+workspace's, or the release's parity check fails on the crate left
+behind.
 
 The concrete skew failure is an older image's `agentic-job` on the agent's
 PATH refusing configuration written by the newer policy. The optional
