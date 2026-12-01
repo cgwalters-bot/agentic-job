@@ -835,6 +835,9 @@ mod tests {
             "[inference]\nprovider = \"mistral\"",
             "[limits]\ntimeout = 5",
             "[limits]\nmax-requests = -1",
+            // Declared reads (`crate::reads`) are offline only: no run
+            // enforces them yet, so a run's file must not accept them.
+            "[[reads]]\ntarget = \"forge\"\ncapabilities = [\"repository\"]",
         ];
         for text in cases {
             assert!(Config::parse(text).is_err(), "{text:?} parsed");

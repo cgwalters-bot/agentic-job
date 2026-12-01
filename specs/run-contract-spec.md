@@ -687,6 +687,16 @@ example-compose.yml's `permissions` block is tested (section 4).
 
 These limitations are not additional guarantees:
 
+- Reads of other systems are proposed, not built: a trusted `[[reads]]`
+  declaration, public-only by default with exact private resources as an
+  opt-in within the caller's read bounds, read capabilities only, and a
+  delivered token only for a grant the target itself shows to match the
+  plan ([declared reads](../docs/workflow.md#declared-reads-proposed)).
+  Its resolver and grant comparison are tested offline in
+  [reads.rs](../crates/agentic-job/src/reads.rs); a run's configuration
+  refuses the declaration, and RC-014's token is still not limited to
+  public content.
+
 - Project-update payload checking restricts exact projects and fields,
   explicit repository and issue-only numeric content, and string/number field
   values in [check/mod.rs](../crates/safe-outputs/src/check/mod.rs), `redirections_to`.

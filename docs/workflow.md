@@ -1566,6 +1566,53 @@ refused at the proxy whatever the token. CI's `e2e-full` proves both:
 its scripted agent reads its repository with `gh api` and asks for its
 comment only after GitHub refused it a GraphQL comment.
 
+### Declared reads (proposed)
+
+What runs today is the section above: one read-only job token for the
+calling repository, on by default, off with `github-reads: false`, the
+same in a [session](../specs/session.md#tokens-in-reach). That token is
+not limited to public content, and nothing reaches another system. What
+follows is the contract proposed for reads elsewhere; only its offline
+validator exists, and a run's configuration refuses `[[reads]]`, since
+no run would enforce it yet.
+
+A job's trusted TOML declares every system it reads, with no secret, scope
+string or URL in it:
+
+```toml
+[[reads]]
+target = "forge"              # a target the caller's read bounds register
+capabilities = ["repository", "issues"]
+
+[[reads]]
+target = "other-forge"
+private = ["example-org/example"]   # exact owner/name, lowercase
+capabilities = ["repository"]
+```
+
+Without `private`, a job reads only public content at a target,
+authenticated so that reads are not held to anonymous rate limits. Naming private resources
+is the opt-in, and each must be one the caller's read bounds list for that
+target, exactly; patterns are refused. The bounds register each target
+with its provider (`forgejo` or `github`) and host. Capabilities are typed
+reads (`repository`, `issues`); a raw provider scope, a write scope or an
+unknown target refuses the declaration.
+
+Resolving the declaration against the bounds alone gives a plan. A token
+for a target would be delivered only when grant evidence, read by trusted
+code from the target's own host and never taken from the agent, shows a
+grant for exactly the plan's targets, capabilities and private resources,
+expiring within six hours. The evidence must say the grant reaches public
+content only, or only the named resources: neither provider limits a token
+that way unless asked to, so a grant that reaches all its account can read
+is refused, as is one with a write or mixed scope, another resource set,
+no or a past expiry, or another source. The source is what the evidence
+says; that trusted code read it from the target is for the delivering step
+to guarantee. `crates/agentic-job/src/reads.rs` implements both steps for
+policy and check to share. The `github-reads` opt-out, session parity and the
+rule that only `apply` writes stay as they are: a declared read never
+carries a write.
+
 ### Caller-configured role credentials
 
 `agentic-job.yml`, `policy.yml` and `apply.yml` accept `role-bindings` (empty by

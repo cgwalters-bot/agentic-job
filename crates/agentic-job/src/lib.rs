@@ -24,6 +24,7 @@ pub use ::secure_host::files;
 pub mod handback;
 pub mod policy;
 mod read_only;
+pub mod reads;
 pub mod redact;
 pub mod review;
 pub mod run;
