@@ -210,6 +210,9 @@ pub struct Agent {
     /// An entry of the session's registry: `claude`, `opencode` or `fake`.
     pub name: String,
     pub model: Option<String>,
+    /// Refuse adapter defaults. For Claude, opt into importing a native
+    /// model when there is no explicit override.
+    pub require_model: bool,
     /// The model the session switches the agent to when the provider
     /// stays overloaded past its waits (#1860), such as `opus` for a run
     /// of `fable`: only for Claude Code (and the fake agent), whose model
@@ -243,6 +246,7 @@ impl Default for Agent {
         Self {
             name: String::new(),
             model: None,
+            require_model: false,
             fallback_model: None,
             config_repo: None,
             config_ref: None,

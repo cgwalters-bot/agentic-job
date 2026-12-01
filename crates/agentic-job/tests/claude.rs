@@ -1,7 +1,6 @@
 //! Opt-in, credentialless adapter evidence on a hosted runner: the real
-//! pinned Claude Code ACP adapter, driven by the session as a run drives
-//! it, against a loopback stub of the Messages API. No forge writes, no
-//! model key and no setup.
+//! pinned Claude Code ACP adapter, driven by `agentic-job run` against a
+//! loopback stub of the Messages API. No forge writes or model key.
 //!
 //! It holds the agent to its native file tools (#853): a run whose agent
 //! edited every file with `python3` heredocs raised the question whether
@@ -13,14 +12,17 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agentic_job::run::agent;
+use agentic_job::config::Config;
+use agentic_job::run::{agent, inference::Endpoint};
 use agentic_job::session::digest::Digest;
-use agentic_job::session::{self, Clients, Launch, Limits, Options, Policy, Record};
+use agentic_job::session::{self, Record};
 use serde_json::{Value, json};
 
 const PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
@@ -30,6 +32,192 @@ const STUB_KEY: &str = "test-key-not-secret";
 const MAX_BODY: usize = 8 << 20;
 /// Claude Code's own file tools, which it must offer the model.
 const FILE_TOOLS: &[&str] = &["Read", "Edit", "Write"];
+const MODEL: &str = "claude-haiku-4-5-20251001";
+
+fn checked(command: &mut Command) -> Output {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{command:?}: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn run_claude(root: &Path, package: &Path, home: &Path, url: &str) {
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join("native/.claude")).unwrap();
+    std::fs::write(repo.join("native/CLAUDE.md"), "Keep the result short.\n").unwrap();
+    std::fs::write(repo.join("native/.claude/settings.json"), json!({
+        "model": MODEL,
+        "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1", "ANTHROPIC_DEFAULT_HAIKU_MODEL": "not-imported"},
+        "permissions": {"deny": ["Write"]},
+    }).to_string()).unwrap();
+    let git = |args: &[&str]| checked(Command::new("git").current_dir(&repo).args(args));
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "Fixture",
+    ]);
+
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    symlink(package.join("dist/index.js"), bin.join("claude-entry")).unwrap();
+    let adapter = bin.join("claude-agent-acp");
+    std::fs::write(
+        &adapter,
+        "#!/bin/sh\nexec node \"$(dirname \"$0\")/claude-entry\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let repo_url = format!("file://{}", repo.display());
+    let path = format!("{}:/usr/bin:/host-bin:/bin", bin.display());
+    let token = root.join("token");
+    let token = token.to_str().unwrap();
+    let config = format!(
+        "[agent]\nname = 'claude'\nconfig-repo = {repo_url:?}\nconfig-path = 'native'\nrequire-model = true\n\
+         [host]\nenv = {{ PATH = {path:?} }}\n[limits]\ntimeout-minutes = 2\nuncapped = true\n\
+         [egress]\nproxy = false\n[inference]\nurl = {url:?}\nanthropic-url = {url:?}\nregister = 'token-file'\ntoken-file = {token:?}\n"
+    );
+    let endpoint = Endpoint::from_config(&Config::parse(&config).unwrap().inference)
+        .unwrap()
+        .unwrap();
+    let (managed, settings) =
+        agent::managed_settings(agent::Kind::Claude, Some(&endpoint)).unwrap();
+    for (name, contents) in [
+        ("config.toml", config),
+        ("meta.json", json!({"run_id": "1"}).to_string()),
+        (
+            "policy.json",
+            json!({"repo": "example-org/repo", "clone_url": repo_url,
+            "base": "main", "kind": "analysis", "safe_outputs": {}, "max_outputs": 1})
+            .to_string(),
+        ),
+        ("task.txt", "Write the requested file and stop.\n".into()),
+        ("token", STUB_KEY.into()),
+        ("managed-settings.json", settings),
+    ] {
+        std::fs::write(root.join(name), contents).unwrap();
+    }
+    // The fixture owns the private filesystem as namespace root, not host
+    // root. Copy getent into that filesystem: run checks its ownership.
+    let node = checked(Command::new("node").args(["-p", "process.execPath"]));
+    let node = std::str::from_utf8(&node.stdout).unwrap().trim();
+    let mut sandbox = Command::new("bwrap");
+    sandbox
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::from(std::fs::File::open("/usr/bin/getent").unwrap()))
+        .args([
+            "--unshare-user",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--die-with-parent",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+        ]);
+    let modules = package.ancestors().nth(2).unwrap().to_str().unwrap();
+    for (from, to) in [
+        ("/usr/lib", "/usr/lib"),
+        ("/usr/lib64", "/usr/lib64"),
+        ("/usr/bin", "/host-bin"),
+        ("/etc/passwd", "/etc/passwd"),
+        (node, "/usr/bin/node"),
+        (env!("CARGO_BIN_EXE_agentic-job"), "/agentic-job"),
+        (modules, modules),
+        (
+            root.join("managed-settings.json").to_str().unwrap(),
+            managed,
+        ),
+    ] {
+        sandbox.args(["--ro-bind", from, to]);
+    }
+    let output = sandbox
+        .args([
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--symlink",
+            "/host-bin/sh",
+            "/usr/bin/sh",
+            "--symlink",
+            "/host-bin/bash",
+            "/usr/bin/bash",
+            "--symlink",
+            "/host-bin/env",
+            "/usr/bin/env",
+            "--perms",
+            "0755",
+            "--file",
+            "0",
+            "/usr/bin/getent",
+            "--bind",
+        ])
+        .arg(root)
+        .arg(root)
+        .arg("--chdir")
+        .arg(root)
+        .args([
+            "--",
+            "/agentic-job",
+            "run",
+            "--config",
+            "config.toml",
+            "--allow-writable-config",
+            "--policy",
+            "policy.json",
+            "--meta",
+            "meta.json",
+            "--task",
+            "task.txt",
+            "--out",
+            "out",
+            "--runner-home",
+        ])
+        .arg(home)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        transcript(root, session::STDERR_LOG).unwrap_or_default()
+    );
+}
+
+fn transcript(root: &Path, name: &str) -> std::io::Result<String> {
+    let file = std::fs::File::open(root.join("out/transcript.tar.zst"))?;
+    let mut archive = tar::Archive::new(zstd::Decoder::new(file)?);
+    let mut text = String::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.path()?.ends_with(name) {
+            entry.read_to_string(&mut text)?;
+            break;
+        }
+    }
+    Ok(text)
+}
 
 #[test]
 fn pinned_claude_acp_offers_file_tools() {
@@ -52,18 +240,10 @@ fn pinned_claude_acp_offers_file_tools() {
         serde_json::from_str(&std::fs::read_to_string(package.join("package.json")).unwrap())
             .unwrap();
     assert_eq!(manifest["version"], pinned, "{}", package.display());
-    // Managed settings win over the environment given here: they would
-    // send the stub's requests elsewhere.
-    assert!(
-        !Path::new(agent::MANAGED_SETTINGS_FILE).exists(),
-        "{} would override the stub's address",
-        agent::MANAGED_SETTINGS_FILE
-    );
-
     let root = tempfile::tempdir().unwrap();
-    let home = root.path().join("home");
+    let root = root.path();
+    let home = root.join("home");
     let work = home.join("work/repo");
-    std::fs::create_dir_all(&work).unwrap();
     let target = work.join("result.txt");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -93,65 +273,21 @@ fn pinned_claude_acp_offers_file_tools() {
         })
     };
 
-    let mut spec = session::agents::builtin("claude").unwrap();
-    spec.command = vec![
-        "node".into(),
-        package.join("dist/index.js").to_str().unwrap().into(),
-    ];
-    for (name, value) in [
-        ("HOME", home.to_str().unwrap()),
-        ("ANTHROPIC_BASE_URL", url.as_str()),
-        ("ANTHROPIC_AUTH_TOKEN", STUB_KEY),
-    ]
-    .into_iter()
-    .chain(agent::CLAUDE_QUIET.iter().copied())
-    // Pinned empty, as a run's managed settings do.
-    .chain(agent::PROVIDER_SWITCHES.iter().map(|name| (*name, "")))
-    {
-        spec.env.insert(name.into(), value.into());
-    }
-    let out = root.path().join("out");
-    let result = tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(session::run(Options {
-            name: "claude".into(),
-            agent: spec,
-            model: None,
-            fallback_model: None,
-            config_options: Vec::new(),
-            cwd: work.clone(),
-            prompt: "Write the requested file and stop.".into(),
-            wait_for_client: false,
-            out: out.clone(),
-            permissions: Policy::for_task(&home).unwrap(),
-            limits: Limits {
-                timeout_s: 120,
-                budget_aic: None,
-                max_requests: None,
-                max_tasks: Some(0),
-                max_repeats: None,
-                ..Limits::default()
-            },
-            requests: None,
-            rate_limit: None,
-            launch: Launch::Direct,
-            clients: Clients::none(),
-            bridge: None,
-            log: Box::new(std::io::sink()),
-            output: None,
-            restate: None,
-            mcp_servers: Vec::new(),
-            watch: None,
-            nudges: false,
-        }))
-        .unwrap();
+    run_claude(root, &package, &home, &url);
     stop.store(true, Ordering::SeqCst);
     server.join().unwrap();
-    let stderr = std::fs::read_to_string(out.join(session::STDERR_LOG)).unwrap_or_default();
-    assert_eq!(result.result.exit().code(), 0, "{result:?}: {stderr}");
 
-    let first = stub.first.lock().unwrap().take();
-    let first = first.unwrap_or_else(|| panic!("no request offered tools: {stderr}"));
+    let first = stub
+        .first
+        .lock()
+        .unwrap()
+        .take()
+        .expect("request with tools");
+    assert_eq!(first["model"], MODEL);
+    let settings: Value =
+        serde_json::from_slice(&std::fs::read(home.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(settings, agent::claude_user_settings());
     let offered: Vec<&str> = first["tools"]
         .as_array()
         .unwrap()
@@ -174,9 +310,8 @@ fn pinned_claude_acp_offers_file_tools() {
         std::fs::read_to_string(&target).unwrap(),
         "adapter control\n"
     );
-    let transcript = std::fs::read_to_string(out.join(session::ACP_LOG)).unwrap();
     let mut digest = Digest::new();
-    for line in transcript.lines() {
+    for line in transcript(root, session::ACP_LOG).unwrap().lines() {
         let record: Record = serde_json::from_str(line).unwrap();
         if let Some(msg) = &record.msg {
             digest.feed(record.ts, record.dir, msg);

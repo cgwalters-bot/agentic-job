@@ -27,6 +27,7 @@ use crate::session::{Outcome, Record, RunResult, STALLED};
 pub const SCHEMA: &str = "agent-run-summary/v1";
 pub const SUMMARY_FILE: &str = "summary.json";
 pub const MARKDOWN_FILE: &str = "summary.md";
+pub(super) const MODEL_DEPRECATION: &str = "model_deprecation";
 /// `tokens_source`: counted by the inference proxy, which saw every
 /// request, or reported by the agent itself, which is only its word.
 const TOKENS_PRAXIS: &str = "praxis";
@@ -749,6 +750,9 @@ pub fn markdown(s: &Value) -> String {
     ];
     if s["host_isolation"] == "external" {
         out.insert(2, isolation_notice(s).to_owned());
+    }
+    if let Some(notice) = s[MODEL_DEPRECATION].as_str() {
+        out.splice(2..2, [notice.to_owned(), String::new()]);
     }
     if let Some(models) = s["cost"]["estimated_models"]
         .as_object()

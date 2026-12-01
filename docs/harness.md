@@ -80,16 +80,27 @@ For contributor information, see [Adding an agent](layout.md#adding-an-agent).
 
 | Optional `[agent]` setting | Effect |
 | --- | --- |
-| `config-repo`, `config-ref`, `config-path` | OpenCode, Claude Code and Vibe only. Load supported files from a trusted public repository URL. The ref defaults to the repository's default branch and the path to its root. Claude Code takes `CLAUDE.md`, not native settings files; Vibe imports only the settings below. |
+| `config-repo`, `config-ref`, `config-path` | OpenCode, Claude Code and Vibe only. Load supported files from a trusted public repository URL. The ref defaults to the repository's default branch and the path to its root. |
+| `require-model` | Refuse to leave model selection to the adapter's default. For Claude, also opt into reading the repository's native settings when there is no override. Policy sets this for exact-head dispatched reviews. |
 | `[agent.context-windows]` | For Vibe models defined by the run, map model names to context windows in tokens. The default is 32,768; the maximum is 1,048,576. Match the window your provider actually serves. Models imported from a config repository declare their own. |
 | `fallback-model` | Claude Code and `fake` only. After retries for sustained provider overload, try one alternative model in the same session. The model must be available through the same provider. |
 | `skills`, `subagents` | Configure [skills or named worker subagents](skills.md). |
 
-Existing job-level `agent.model` and reusable-workflow `with.model` settings
-still work and take precedence over native model selection. Without a
-configuration repository, OpenCode and Vibe still require a job-level model.
-Some workflow entry points still require a model even with a configuration
-repository; see [workflow configuration and model names](workflow.md#agent-configuration-repositories-and-model-names).
+Job-level `[agent] model` and reusable-workflow `with.model` are deprecated.
+They still override native model selection and emit a notice in the log and run
+summary. To migrate, set the model under `config-path` in the trusted
+configuration repository and remove the override from both the run TOML and
+any workflow input that supplies it:
+
+| Adapter | Native setting |
+| --- | --- |
+| OpenCode | `model` in `opencode.json`, using `provider/model` as above. |
+| Claude Code | Set `[agent] require-model = true` and put `model` in `.claude/settings.json`, for example `{"model": "sonnet"}`. Only `model` is imported; other settings are ignored. `CLAUDE.md` alongside `.claude/` is optional for native routing. Without opt-in and without an override, Claude keeps its default model and ignores the repository's settings file. |
+| Vibe | `active_model` in `config.toml`, selecting a `[[models]]` entry as below. |
+
+Without a configuration repository, OpenCode and Vibe still require a
+job-level model. See [workflow configuration and model names](workflow.md#agent-configuration-repositories-and-model-names)
+for how to remove workflow overrides.
 
 For Vibe, the configuration repository's `config.toml` can supply up to 32
 `[[models]]` using `provider = "mistral"` or `"llamacpp"`. Each entry needs

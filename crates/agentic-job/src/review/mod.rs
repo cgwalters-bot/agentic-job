@@ -652,12 +652,13 @@ impl Dispatch {
                 SHA.is_match(head),
                 "Dispatched review head must be a full 40-hex commit SHA"
             );
-            // The pool's agent and model, which the workflow looked up in the
+            // The pool's agent and model source, which the workflow looked up in the
             // caller's configuration: empty where it has no such pool. The
             // dispatcher names a pool, never a model or an endpoint.
             ensure!(
-                REVIEW_AGENTS.contains(&env("AGENT").as_str()) && !env("MODEL").is_empty(),
-                "Dispatched review pool is unknown: the caller's pool configuration (review.yml's REVIEW_POOLS) must map it to a supported agent and a model"
+                REVIEW_AGENTS.contains(&env("AGENT").as_str())
+                    && (!env("MODEL").trim().is_empty() || !env("CONFIG_REPO").trim().is_empty()),
+                "Dispatched review pool is unknown: the caller's pool configuration (review.yml's REVIEW_POOLS) must map it to a supported agent with a model or a configuration repository"
             );
         }
         let classifier = classifier::enabled(&env)?;
@@ -1111,6 +1112,11 @@ mod tests {
     fn a_requested_head_needs_an_exact_sha_and_a_known_pool() {
         let original = requested();
         assert_eq!(request(&original).unwrap().head, Some("a".repeat(40)));
+        let native = merged(
+            &original,
+            &json!({"AGENT":"claude", "MODEL":"", "CONFIG_REPO":"example-org/agent-config"}),
+        );
+        assert_eq!(request(&native).unwrap().head, Some("a".repeat(40)));
         // The verdict alone, too.
         let verdict = merged(
             &original,

@@ -27,7 +27,7 @@ const FAKE: &str = "fake";
 
 const GITHUB_OIDC: &str = "github-oidc";
 
-/// What a real agent needs of the repository's variables.
+/// Repository variables a real agent may need.
 const AGENT_VARIABLES: &[&str] = &[
     "AGENT_MODEL",
     "AGENT_RUNNER",
@@ -262,12 +262,21 @@ pub fn target(
         );
     }
     let mut missing: Vec<&str> = if real {
+        let native_config = !env("AGENT_CONFIG_REPO").trim().is_empty();
+        let model = env("AGENT_MODEL");
+        // Claude's workflow forwards the configuration repository only
+        // when this override is unset, not when it contains whitespace.
+        ensure!(
+            !native_config || agent != "claude" || model.is_empty() || !model.trim().is_empty(),
+            "Unset AGENT_MODEL rather than setting it to whitespace to use AGENT_CONFIG_REPO with Claude"
+        );
         AGENT_VARIABLES
             .iter()
             .copied()
             .filter(|key| env(key).trim().is_empty())
             // A named runner stands for AGENT_RUNNER.
             .filter(|key| runner.is_empty() || *key != "AGENT_RUNNER")
+            .filter(|key| !native_config || *key != "AGENT_MODEL")
             .collect()
     } else {
         Vec::new()
@@ -515,6 +524,20 @@ mod tests {
     type Refusal<'a> = (String, Vec<(&'a str, &'a str)>, Value, &'a str);
 
     #[test]
+    fn real_adapters_can_dispatch_without_a_model_override_with_native_config() {
+        for agent in ["opencode", "claude", "vibe"] {
+            let mut set = READY.to_vec();
+            set.extend([
+                ("AGENT", agent),
+                ("AGENT_MODEL", ""),
+                ("AGENT_CONFIG_REPO", "example-org/agent-config"),
+            ]);
+            let (got, _) = dispatch(&set, Ok(issue()));
+            assert_eq!(got.unwrap().agent, agent);
+        }
+    }
+
+    #[test]
     fn refusals() {
         let ready = |more: &[(&'static str, &'static str)]| -> Vec<(&'static str, &'static str)> {
             READY.iter().chain(more).copied().collect()
@@ -522,6 +545,16 @@ mod tests {
         let apply = [(APPLY_ENVIRONMENT, "agent-apply")];
         let long = "x".repeat(MAX_TASK);
         let mut cases: Vec<Refusal> = vec![
+            (
+                "Claude model with only whitespace and a configuration repository".into(),
+                ready(&[
+                    ("AGENT", "claude"),
+                    ("AGENT_MODEL", " \t "),
+                    ("AGENT_CONFIG_REPO", "owner/config"),
+                ]),
+                issue(),
+                "Unset AGENT_MODEL rather than setting it to whitespace",
+            ),
             (
                 "off the default branch".into(),
                 vec![("GITHUB_REF", "refs/heads/untrusted")],

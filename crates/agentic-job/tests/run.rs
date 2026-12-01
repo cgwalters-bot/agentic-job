@@ -560,6 +560,102 @@ fn plain(proxy: &Proxy) -> String {
     )
 }
 
+#[test]
+fn job_model_deprecation_is_recorded_once() {
+    for model in ["", "model = 'legacy'\n"] {
+        let proxy = Proxy::start();
+        proxy.admit_unproven();
+        let job = Job::new(if model.is_empty() {
+            "native-model"
+        } else {
+            "legacy-model"
+        });
+        job.own_repository();
+        let config = own_config(&plain(&proxy)).replace("[agent]\n", &format!("[agent]\n{model}"));
+        let got = job.own_run(&config);
+        assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
+        let summary = job.json("out/run/summary.json");
+        let notice = "`agent.model` / `with.model` is deprecated";
+        let count = usize::from(!model.is_empty());
+        assert_eq!(got.stderr.matches(notice).count(), count);
+        assert_eq!(
+            job.text("out/run/summary.md").matches(notice).count(),
+            count
+        );
+        assert_eq!(
+            summary["model_deprecation"]
+                .as_str()
+                .is_some_and(|s| s.starts_with(notice)),
+            count == 1
+        );
+    }
+}
+
+#[test]
+fn claude_legacy_instructions_ignore_native_settings() {
+    let instructions = "Use the caller's instructions.\n";
+    for (case, require_model) in [("default", false), ("required", true)] {
+        let proxy = Proxy::start();
+        proxy.admit_unproven();
+        let job = Job::new(&format!("claude-{case}"));
+        job.own_repository();
+        std::fs::create_dir(job.path("repo/.claude")).unwrap();
+        job.write("repo/CLAUDE.md", instructions);
+        job.write("repo/.claude/settings.json", r#"{"model": "#);
+        assert!(
+            Command::new("git")
+                .current_dir(job.path("repo"))
+                .args(["add", "."])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .current_dir(job.path("repo"))
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-qm",
+                    "Claude configuration"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let config = own_config(&plain(&proxy)).replace(
+            "name = \"fake\"",
+            &format!(
+                "name = 'claude'\nrequire-model = {require_model}\nconfig-repo = 'file://{}'",
+                job.path("repo").display()
+            ),
+        );
+        let got = job.own_run(&config);
+        let installed = job.path(&format!(
+            "{HOME_DIR}/{}",
+            agentic_job::run::agent::CLAUDE_INSTRUCTIONS_FILE
+        ));
+        if require_model {
+            assert_eq!(got.code, Some(EXIT_NOT_STARTED), "{}", got.all());
+            assert!(
+                got.stderr.contains(".claude/settings.json"),
+                "{}",
+                got.all()
+            );
+            assert!(!installed.exists());
+        } else {
+            // No managed host or adapter is needed to observe the import.
+            assert_eq!(
+                std::fs::read_to_string(installed).unwrap_or_else(|e| panic!("{e}: {}", got.all())),
+                instructions
+            );
+        }
+    }
+}
+
 fn contains(haystack: &[u8], needle: &str) -> bool {
     haystack
         .windows(needle.len())

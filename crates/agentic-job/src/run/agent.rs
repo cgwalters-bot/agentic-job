@@ -320,6 +320,21 @@ impl Kind {
             Self::Fake => &[],
         }
     }
+
+    pub fn model_deprecation(self) -> String {
+        let setting = match self {
+            Self::Claude => "`model` in `.claude/settings.json`",
+            Self::Opencode => "`model` in `opencode.json`",
+            Self::Vibe => "`active_model` in `config.toml`",
+            Self::Fake => return "`agent.model` / `with.model` is deprecated and unused by `fake`; remove it.".to_owned(),
+        };
+        format!(
+            "`agent.model` / `with.model` is deprecated. Remove it after setting {setting} \
+             in a trusted configuration repository selected by `config-repo`, `config-ref`, \
+             and `config-path` (workflow inputs `agent-config-repo`, `agent-config-ref`, \
+             and `agent-config-path`)."
+        )
+    }
 }
 
 /// One file of the sandbox user's, under its home.
@@ -347,7 +362,7 @@ pub struct Configuration {
 /// What a configuration repository gave.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Source {
-    /// Claude Code's instructions, or opencode's or Vibe's configuration.
+    /// The adapter's native configuration file.
     pub main: Option<String>,
     pub instructions: Option<String>,
     pub profile: Option<String>,
@@ -738,7 +753,10 @@ pub fn claude_user_settings() -> Value {
 
 /// Claude Code's configuration for the run.
 pub fn claude(endpoint: &Endpoint, token: &Token, source: &Source) -> Configuration {
-    let instructions = source.main.as_deref().unwrap_or(CLAUDE_INSTRUCTIONS);
+    let instructions = source
+        .instructions
+        .as_deref()
+        .unwrap_or(CLAUDE_INSTRUCTIONS);
     Configuration {
         files: vec![
             HomeFile {
@@ -1139,10 +1157,25 @@ pub fn fetch_source(sandbox: &Sandbox, agent: &config::Agent, kind: Kind) -> Res
         })
     };
     let source = match kind {
-        Kind::Claude => Source {
-            main: need(SOURCE_CLAUDE_INSTRUCTIONS)?,
-            ..Source::default()
-        },
+        Kind::Claude => {
+            // Absence of an override used to mean Claude's default model.
+            // Only a caller requiring model selection opts into this file.
+            let main = if agent.require_model && agent.model.is_none() {
+                read(CLAUDE_SETTINGS_FILE)?
+            } else {
+                None
+            };
+            let instructions = if main.is_some() || agent.require_model {
+                read(SOURCE_CLAUDE_INSTRUCTIONS)?
+            } else {
+                need(SOURCE_CLAUDE_INSTRUCTIONS)?
+            };
+            Source {
+                main,
+                instructions,
+                ..Source::default()
+            }
+        }
         Kind::Vibe => Source {
             main: need(SOURCE_VIBE_CONFIG)?,
             ..Source::default()
@@ -1275,8 +1308,24 @@ pub fn generate(
     Ok(match kind {
         Kind::Claude => {
             let (endpoint, token) = inference()?;
+            // Import only the model, rather than letting a settings file
+            // replace the runner's inference environment or permission settings.
+            let model = match (model, &source.main) {
+                (Some(model), _) => Some(model.to_owned()),
+                (None, Some(settings)) => {
+                    let mut settings = jsonc_object(CLAUDE_SETTINGS_FILE, settings)?;
+                    match settings.remove("model") {
+                        None => None,
+                        Some(Value::String(model)) if !model.trim().is_empty() => Some(model),
+                        Some(_) => bail!(
+                            "the configuration repository's {CLAUDE_SETTINGS_FILE}: model must be a nonempty string"
+                        ),
+                    }
+                }
+                (None, None) => None,
+            };
             Configuration {
-                model: model.map(str::to_owned),
+                model,
                 ..claude(endpoint, token, source)
             }
         }
@@ -1290,6 +1339,36 @@ pub fn generate(
         }
         Kind::Fake => Configuration::default(),
     })
+}
+
+/// Require a selected model rather than leaving the choice to the adapter.
+pub fn require_model(kind: Kind, configuration: &mut Configuration, source: &Source) -> Result<()> {
+    if kind == Kind::Opencode && configuration.model.is_none() {
+        // The runner profile overlays the main file; a missing key inherits
+        // the main file's value, but an empty override must not count.
+        let model = |file, text: Option<&str>| -> Result<Option<Value>> {
+            text.map(|text| Ok(jsonc_object(file, text)?.remove("model")))
+                .transpose()
+                .map(Option::flatten)
+        };
+        // Hand the native selection to the session so it checks the adapter
+        // selected it, just as it checks a workflow override.
+        configuration.model = model(SOURCE_OPENCODE_PROFILE, source.profile.as_deref())?
+            .or(model(SOURCE_OPENCODE_CONFIG, source.main.as_deref())?)
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    let selected = configuration
+        .model
+        .as_deref()
+        .is_some_and(|model| !model.trim().is_empty());
+    ensure!(
+        selected,
+        "no model selected for {}: set a model in the agent's native configuration and check the configuration directory, or set a model override",
+        kind.as_str()
+    );
+    Ok(())
 }
 
 /// The configuration of the run's child agent: Vibe, as the main agent
@@ -1627,6 +1706,154 @@ mod tests {
         }
     }
 
+    #[test]
+    fn configuration_repository_selects_each_native_model() {
+        const CHILD: &str = "AGENTIC_JOB_TEST_NATIVE_MODEL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "configuration_repository_selects_each_native_model",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let sandbox = Sandbox::own(&config::Config::default(), &home).unwrap();
+        let repo = dir.path().join("repo");
+        let config_dir = repo.join("native");
+        std::fs::create_dir_all(config_dir.join(".claude")).unwrap();
+        let open = opencode_source(r#", "model": "praxis/m""#);
+        for (file, content) in [
+            (
+                SOURCE_CLAUDE_INSTRUCTIONS,
+                "Use the caller's instructions.\n",
+            ),
+            (SOURCE_OPENCODE_CONFIG, open.main.as_deref().unwrap()),
+            (SOURCE_VIBE_CONFIG, VIBE_SOURCE),
+            (
+                CLAUDE_SETTINGS_FILE,
+                r#"{"model":"sonnet","env":{"UNUSED":"not imported"}}"#,
+            ),
+        ] {
+            std::fs::write(config_dir.join(file), content).unwrap();
+        }
+        let url = "https://example.invalid/config";
+        std::fs::write(
+            home.join(".gitconfig"),
+            format!("[url \"file://{}\"]\ninsteadOf = {url}\n", repo.display()),
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "native"],
+            vec!["add", "."],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "Native settings",
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let agent = config::Agent {
+            config_repo: Some(url.into()),
+            config_ref: Some("native".into()),
+            config_path: Some("native".into()),
+            require_model: true,
+            ..Default::default()
+        };
+        let endpoint = endpoint(Mode::Plain);
+        for (kind, native, override_model) in [
+            (Kind::Claude, "sonnet", "opus"),
+            (Kind::Opencode, "praxis/m", "praxis/other"),
+            (Kind::Vibe, "glm", "other"),
+        ] {
+            let source = fetch_source(&sandbox, &agent, kind).unwrap();
+            for (model, expected) in [(None, native), (Some(override_model), override_model)] {
+                let mut got =
+                    generate(kind, Some(&endpoint), Some(&token()), model, &source, &NONE).unwrap();
+                if kind == Kind::Opencode && model.is_none() {
+                    assert!(got.model.is_none());
+                    assert_eq!(json_file(&got, OPENCODE_CONFIG_FILE)["model"], expected);
+                }
+                require_model(kind, &mut got, &source).unwrap();
+                assert_eq!(got.model.as_deref(), Some(expected), "{kind:?}");
+                if kind == Kind::Claude {
+                    assert_eq!(
+                        json_file(&got, CLAUDE_SETTINGS_FILE),
+                        claude_user_settings()
+                    );
+                }
+            }
+        }
+        let settings = config_dir.join(CLAUDE_SETTINGS_FILE);
+        std::fs::remove_file(&settings).unwrap();
+        std::os::unix::fs::symlink("absent.json", &settings).unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-qam",
+                    "Dangling settings link"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let legacy = config::Agent {
+            model: Some("opus".into()),
+            ..agent
+        };
+        let source = fetch_source(&sandbox, &legacy, Kind::Claude).unwrap();
+        assert!(source.main.is_none());
+        assert_eq!(
+            source.instructions.as_deref(),
+            Some("Use the caller's instructions.\n")
+        );
+    }
+
+    #[test]
+    fn pools_without_a_selected_model_refuse_adapter_defaults() {
+        let endpoint = endpoint(Mode::Plain);
+        for (kind, source) in [
+            (Kind::Claude, Source::default()),
+            (
+                Kind::Claude,
+                Source {
+                    main: Some("{}".into()),
+                    ..Source::default()
+                },
+            ),
+            (Kind::Opencode, opencode_source("")),
+        ] {
+            let mut configuration =
+                generate(kind, Some(&endpoint), Some(&token()), None, &source, &NONE).unwrap();
+            let err = require_model(kind, &mut configuration, &source).unwrap_err();
+            assert!(err.to_string().contains("no model selected"), "{err:#}");
+        }
+    }
+
     /// Parses CONFIGURATION's managed settings, which `run` checks,
     /// asserting they equal those `sandbox setup` writes for CONFIGURED,
     /// and that its user settings turn off Claude Code's own attribution.
@@ -1695,7 +1922,7 @@ mod tests {
             path: "/run/token".into(),
         };
         let source = Source {
-            main: Some("Be brief.\n".into()),
+            instructions: Some("Be brief.\n".into()),
             ..Source::default()
         };
         let configured = endpoint(mode);

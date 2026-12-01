@@ -76,7 +76,7 @@ with `workflow_call`. Each input's `description:` field and
 | --- | --- |
 | The run | `id`, `task`, `task-artifact`, `repo`, `base`, `kind`, `outputs`, `max-outputs`, `allow`, `config`, `context`, `push-item`, `proposals-artifact`, `bind-continuation` |
 | Reviews and events | `review`, `advisory`, `review-task`, `review-item`, `review-shared-task`, `review-head`, `event` |
-| The agent | `agent`, `model`, `agent-config-repo`, `agent-config-ref`, `agent-config-path`, `agent-skills`, `agent-user`, `github-reads`, `runner-gate`, `packages`, `npm`, `setup`, `egress-write-policy`, `session`, `idle-minutes` |
+| The agent | `agent`, `model`, `agent-require-model`, `agent-config-repo`, `agent-config-ref`, `agent-config-path`, `agent-skills`, `agent-user`, `github-reads`, `runner-gate`, `packages`, `npm`, `setup`, `egress-write-policy`, `session`, `idle-minutes` |
 | Runners and the binary | `runner`, `agent-runner`, `build-binary` |
 | Inference | `inference-url`, `inference-register` (`github-oidc`, `plain` or `token-file`), `inference-audience`, `inference-token-file` |
 | Limits | `timeout`, `job-timeout-minutes`, `max-requests`, `max-tasks`, `budget-usd` |
@@ -86,6 +86,11 @@ with `workflow_call`. Each input's `description:` field and
 ([removed keys](interface.md#removed-keys-and-runner-mode-refusals)).
 `runner` and `agent-runner` default to `"ubuntu-26.04"`.
 `runner-gate` is off by default ([launch gate](secure-host.md#the-runner-only-launch-gate)).
+
+The workflow's `with.model` input and standalone `[agent] model` key are
+deprecated, not removed. They still take precedence when set. Migrate to
+the adapter's [native model setting](harness.md#agent-adapters) in a trusted
+configuration repository.
 
 These inputs are not stable: `budget` (use `budget-usd`); `fake-profile`,
 `expect-check-refusal` and `secure-host-image-artifact-id`, which exist for

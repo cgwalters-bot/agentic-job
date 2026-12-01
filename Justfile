@@ -178,9 +178,8 @@ workflow-lint source:
 
 # The real Claude Code ACP adapter, at the version the reusable workflow
 # installs, against a loopback stub: it must offer its own Read, Edit and
-# Write (tests/claude.rs). Needs node and the registry; no npm, no model key.
-# A host with Claude Code's managed settings fails it: they would send
-# the requests elsewhere.
+# Write (tests/claude.rs). Needs node, bubblewrap and the registry;
+# no npm or model key. Managed settings are private to the test mount namespace.
 claude-acp-test:
     #!/usr/bin/env bash
     set -euo pipefail

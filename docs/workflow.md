@@ -1259,25 +1259,37 @@ and optional `opencode-runner.json`. Its configuration must define exactly
 one provider and enable only it with `enabled_providers`, without
 `disabled_providers`. The runner profile may not override providers.
 The provider's address and key are replaced by the inference proxy URL
-and run token, and sharing is disabled. With this configuration, `model`
-is passed as supplied: use the configured provider/model name, such as
-`praxis/MODEL`. Without it, opencode uses the built-in `inference` provider:
-pass a bare model name (or `inference/MODEL`), not another provider's prefix.
-A run fails unless the agent reports the model it was given, so a
-`provider/model/variant` name, which opencode reports without its variant,
-is refused.
+and run token, and sharing is disabled. Set `model` in `opencode.json` to
+the configured provider/model name, such as `broker/MODEL`. With an explicit
+override or in an exact-head dispatched review, the run checks that OpenCode
+reports the requested model. Use a provider/model name without a variant in
+these cases: OpenCode omits the variant when reporting the model.
 
-Claude reads `CLAUDE.md` from a configuration repository; it does not use
-opencode's files. Its `model` input is optional in the reusable workflow
-and selects the adapter's model when supplied. The shipped dispatch
-caller's preflight still requires `AGENT_MODEL` and `AGENT_RUNNER` for
-all real agents. Dispatch and review forward configuration repository/path
-only for opencode and Vibe; a direct or composed policy call can also
-select the ref or Claude's configuration repository.
+For Claude Code set `agent-require-model: true` and put `model` in
+`.claude/settings.json`; only the model is imported. `CLAUDE.md` in the
+selected directory supplies instructions and is optional for native routing
+or a skills-only repository. Without the opt-in or with an explicit model
+override, Claude does not read the repository's settings file. For Vibe
+set `active_model` in `config.toml`; it must select an
+imported `[[models]]` entry. See [the harness](harness.md#agents) for examples.
 
-Vibe reads `config.toml` and takes only its models and `active_model`;
-with it, `model` is optional in a direct call and still wins when supplied. See
-[the harness](harness.md#agents) for what is taken and why.
+`with.model` and `[agent] model` in the runner TOML are deprecated. They
+still win over native model selection and produce a notice in the log and
+run summary. After configuring the native file, omit `with.model` and remove
+`model` from `[agent]` in the runner TOML: an empty workflow input does not
+clear an existing TOML value. Without a configuration repository, OpenCode
+and Vibe still need an override; for OpenCode, use a bare model name or
+`inference/MODEL` for its built-in provider.
+
+The shipped dispatch and review workflows use the default branch of
+`AGENT_CONFIG_REPO`. They forward that repository and `AGENT_CONFIG_PATH` as
+before for OpenCode and Vibe. For Claude, dispatch forwards them only when
+`AGENT_MODEL` is empty and opts into native routing, and review forwards
+them only for a dispatched pool
+without `model` in `REVIEW_POOLS`. Event-triggered Claude reviews keep their
+existing setup; reusable workflow callers may explicitly select a repository.
+Dispatched reviews fail if neither an override nor native configuration
+selects a model. Keep overrides for pools that still need a different model.
 
 `agent-skills: true` installs the built-in [skills](skills.md) for
 `claude`, `opencode` or `vibe`; dispatch turns it on for `implement`.

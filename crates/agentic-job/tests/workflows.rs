@@ -3658,6 +3658,70 @@ fn a_named_review_runner_cannot_enable_a_session_through_its_config() {
 }
 
 #[test]
+fn policy_requires_a_selected_model_for_exact_reviews_or_on_request() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("bin")).unwrap();
+    std::fs::copy(BIN, dir.path().join("bin/agentic-job")).unwrap();
+    std::fs::write(dir.path().join("runner.toml"), "[agent]\nmodel = 'old'\n").unwrap();
+    let policy = definition("policy.yml");
+    assert_eq!(
+        named_step(&policy, "Write the configuration")["env"]["EXACT_REVIEW"].as_str(),
+        Some("${{ inputs.review && inputs.review-head != '' && 'true' || '' }}")
+    );
+    for (exact, required, file, model, expected) in [
+        ("true", "", "", "", Ok(None)),
+        ("true", "", "", " \t ", Ok(None)),
+        ("true", "", "runner.toml", "", Err("Remove agent.model")),
+        ("true", "", "runner.toml", " \t ", Err("Remove agent.model")),
+        ("true", "", "runner.toml", "new", Ok(Some("new"))),
+        ("", "", "runner.toml", "", Ok(Some("old"))),
+        ("", "true", "", "", Ok(None)),
+    ] {
+        let result = run_step(
+            "policy.yml",
+            "Write the configuration",
+            dir.path(),
+            &[
+                ("JOB_DIR", path(dir.path())),
+                ("CONFIG", file),
+                ("MODEL", model),
+                ("AGENT", "fake"),
+                ("REPO", "example/repo"),
+                ("TIMEOUT", "15"),
+                ("BUDGET", "100"),
+                ("REVIEW", "true"),
+                ("EXACT_REVIEW", exact),
+                ("REQUIRE_MODEL", required),
+            ],
+        );
+        match expected {
+            Ok(model) => {
+                assert!(result.status.success(), "{result:?}");
+                let config = agentic_job::config::Config::parse(
+                    &std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    config.agent.require_model,
+                    exact == "true" || required == "true"
+                );
+                assert_eq!(config.agent.model.as_deref(), model);
+            }
+            Err(message) => {
+                assert!(!result.status.success(), "{result:?}");
+                assert!(String::from_utf8_lossy(&result.stderr).contains(message));
+                assert_eq!(
+                    std::fs::metadata(dir.path().join("config.toml"))
+                        .unwrap()
+                        .len(),
+                    0
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn policy_config_uses_its_own_binary_and_host_config_keeps_user_mode() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("bin")).unwrap();
@@ -9599,9 +9663,9 @@ fn the_dispatch_caller_fixes_capabilities_and_token_boundary() {
     }
 }
 
-/// The agent configuration variables reach only opencode and vibe.
+/// Do not expand the legacy Claude path just because config variables exist.
 #[test]
-fn agent_configuration_variables_reach_only_opencode_and_vibe() {
+fn agent_configuration_variables_respect_claude_opt_in() {
     for (file, agent) in [
         ("dispatch.yml", "needs.target.outputs.agent"),
         ("review.yml", "vars.AGENT"),
@@ -9617,9 +9681,16 @@ fn agent_configuration_variables_reach_only_opencode_and_vibe() {
                 .unwrap_or_else(|| panic!("{file}: no {input}"));
             let expression = found.get(1).unwrap().as_str();
             for name in ["fake", "claude", "opencode", "vibe"] {
-                for config in ["", "operator-config"] {
-                    let context = [(agent, Expr::text(name)), (variable, Expr::text(config))];
-                    let wanted = if ["opencode", "vibe"].contains(&name) {
+                for model in ["", "override"] {
+                    let config = "operator-config";
+                    let context = [
+                        (agent, Expr::text(name)),
+                        (variable, Expr::text(config)),
+                        ("vars.AGENT_MODEL", Expr::text(model)),
+                    ];
+                    let wanted = if ["opencode", "vibe"].contains(&name)
+                        || (name == "claude" && file == "dispatch.yml" && model.is_empty())
+                    {
                         config
                     } else {
                         ""
@@ -9627,7 +9698,7 @@ fn agent_configuration_variables_reach_only_opencode_and_vibe() {
                     assert_eq!(
                         evaluate(expression, &context).render(),
                         wanted,
-                        "{file} {input} {name}"
+                        "{file} {input} {name} {model:?}"
                     );
                 }
             }
@@ -9675,13 +9746,14 @@ fn a_dispatched_review_maps_only_a_known_pool() {
         "spaced": {"agent": "opencode", "model": "m\nconfig=evil"},
         "newline": {"agent": "opencode", "model": "m\n"},
         "empty": {"agent": "opencode", "model": ""},
-        "modelless": {"agent": "opencode"},
+        "modelless": {"agent": "claude"},
+        "null-model": {"agent": "claude", "model": null},
         "number": {"agent": 1, "model": "m"},
     })
     .to_string();
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("output");
-    let run = |pools: &str, pool: &str| {
+    let run = |pools: &str, pool: &str, repo: &str| {
         std::fs::write(&output, "").unwrap();
         let status = Command::new("bash")
             .args(["-e", "-c", script])
@@ -9689,7 +9761,7 @@ fn a_dispatched_review_maps_only_a_known_pool() {
             .env("PATH", std::env::var("PATH").unwrap())
             .env("POOLS", pools)
             .env("POOL", pool)
-            .env("CONFIG_REPO", "o/config")
+            .env("CONFIG_REPO", repo)
             .env("CONFIG_PATH", "opencode.json")
             .env("GITHUB_OUTPUT", &output)
             .output()
@@ -9700,33 +9772,48 @@ fn a_dispatched_review_maps_only_a_known_pool() {
         )
     };
     assert_eq!(
-        run(&pools, "openai"),
+        run(&pools, "openai", "o/config"),
         (
             true,
             "agent=opencode\nmodel=praxis/gpt-6.1-sol\nconfig=\nconfig-repo=o/config\nconfig-path=opencode.json\n".into()
         )
     );
     assert_eq!(
-        run(&pools, "claude"),
+        run(&pools, "claude", "o/config"),
         (
             true,
             "agent=claude\nmodel=claude-opus-5-5\nconfig=c.toml\nconfig-repo=\nconfig-path=\n"
                 .into()
         )
     );
+    for (pool, agent) in [("modelless", "claude"), ("empty", "opencode")] {
+        assert_eq!(
+            run(&pools, pool, "o/config"),
+            (
+                true,
+                format!(
+                    "agent={agent}\nmodel=\nconfig=\nconfig-repo=o/config\nconfig-path=opencode.json\n"
+                )
+            )
+        );
+        assert_eq!(run(&pools, pool, ""), (false, String::new()));
+    }
     for (pools, pool) in [
         (pools.as_str(), "unknown"),
         (pools.as_str(), ""),
         (pools.as_str(), "spaced"),
         (pools.as_str(), "newline"),
-        (pools.as_str(), "empty"),
-        (pools.as_str(), "modelless"),
+        (pools.as_str(), "null-model"),
         (pools.as_str(), "number"),
         ("", "openai"),
         ("[]", "openai"),
         ("not json", "openai"),
     ] {
-        assert_eq!(run(pools, pool), (false, String::new()), "{pools} {pool}");
+        assert_eq!(
+            run(pools, pool, "o/config"),
+            (false, String::new()),
+            "{pools} {pool}"
+        );
     }
 }
 

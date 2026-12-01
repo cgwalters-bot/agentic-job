@@ -48,7 +48,7 @@ on:
         type: string
         required: true
       pool:
-        description: The inference pool, a name REVIEW_POOLS maps to an agent and a model
+        description: The inference pool, a name REVIEW_POOLS maps to an agent and optional model
         type: string
         required: true
   workflow_call:
@@ -77,7 +77,8 @@ jobs:
   # A dispatch's pool, mapped to its agent, model and runner configuration
   # by the repository variable REVIEW_POOLS alone, a JSON object the
   # repository owns, `{"POOL": {"agent": "...", "model": "...", "config":
-  # "optional path"}}`. The dispatcher names a pool and nothing else: no
+  # "optional path"}}`. A real agent can omit `model` with AGENT_CONFIG_REPO.
+  # The dispatcher names a pool and nothing else: no
   # model or endpoint of theirs reaches the run, and a pool the variable
   # does not map stops it here rather than fall back to AGENT_MODEL, which
   # would spend a pool the scheduler did not pace.
@@ -100,15 +101,17 @@ jobs:
           POOL: ${{ inputs.pool }}
           CONFIG_REPO: ${{ vars.AGENT_CONFIG_REPO }}
           CONFIG_PATH: ${{ vars.AGENT_CONFIG_PATH }}
-        # One word a value, so that none can add an output; only opencode
-        # and Vibe get the configuration repository, as below.
+        # Pool fields are single words (or empty for an omitted model),
+        # so none can add an output. Claude opts in by dropping the override.
         run: |
           jq -er --arg pool "$POOL" --arg repo "$CONFIG_REPO" --arg path "$CONFIG_PATH" '.[$pool] | objects
-            | select([.agent, .model, (.config // "-")] | all(type == "string" and length > 0 and (test("\\s") | not)))
-            | (if .agent == "opencode" or .agent == "vibe" then [$repo, $path] else ["", ""] end) as [$r, $p]
-            | "agent=\(.agent)\nmodel=\(.model)\nconfig=\(.config // "")\nconfig-repo=\($r)\nconfig-path=\($p)"' \
+            | select([.agent, (.config // "-")] | all(type == "string" and length > 0 and (test("\\s") | not)))
+            | (if has("model") then .model else "" end) as $m
+            | (if .agent == "opencode" or .agent == "vibe" or (.agent == "claude" and $m == "") then [$repo, $path] else ["", ""] end) as [$r, $p]
+            | select($m | type == "string" and (test("\\s") | not) and (length > 0 or ($r | test("\\S"))))
+            | "agent=\(.agent)\nmodel=\($m)\nconfig=\(.config // "")\nconfig-repo=\($r)\nconfig-path=\($p)"' \
             <<< "${POOLS:-null}" >> "$GITHUB_OUTPUT" ||
-            { echo '::error::The requested pool is not one REVIEW_POOLS maps to an agent and a model'; exit 1; }
+            { echo '::error::The requested pool must map to an agent and a model or use AGENT_CONFIG_REPO'; exit 1; }
 
   policy:
     needs: pool
@@ -177,13 +180,10 @@ jobs:
       config: ${{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.config || vars.AGENT_CONFIG || '.agentic-job-source/.github/agentic-job/hosted.toml' }}
       # No fallback: without the variables the run fails in policy, where
       # a scripted agent would post a verdict nobody made. A dispatch takes
-      # its pool's agent and model, never the variables': empty, the policy
-      # job refuses it.
+      # its pool's agent and model, never the fallback AGENT or AGENT_MODEL.
       agent: ${{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.agent || github.event_name != 'workflow_dispatch' && vars.AGENT || '' }}
       model: ${{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.model || github.event_name != 'workflow_dispatch' && vars.AGENT_MODEL || '' }}
-      # Only opencode and Vibe read a configuration repository, as in
-      # dispatch.yml: passed to Claude, it would demand Claude's file there.
-      # The pool job decides that for its agent.
+      # The pool job decides whether to forward these for its adapter.
       agent-config-repo: ${{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.config-repo || github.event_name != 'workflow_dispatch' && (vars.AGENT == 'opencode' || vars.AGENT == 'vibe') && vars.AGENT_CONFIG_REPO || '' }}
       agent-config-path: ${{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.config-path || github.event_name != 'workflow_dispatch' && (vars.AGENT == 'opencode' || vars.AGENT == 'vibe') && vars.AGENT_CONFIG_PATH || '' }}
       inference-url: ${{ vars.INFERENCE_URL }}

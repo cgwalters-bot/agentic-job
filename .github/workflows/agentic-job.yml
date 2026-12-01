@@ -136,9 +136,13 @@ on:
         type: string
         default: ""
       model:
-        description: The model, as the agent names it (empty for the agent's own default)
+        description: Deprecated model override; select the model in the agent's native configuration instead
         type: string
         default: ""
+      agent-require-model:
+        description: Require a model instead of an adapter default; opts Claude into native model import without an override
+        type: boolean
+        default: false
       context:
         description: 'Public reference repositories on an allowed host: JSON array of {"repo":"OWNER/REPO","ref":"optional branch, tag or SHA"}, at most 8'
         type: string
@@ -501,6 +505,7 @@ jobs:
       model: ${{ inputs.model }}
       context: ${{ inputs.context }}
       agent-config-repo: ${{ inputs.agent-config-repo }}
+      agent-require-model: ${{ inputs.agent-require-model }}
       agent-config-ref: ${{ inputs.agent-config-ref }}
       agent-config-path: ${{ inputs.agent-config-path }}
       agent-skills: ${{ inputs.agent-skills }}

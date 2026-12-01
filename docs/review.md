@@ -200,11 +200,16 @@ the shared task and local additions.
 
 A scheduler can start reviews itself, to pace them with its other runs, by
 dispatching `review.yml` on the default branch with `pr`, `head` (the full
-SHA) and `pool`. `REVIEW_POOLS` maps each pool to an `agent`, a `model` and
-an optional `config`, for example
+SHA) and `pool`. `REVIEW_POOLS` maps each pool to an `agent`, a `model` override
+and an optional `config` (runner TOML), for example
 `{"pool-a": {"agent": "opencode", "model": "MODEL"}}`; an unmapped pool
 fails the run. The pull request must be open, not a draft, and still at
 `head`. The run is named `review OWNER/REPO#PR HEAD (POOL)`.
+Omit a pool's deprecated `model` override to select its model from
+`AGENT_CONFIG_REPO` and `AGENT_CONFIG_PATH`. Remove `agent.model` from the
+runner TOML when using native selection; there is no fallback to `AGENT_MODEL`
+or an adapter default. Claude pools with an explicit model and
+event-triggered Claude reviews do not use these repository variables.
 
 ### Record-only pushes
 
@@ -228,7 +233,8 @@ off unless the trusted caller sets the `policy.yml` input
 `outputs: add_comment,noop`, `max-outputs: '1'`, `notify: none`,
 `apply-partial: false`, and `review-item` and `comment-target` both the pull
 request number, as well as the settings of any exact-head review
-(`review: true`, `event: false`, `kind: analysis`, a real agent and model).
+(`review: true`, `event: false`, `kind: analysis`, a real agent with a model
+override or native configuration repository).
 Set `review-task` to a nonempty task file path relative to the trusted base
 checkout. A shared review task does not replace this input.
 Policy refuses a dispatch without the required settings
@@ -258,12 +264,12 @@ the live pull request again before using the result.
 | Variable | |
 | --- | --- |
 | `AGENT` | `claude`, `opencode` or `vibe`; required |
-| `AGENT_MODEL` | the model, as the inference proxy serves it |
+| `AGENT_MODEL` | deprecated model override for event reviews; omit to use native selection with OpenCode or Vibe. This workflow does not forward Claude configuration repositories for event reviews. |
 | `INFERENCE_URL`, `INFERENCE_AUDIENCE` | the proxy, and its identity token audience |
 | `INFERENCE_REGISTER`, `INFERENCE_PROVIDER` | optional; `api-key` is refused |
 | `AGENT_RUNNER` | optional runner label as JSON; default `ubuntu-26.04` |
 | `AGENT_CONFIG` | optional; default [`hosted.toml`](../.github/agentic-job/hosted.toml) at the called commit |
-| `AGENT_CONFIG_REPO`, `AGENT_CONFIG_PATH` | optional, opencode's or Vibe's configuration |
+| `AGENT_CONFIG_REPO`, `AGENT_CONFIG_PATH` | [native agent configuration](workflow.md#agent-configuration-repositories-and-model-names) |
 | `REVIEW_BOT_IDS` | optional, [bots reviewed automatically](#when-a-review-runs) |
 | `REVIEW_POOLS` | for [dispatched reviews](#dispatched-reviews) |
 

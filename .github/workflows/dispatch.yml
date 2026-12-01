@@ -177,6 +177,7 @@ jobs:
           AGENT_RUNNERS: ${{ vars.AGENT_RUNNERS }}
           AGENT: ${{ inputs.scripted && 'fake' || vars.AGENT || 'fake' }}
           AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+          AGENT_CONFIG_REPO: ${{ vars.AGENT_CONFIG_REPO }}
           AGENT_RUNNER: ${{ vars.AGENT_RUNNER }}
           INFERENCE_URL: ${{ vars.INFERENCE_URL }}
           INFERENCE_AUDIENCE: ${{ vars.INFERENCE_AUDIENCE }}
@@ -232,8 +233,10 @@ jobs:
       allow: .github/agentic-job/dispatch.toml
       agent: ${{ needs.target.outputs.agent }}
       model: ${{ needs.target.outputs.agent != 'fake' && vars.AGENT_MODEL || '' }}
-      agent-config-repo: ${{ (needs.target.outputs.agent == 'opencode' || needs.target.outputs.agent == 'vibe') && vars.AGENT_CONFIG_REPO || '' }}
-      agent-config-path: ${{ (needs.target.outputs.agent == 'opencode' || needs.target.outputs.agent == 'vibe') && vars.AGENT_CONFIG_PATH || '' }}
+      # Claude uses the repository only after the caller drops its override.
+      agent-require-model: ${{ needs.target.outputs.agent == 'claude' && vars.AGENT_MODEL == '' && vars.AGENT_CONFIG_REPO != '' }}
+      agent-config-repo: ${{ (needs.target.outputs.agent == 'opencode' || needs.target.outputs.agent == 'vibe' || (needs.target.outputs.agent == 'claude' && vars.AGENT_MODEL == '')) && vars.AGENT_CONFIG_REPO || '' }}
+      agent-config-path: ${{ (needs.target.outputs.agent == 'opencode' || needs.target.outputs.agent == 'vibe' || (needs.target.outputs.agent == 'claude' && vars.AGENT_MODEL == '')) && vars.AGENT_CONFIG_PATH || '' }}
       agent-skills: ${{ needs.target.outputs.skills == 'true' }}
       # A named runner's labels and configuration come from AGENT_RUNNERS,
       # which `agentic-job dispatch` checked above, never from the input.

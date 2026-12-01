@@ -99,9 +99,9 @@ Set these GitHub repository variables on the caller, not in the dispatch:
 
 | Variable | Value |
 | --- | --- |
-| `AGENT`, `AGENT_MODEL` | `opencode`, `claude` or `vibe`, and a model supported by the agent and broker. |
+| `AGENT`, `AGENT_MODEL` | `opencode`, `claude` or `vibe`, and a deprecated model override (required without `AGENT_CONFIG_REPO`). |
 | `AGENT_RUNNER`, `AGENT_CONFIG` | Disposable runner labels as JSON and an optional runner TOML path (defaults to pinned hosted config). |
-| `AGENT_CONFIG_REPO`, `AGENT_CONFIG_PATH` | Optional public repository and directory for opencode or Vibe configuration, not runner TOML. |
+| `AGENT_CONFIG_REPO`, `AGENT_CONFIG_PATH` | Public repository and directory for [native agent configuration](workflow.md#agent-configuration-repositories-and-model-names), not runner TOML. For Claude, used only when `AGENT_MODEL` is unset. |
 | `INFERENCE_URL`, `INFERENCE_AUDIENCE` | Reachable broker URL and its configured GitHub OIDC audience. No provider API key on the runner. |
 | `RUNNER_GATE` | `true` (in any case) to start the agent only through the [launch gate](secure-host.md#the-runner-only-launch-gate), without the job's read token. No hosted runner passes it yet. |
 

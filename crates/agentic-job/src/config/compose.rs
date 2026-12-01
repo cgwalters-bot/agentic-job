@@ -67,6 +67,9 @@ pub struct Args {
     /// Refuse an effective listening session, including one enabled in the file
     #[arg(long)]
     pub no_session: bool,
+    /// A dispatched review's explicit override; an empty value requires native model selection
+    #[arg(long, value_name = "MODEL", allow_hyphen_values = true)]
+    pub pool_model: Option<String>,
     /// Write `[host.prepared]` from the run's tables: for an agent job
     /// whose `sandbox prepare` runs before the secure-host image, whose
     /// setup reads none of them
@@ -273,6 +276,28 @@ fn compose(args: &Args) -> Result<String> {
             (Kind::Boolean, &args.boolean),
         ],
     )?;
+    if let Some(model) = &args.pool_model {
+        if model.trim().is_empty() {
+            ensure!(
+                table
+                    .get("agent")
+                    .and_then(Value::as_table)
+                    .is_none_or(|agent| !agent.contains_key("model")),
+                "Remove agent.model from the runner configuration to use a native model, or set a pool model override"
+            );
+        } else {
+            set(
+                &mut table,
+                &["agent".into(), "model".into()],
+                Value::String(model.clone()),
+            )?;
+        }
+        set(
+            &mut table,
+            &["agent".into(), "require-model".into()],
+            Value::Boolean(true),
+        )?;
+    }
     repo_packages(&mut table, args.repo.as_deref())?;
     if let Some(usd) = args.budget_usd.as_deref().filter(|s| !s.trim().is_empty()) {
         set(
@@ -335,10 +360,13 @@ fn compose(args: &Args) -> Result<String> {
     config.check_held()?;
     if args.host {
         config.check_host()?;
-        // Formatting and the upload exception belong to `run`, not host
-        // setup. The released secure-host image parses these tables strictly
-        // and does not know these run-only keys.
+        // These settings belong to `run`, not host setup. The released
+        // secure-host image parses these tables strictly and does not know
+        // these run-only keys.
         // Validate first so an invalid setting is not silently discarded.
+        if let Some(agent) = table.get_mut("agent").and_then(Value::as_table_mut) {
+            agent.remove("require-model");
+        }
         if let Some(commit) = table.get_mut("commit").and_then(Value::as_table_mut) {
             commit.remove("format");
             commit.remove("allow-base-secret-lines");
@@ -396,6 +424,7 @@ mod tests {
             host: false,
             no_script: false,
             no_session: false,
+            pool_model: None,
             prepared: false,
             repo: None,
             inference_address: None,
@@ -883,6 +912,18 @@ mod tests {
                 "41898282+github-actions[bot]@users.noreply.github.com"
             )
         );
+    }
+
+    #[test]
+    fn host_config_omits_the_review_model_requirement() {
+        let run = Args {
+            boolean: settings(&["agent.require-model=true"]),
+            ..args(None, RUN, LIMITS, &[])
+        };
+        assert!(composed(&run).agent.require_model);
+        let text = compose(&Args { host: true, ..run }).unwrap();
+        let table: Table = toml::from_str(&text).unwrap();
+        assert!(table["agent"].get("require-model").is_none(), "{text}");
     }
 
     #[test]

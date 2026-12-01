@@ -1097,6 +1097,9 @@ impl Plan {
             &source,
             &self.agent.context_windows,
         )?;
+        if self.agent.require_model {
+            agent::require_model(self.kind, &mut configuration, &source)?;
+        }
         let workers = agent::workers(
             self.kind,
             &self.agent.subagents,
@@ -1595,6 +1598,9 @@ impl Plan {
             summary["host_isolation_source"] = json!(source);
         }
         summary["handback_replacements"] = json!(handback_replacements);
+        if self.agent.model.is_some() {
+            summary[summary::MODEL_DEPRECATION] = json!(self.kind.model_deprecation());
+        }
         if !shaped.is_empty() {
             summary[summary::SECRET_SHAPED] = json!(shaped);
         }
@@ -1991,6 +1997,9 @@ async fn supervise(plan: Plan) -> Result<Exit> {
 
 pub fn run(args: &Args) -> Result<Exit> {
     let plan = Plan::load(args)?;
+    if plan.agent.model.is_some() {
+        eprintln!("warning: {}", plan.kind.model_deprecation());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

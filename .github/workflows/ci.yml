@@ -337,10 +337,10 @@ jobs:
         env:
           AGENTIC_JOB_TEST_VIBE_PYTHON: ${{ runner.temp }}/vibe/bin/python3
 
-  # Real pinned Claude Code ACP adapter, driven by the session against a
+  # Real pinned Claude Code ACP adapter, driven by run against a
   # loopback stub of the Messages API: it must offer Read, Edit and Write
   # in the session's working directory. Read-only job token; no model key,
-  # no managed settings and no privileged setup.
+  # managed settings mounted only for the fixture.
   claude-acp:
     needs: changes
     if: ${{ needs.changes.outputs.full == 'true' }}
@@ -357,6 +357,7 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: just@1.58.0
+      - run: command -v bwrap || sudo apt-get install -y --no-install-recommends bubblewrap
       - run: just claude-acp-test
 
   # `agentic-job apply`, and the Forgejo caller's lint and producer/check
