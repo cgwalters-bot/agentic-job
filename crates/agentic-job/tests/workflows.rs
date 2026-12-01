@@ -8476,50 +8476,21 @@ fn the_image_holds_and_installs_the_secure_host_binary() {
         "cargo build --release --locked --target \"$TARGET\" -p agentic-job -p secure-host)"
     ));
     // The prebuilt artifact's inventory is a literal six-file contract,
-    // parsed whole from the upload step rather than spotted with
-    // substrings, so a publisher that drops or adds a path fails here
-    // and in binary_sh's `get` fixture, which serves this same list.
+    // asserted whole in binary_sh's `get` fixture, which parses the
+    // publisher's actual upload list and serves it to the reader.
     // The standalone CLI that dist also holds belongs to the versioned
     // release, never to the artifact a reader verifies.
-    let pin = definition("pin.yml");
-    let upload = pin["jobs"]["publish"]["steps"]
-        .as_vec()
-        .unwrap()
-        .iter()
-        .find(|step| {
-            step["uses"]
-                .as_str()
-                .is_some_and(|uses| uses.starts_with("actions/upload-artifact"))
-        })
-        .unwrap()["with"]["path"]
-        .as_str()
-        .unwrap();
-    let uploaded: Vec<&str> = upload
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("dist/"))
-        .collect();
-    assert_eq!(
-        uploaded,
-        [
-            "release.json",
-            "provenance.jsonl",
-            "agentic-job-x86_64-unknown-linux-musl",
-            "fake-agent-x86_64-unknown-linux-musl",
-            "secure-host-x86_64-unknown-linux-musl",
-            "world_write.bpf.o",
-        ]
-    );
-    // The release publishes the standalone with its checksum, and its
-    // version parity runs in the read-only check job, not in publish.
+    // The release publishes the standalone with its checksum; the
+    // check job requires it to run, but not its version to match the
+    // tag, and it runs in the read-only check job, not in publish.
     let release = workflow("release.yml");
     assert!(release.contains("\"secure-host-$TARGET\" \"secure-host-$TARGET.sha256\""));
     assert!(release.contains("\"safe-outputs-$TARGET\" \"safe-outputs-$TARGET.sha256\""));
     let check = job(&release, "check");
-    assert!(
-        check.contains(
-            "test \"$(\"./safe-outputs-$TARGET\" --version)\" = \"safe-outputs ${TAG#v}\""
-        )
-    );
+    assert!(check.contains(
+        "\"./safe-outputs-$TARGET\" --version | grep -Exq 'safe-outputs [0-9]+\\.[0-9]+\\.[0-9]+'"
+    ));
+    assert!(!check.contains("safe-outputs ${TAG#v}"));
     let publish = job(&release, "publish");
     assert!(publish.contains("contents: write"));
     assert!(!publish.contains("--version"));

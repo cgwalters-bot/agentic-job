@@ -306,10 +306,22 @@ neither requires, fetches nor builds it, and the prebuilt workflow
 artifact holds none of it, so opted-in readers verify the same six-file
 inventory as before.
 
-A standalone caller takes it from a version tag's release. Fetch
-`release.json`, `provenance.jsonl` and the binary (for example with
-`secure-host/binary.sh fetch --url … --out FILE` from a pinned
-bootstrap checkout). The published `.sha256` sidecar is unsigned and
+A standalone caller takes it from a version tag's release. Fetch the
+tag's three assets — for example with `secure-host/binary.sh fetch
+--url … --out FILE` from a pinned bootstrap checkout — at their exact
+`releases/download/$tag/…` URLs, so nothing about the selection is
+inferred:
+
+```sh
+tag=vX.Y.Z
+base="https://github.com/OWNER/agentic-job/releases/download/$tag"
+secure-host/binary.sh fetch --url "$base/release.json" --out release.json
+secure-host/binary.sh fetch --url "$base/provenance.jsonl" --out provenance.jsonl
+secure-host/binary.sh fetch --url "$base/safe-outputs-x86_64-unknown-linux-musl" \
+  --out safe-outputs-x86_64-unknown-linux-musl
+```
+
+The published `.sha256` sidecar is unsigned and
 plays no part in this decision: the executable must be bound to the
 digest in the attested manifest. Resolve the tag's commit, verify the
 manifest's attestation against that exact commit, require a valid
@@ -321,7 +333,7 @@ rather than passing — before installing it:
 ```sh
 set -euo pipefail
 # Resolve the tag's commit now; refuse to continue if the lookup fails.
-commit=$(gh api repos/OWNER/agentic-job/commits/vX.Y.Z --jq .sha)
+commit=$(gh api repos/OWNER/agentic-job/commits/refs/tags/vX.Y.Z --jq .sha)
 gh attestation verify release.json --bundle provenance.jsonl \
   --repo OWNER/agentic-job \
   --cert-identity "https://github.com/OWNER/agentic-job/.github/workflows/release.yml@refs/heads/main" \

@@ -817,6 +817,7 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
         Some("missing-artifact"),
         Some("bytes"),
         Some("missing"),
+        Some("standalone"),
         Some("extra"),
         Some("many-names"),
         Some("long-name"),
@@ -863,6 +864,12 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
                     },
                 );
             }
+        }
+        if bad == Some("standalone") {
+            // The standalone CLI belongs to the versioned release, never
+            // to the verified artifact, so an artifact that holds it is
+            // refused as a seventh file before verification.
+            write(&payload.join(format!("{STANDALONE}-{TARGET}")), BYTES);
         }
         if bad == Some("extra") {
             write(&payload.join("unexpected"), "extra");
@@ -985,7 +992,7 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
         );
         if matches!(
             bad,
-            Some("many-names" | "long-name" | "duplicate" | "malformed-zip")
+            Some("standalone" | "many-names" | "long-name" | "duplicate" | "malformed-zip")
         ) {
             assert!(
                 result.stderr.contains("artifact inventory"),
@@ -1122,41 +1129,9 @@ fn prebuilt_artifacts_verify_the_publishers_inventory() {
     }
     // An artifact that does hold a seventh file — what a publisher that
     // added the standalone CLI to the bootstrap's set would upload — is
-    // refused by either generation before verification, which is why it
-    // is published beside the artifact, never in it.
-    let parent = tempdir("generation-");
-    let out = parent.path().join("bin");
-    let mut refused = inventory.to_vec();
-    refused.push(format!("{STANDALONE}-{TARGET}"));
-    let release = json!({
-        "repository": REPOSITORY, "release": format!("build-{source}"),
-        "target": TARGET, "source": source, "commit": commit, "sha256": checksums(),
-    });
-    let result = run(
-        root,
-        &["get", "--out", s(&out)],
-        Opts {
-            files: prebuilt_files(&base),
-            env: env(&[
-                ("BUILD_ARTIFACTS", "true"),
-                (
-                    "STUB_ARCHIVE",
-                    s(&prebuilt_archive(parent.path(), &refused, &release)),
-                ),
-                ("STUB_INVOCATION", &invocation),
-            ]),
-            ..Opts::default()
-        },
-    );
-    assert_eq!(result.status, Some(1), "{}", result.stderr);
-    assert!(
-        result.stderr.contains("artifact inventory"),
-        "{}",
-        result.stderr
-    );
-    assert!(!result.log.iter().any(|line| line.starts_with("gh ")));
-    assert!(!out.join("agentic-job").exists());
-    assert!(result.output.is_empty());
+    // refused before verification, which is why it is published beside
+    // the artifact, never in it; the main-artifact fixture's
+    // "standalone" case holds that refusal against this same list.
 }
 
 /// The Actions API responses a `get` of the selected prebuilt run reads.

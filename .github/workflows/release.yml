@@ -130,7 +130,7 @@ jobs:
       - name: Compare the forwarder image with the newest release tag
         run: git tag --list 'v*' | cargo run --quiet --locked -p agentic-job --bin release-check -- --forwarder-image "$IMAGE"
 
-  # The built executables' checksums and version parity, read-only: the
+  # The built executables' checksums and versions, read-only: the
   # publish job runs nothing of the build's, so the binaries are checked
   # here, without the write token in hand.
   check:
@@ -145,13 +145,16 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: agentic-job
-      - name: The checksums match and the version is the tag's
+      - name: The checksums match and the executables run
         run: |
           sha256sum --check "agentic-job-$TARGET.sha256" "fake-agent-$TARGET.sha256" "secure-host-$TARGET.sha256" "safe-outputs-$TARGET.sha256"
           chmod +x "agentic-job-$TARGET" "secure-host-$TARGET" "safe-outputs-$TARGET"
           test "$("./agentic-job-$TARGET" --version)" = "agentic-job ${TAG#v}"
           test "$("./secure-host-$TARGET" --version)" = "secure-host ${TAG#v}"
-          test "$("./safe-outputs-$TARGET" --version)" = "safe-outputs ${TAG#v}"
+          # The standalone export keeps its own version, which the
+          # release train does not bump, so only require that it runs
+          # and prints one — not that it matches the tag.
+          "./safe-outputs-$TARGET" --version | grep -Exq 'safe-outputs [0-9]+\.[0-9]+\.[0-9]+'
 
   # The only job with a write token, and it builds nothing: it publishes
   # the files the build job made and the check job verified.
