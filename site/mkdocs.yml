@@ -18,6 +18,7 @@ nav:
       - GitHub workflows: docs/workflow.md
       - docs/harness.md
       - docs/inference.md
+      - docs/inference-praxis.md
       - docs/events.md
       - docs/dispatch.md
       - docs/review.md
