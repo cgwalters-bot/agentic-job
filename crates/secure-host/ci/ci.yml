@@ -18,6 +18,12 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --features legacy-runtime
       - run: python3 -B -m unittest discover -s egress -v
+      - name: Test the pinned proxy on loopback
+        run: |
+          python3 -m venv "$RUNNER_TEMP/proxy"
+          "$RUNNER_TEMP/proxy/bin/python" -m pip install --disable-pip-version-check \
+            --require-hashes --only-binary :all: -r egress/requirements.txt
+          "$RUNNER_TEMP/proxy/bin/python" -B egress/test_live.py -v
       - run: |
           clang -std=c11 -O2 -Wall -Wextra -Werror bpf/world_write_policy_test.c -o "$RUNNER_TEMP/world-write-test"
           "$RUNNER_TEMP/world-write-test"

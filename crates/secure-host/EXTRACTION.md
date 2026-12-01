@@ -37,8 +37,11 @@ crate-directory rename installs it as `.github/workflows/ci.yml` in the export;
 do not reverse those arguments. This avoids a nested `.github/` path in the
 preparation checkout. The workflow grants only `contents: read`, persists no checkout token,
 has a 15-minute bound and performs no privileged host mutation or publication.
-It builds/tests this source, not the deployed image. Release signing, image
-publication and privileged runtime CI still need their own reviewed setup.
+It builds/tests this source, not the deployed image. Ordinary Python discovery
+can skip the proxy test; standalone CI also runs it directly on loopback in a
+virtual environment installed from the hash-pinned wheels, so the test cannot
+pass by skipping a missing proxy. Release signing, image publication and
+privileged runtime CI still need their own reviewed setup.
 
 The action remains in its existing repository for now; the forwarding action,
 its default-configuration selector and binary fetcher outside this directory

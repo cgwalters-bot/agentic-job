@@ -2,8 +2,8 @@
 HTTP origins on loopback ports under names in .test, which never resolve
 (RFC 6761). A second addon, loaded after addon.py, connects those names to
 their loopback ports, so the policy sees the names a client asked for.
-Skipped where mitmproxy is not installed; CI runs it with the pinned one:
-python -m unittest discover -s egress -p test_live.py"""
+Discovery skips this suite without mitmproxy; running this file directly
+requires the proxy to be installed."""
 
 import http.server
 import importlib.util
@@ -22,6 +22,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 START_TIMEOUT = 30
 REQUEST_TIMEOUT = 10
+MITMPROXY_AVAILABLE = importlib.util.find_spec("mitmproxy") is not None
 
 # Runs in mitmdump: EGRESS_TEST_ORIGINS maps a name, and its subdomains, to
 # a loopback port; any other name goes to port 1 on loopback, closed, never
@@ -60,7 +61,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
         pass
 
 
-@unittest.skipIf(importlib.util.find_spec("mitmproxy") is None, "mitmproxy is not installed")
+@unittest.skipUnless(MITMPROXY_AVAILABLE, "mitmproxy is not installed")
 class LiveProxyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -147,4 +148,6 @@ class LiveProxyTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if not MITMPROXY_AVAILABLE:
+        sys.exit("Live proxy test requires mitmproxy from egress/requirements.txt")
     unittest.main()
