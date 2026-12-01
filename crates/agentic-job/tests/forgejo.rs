@@ -599,33 +599,16 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
     }
     assert_success("retain", &run("retain", Some(&retain)));
     let retained = retain.join("run-451");
-    let mut names: Vec<_> = std::fs::read_dir(&retained)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    names.sort();
-    assert_eq!(names, ["aw-agent-run-451.patch", "report.json"]);
-    for name in &names {
-        assert_eq!(
-            std::fs::read(retained.join(name)).unwrap(),
-            std::fs::read(checked.join(name)).unwrap(),
-            "{name}"
-        );
-    }
-    // The retained patch is the one whose digest check logged.
-    let digest: String = ring::digest::digest(
-        &ring::digest::SHA256,
-        &std::fs::read(retained.join("aw-agent-run-451.patch")).unwrap(),
-    )
-    .as_ref()
-    .iter()
-    .map(|b| format!("{b:02x}"))
-    .collect();
-    let log = String::from_utf8_lossy(&logs["verify"]);
-    assert!(
-        log.lines()
-            .any(|line| line == format!("- patch `aw-agent-run-451.patch` digest: sha256:{digest}")),
-        "{log}"
+    let fixture = dispatch(&retention_dispatch_source());
+    let mut reference_env = env.clone();
+    reference_env.push(("AGENT_RETAIN_DIR", retain.to_str().unwrap().to_owned()));
+    let (reference, _) = run_step(&fixture, "check", "reference", &check, &reference_env);
+    assert_success("save staged reference", &reference);
+    assert_retained_trial(
+        &retained,
+        &retain.join("staged-451"),
+        451,
+        &String::from_utf8_lossy(&logs["verify"]),
     );
     // A later run with the same ID never overwrites what was kept.
     std::fs::write(retained.join("report.json"), "kept").unwrap();
@@ -635,7 +618,7 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
         std::fs::read_to_string(retained.join("report.json")).unwrap(),
         "kept"
     );
-    assert_eq!(std::fs::read_dir(&retain).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&retain).unwrap().count(), 2);
 
     // The check job hands the publisher what it checked, byte for byte.
     for (name, file) in [
@@ -1531,11 +1514,60 @@ const TRIAL_IMAGE: &str = "agentic-job-trial:test";
 /// Where the job image holds the bounds, as docs/dispatch.md has it.
 const TRIAL_BOUNDS: &str = "/etc/agentic-job/bounds.toml";
 
+const TRIAL_RETAIN: &str = "/retained";
+
+/// A fixture-only step takes a reference copy of the staged files. The
+/// container runs as root, so give the host test process (which owns the
+/// bind mount's source) ownership for readback and cleanup.
+fn retention_dispatch_source() -> String {
+    let source = dispatch_source();
+    let (check, publish) = source.split_once("\n  # Off unless the caller").unwrap();
+    format!(
+        r#"{check}
+      - name: Save staged reference for the test
+        id: reference
+        shell: bash
+        run: |
+          patch="aw-agent-run-$FORGEJO_RUN_ID.patch"
+          staged="$AGENT_RETAIN_DIR/staged-$FORGEJO_RUN_ID"
+          retained="$AGENT_RETAIN_DIR/run-$FORGEJO_RUN_ID"
+          mkdir -- "$staged"
+          cp -- "$RUNNER_TEMP/checked/report.json" "$RUNNER_TEMP/checked/$patch" "$staged/"
+          chown -R --reference="$AGENT_RETAIN_DIR" -- "$retained" "$staged"
+  # Off unless the caller{publish}"#
+    )
+}
+
+/// Compare bytes without dumping either file on failure. The check log
+/// can have a Forgejo timestamp before the summary line.
+fn assert_retained_trial(kept: &Path, staged: &Path, run: u64, log: &str) {
+    let patch = format!("aw-agent-run-{run}.patch");
+    let mut names: Vec<_> = std::fs::read_dir(kept)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, [patch.as_str(), "report.json"]);
+    for name in &names {
+        assert!(
+            std::fs::read(kept.join(name)).unwrap() == std::fs::read(staged.join(name)).unwrap(),
+            "retained {name} differs from the staged file"
+        );
+    }
+    let digest = sha256_hex(&std::fs::read(kept.join(&patch)).unwrap());
+    let summary = format!("- patch `{patch}` digest: sha256:{digest}");
+    assert!(
+        log.lines().any(|line| line.trim_end().ends_with(&summary)),
+        "retained patch digest does not match the check log"
+    );
+}
+
 /// The trial dispatched through Forgejo Actions to a Docker job container
 /// whose image holds the bounds, on a runner whose `runner.envs` pins
 /// their digest (docs/dispatch.md#bounds-the-runner-pins): accepted with
 /// the bounds' digest, and refused at `policy` with another one, which
-/// fails if the job never receives the runner's setting.
+/// fails if the job never receives the runner's setting. The accepted run
+/// also retains its checked evidence on the host without publishing it.
 fn runner_dispatch(forge: &Forge, dir: &Path) {
     let runner = var(RUNNER_VAR);
     let admin = Auth::Basic(ADMIN);
@@ -1548,11 +1580,13 @@ fn runner_dispatch(forge: &Forge, dir: &Path) {
     forge.post(
         &admin,
         &format!("/repos/{repo}/contents/.forgejo/workflows/dispatch.yml"),
-        &json!({"content": STANDARD.encode(dispatch_source()), "branch": "main"}),
+        &json!({"content": STANDARD.encode(retention_dispatch_source()), "branch": "main"}),
     );
     let trial = dir.join("runner");
     let image = trial.join("image");
     std::fs::create_dir_all(&image).unwrap();
+    let retained = trial.join("retained");
+    std::fs::create_dir(&retained).unwrap();
     let bounds = std::fs::read(dir.join("publishing.toml")).unwrap();
     std::fs::write(image.join("bounds.toml"), &bounds).unwrap();
     std::fs::copy(BIN, image.join("agentic-job")).unwrap();
@@ -1595,11 +1629,9 @@ fn runner_dispatch(forge: &Forge, dir: &Path) {
         &format!("/repos/{repo}/actions/runners"),
         &json!({"name": "trial"}),
     );
-    let digest: String = ring::digest::digest(&ring::digest::SHA256, &bounds)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let digest = sha256_hex(&bounds);
+    let pulls = || forge.get(&admin, &format!("/repos/{ADMIN}/{NAME}/pulls?state=all"));
+    let before = pulls();
     let inputs = json!({
         "task": "Exercise the runner's pin", "repo": format!("{ADMIN}/{NAME}"),
         "item": "1", "kind": "implement", "pool": "trial", "base": "main",
@@ -1616,12 +1648,15 @@ runner:
   capacity: 1
   envs:
     AGENT_BOUNDS_SHA256: "{pin}"
+    AGENT_RETAIN_DIR: {TRIAL_RETAIN}
   labels: ["agentic-job:docker://{TRIAL_IMAGE}"]
 cache: {{enabled: false}}
 container:
   network: host
   docker_host: "-"
   force_pull: false
+  valid_volumes: ["{retained}"]
+  options: "-v {retained}:{TRIAL_RETAIN}"
 server:
   connections:
     trial:
@@ -1630,6 +1665,7 @@ server:
       token: {token}
 "#,
                 state = trial.join(".runner").display(),
+                retained = retained.display(),
                 server = forge.server,
                 uuid = registered["uuid"].as_str().unwrap(),
                 token = registered["token"].as_str().unwrap(),
@@ -1664,6 +1700,8 @@ server:
         drop(daemon);
         let logs = lts_job_logs(forge, run["run_number"].as_u64().unwrap());
         let produced = &logs["produce"];
+        let id = run["id"].as_u64().unwrap();
+        let kept = retained.join(format!("run-{id}"));
         let expected = if accepted { "success" } else { "failure" };
         assert_eq!(status, expected, "{produced}");
         // Produce's `policy` checks the pin first.
@@ -1672,8 +1710,16 @@ server:
             // Check's summary, which only follows its own pinned `policy`.
             let checked = &logs["check"];
             assert!(checked.contains("Safe outputs: accepted"), "{checked}");
+            let staged = retained.join(format!("staged-{id}"));
+            assert_retained_trial(&kept, &staged, id, checked);
+        } else {
+            assert!(
+                !kept.exists(),
+                "a refused run must not leave retained files"
+            );
         }
     }
+    assert!(pulls() == before, "the trial must not publish");
 }
 
 #[test]

@@ -347,24 +347,30 @@ job containers with `container.options` (an `emptyDir` does not outlive
 the pod). Unset, nothing is retained. Only after a successful check, the
 job creates `run-RUNID` there holding only `report.json` and the staged
 `aw-agent-run-RUNID.patch`, byte for byte; the patch's SHA-256 matches
-the one the check step logged. It refuses an existing `run-RUNID`, so a
-re-run of the same run fails that step and keeps the first run's evidence.
+the one the check step logged. A failed check does not retain its report
+or patch; use the check job's log to diagnose a refusal. A re-run of the
+same run refuses an existing `run-RUNID` and keeps the first run's evidence.
 
 Every job on the runner can read and change the directory, so retained
 files are only as trustworthy as those jobs: use a runner dedicated to the
 trial, keep the directory from other users on the host, and compare a
 retained patch's SHA-256 with the check log before relying on it.
 
-This configuration is untested; the runner may also need the host path
-in `container.valid_volumes`:
+Give the runner the host path in `container.valid_volumes` and mount it
+into the job container:
 
 ```yaml
 runner:
   envs:
     AGENT_RETAIN_DIR: /retained
 container:
+  valid_volumes: ["/srv/agentic-job/retained"]
   options: "-v /srv/agentic-job/retained:/retained"
 ```
+
+The `forgejo` CI job exercises this bind mount on a check-only Docker
+dispatch. After the run ends, it compares the retained files against the
+staged files and the retained patch's SHA-256 against the check log.
 
 ## Bounds the runner pins
 
