@@ -1047,7 +1047,7 @@ mod tests {
 
     const BOUNDS: &str = r#"
 hosts = ["github.com"]
-repos = ["bootc-dev/*"]
+repos = ["example-org/*"]
 bases = ["main"]
 max_outputs = 5
 max_patch_bytes = 8388608
@@ -1080,12 +1080,18 @@ events = ["issues"]
         let trigger = bounds.trigger().unwrap();
         assert_eq!(trigger["events"][0].as_str(), Some("issues"));
         assert_eq!(
-            bounds.clone_url_problem("https://github.com/bootc-dev/bootc.git", "bootc-dev/bootc"),
+            bounds.clone_url_problem(
+                "https://github.com/example-org/example.git",
+                "example-org/example"
+            ),
             None
         );
         assert!(
             bounds
-                .clone_url_problem("http://github.com/bootc-dev/bootc", "bootc-dev/bootc")
+                .clone_url_problem(
+                    "http://github.com/example-org/example",
+                    "example-org/example"
+                )
                 .is_some()
         );
         // A refusal for each: what bounds nothing or cannot be.
@@ -1122,7 +1128,7 @@ events = ["issues"]
                 "[github.outputs]\ncreate_pull_request = { max = 1 }\n\
                  link_sub_issue = { max = 1 }\n\
                  [github.trigger]\nevents = [\"issues\"]\n[github.memory]\n\
-                 [github.secondary_pull_request]\nrepo = \"cgwalters-forge/misctool\"\n\
+                 [github.secondary_pull_request]\nrepo = \"example-tools/tool\"\n\
                  base = \"main\"\nbranch_prefix = \"agentic-job/\"\nmax = 1\n\
                  max_patch_bytes = 65536\nmax_patch_files = 10\n",
                 Forge::Github,
@@ -1130,10 +1136,10 @@ events = ["issues"]
                 true,
             ),
             (
-                "[forgejo]\npush_repo = \"bot/bootc\"\n\
+                "[forgejo]\npush_repo = \"bot/example\"\n\
                  [forgejo.outputs]\ncreate_pull_request = { max = 1 }\nnoop = { max = 1 }\n",
                 Forge::Forgejo,
-                Some("bot/bootc"),
+                Some("bot/example"),
                 false,
             ),
             (
@@ -1149,10 +1155,10 @@ events = ["issues"]
                 false,
             ),
             (
-                "[gitlab]\npush_repo = \"bot/bootc\"\n\
+                "[gitlab]\npush_repo = \"bot/example\"\n\
                  [gitlab.outputs]\ncreate_pull_request = { max = 1 }\nnoop = { max = 1 }\n",
                 Forge::Gitlab,
-                Some("bot/bootc"),
+                Some("bot/example"),
                 false,
             ),
             (
@@ -1221,7 +1227,7 @@ events = ["issues"]
             ),
             (
                 "the old top-level push_repo",
-                format!("push_repo = \"bot/bootc\"\n{BOUNDS}"),
+                format!("push_repo = \"bot/example\"\n{BOUNDS}"),
                 "unknown field `push_repo`",
             ),
             (
@@ -1243,7 +1249,7 @@ events = ["issues"]
             ),
             (
                 "an unknown key in [github]",
-                format!("{neutral}[github]\npush_repo = \"bot/bootc\"\n[github.outputs]\n{noop}"),
+                format!("{neutral}[github]\npush_repo = \"bot/example\"\n[github.outputs]\n{noop}"),
                 "unknown field `push_repo`",
             ),
             (
@@ -1300,7 +1306,7 @@ events = ["issues"]
             ),
             (
                 "a [forgejo] section without outputs",
-                format!("{neutral}[forgejo]\npush_repo = \"bot/bootc\"\n"),
+                format!("{neutral}[forgejo]\npush_repo = \"bot/example\"\n"),
                 "missing field `outputs`",
             ),
             (

@@ -408,7 +408,7 @@ mod tests {
             pr,
             PullRequest {
                 repo: "o/tool".into(),
-                own_repo: "bootc-dev/bootc".into(),
+                own_repo: "example-org/example".into(),
                 clone_url: "https://github.com/o/tool".into(),
                 base: "main".into(),
                 base_commit: BASE.into(),

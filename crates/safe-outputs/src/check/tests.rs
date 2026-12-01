@@ -13,7 +13,7 @@ use super::fixtures::{policy, push_policy};
 use super::*;
 use crate::contract::OutputLimit;
 
-const REPO: &str = "bootc-dev/bootc";
+const REPO: &str = "example-org/example";
 const BASE: &str = "1111111111111111111111111111111111111111";
 const HEAD: &str = "2222222222222222222222222222222222222222";
 const BRANCH: &str = "agent-run-7";
@@ -348,7 +348,7 @@ fn refusals() {
             "a base in another repository",
             with(&|case| case.base = Some(base("other/repo", "main", BASE))),
             policy(),
-            "base.json is not {repo: bootc-dev/bootc, ref: main, commit: SHA}",
+            "base.json is not {repo: example-org/example, ref: main, commit: SHA}",
         ),
         (
             "a base on another branch",
@@ -799,7 +799,7 @@ fn comments_go_to_the_trusted_target_only() {
             );
         }
     }
-    assert!(comment(json!({"repo": "Bootc-Dev/Bootc"})).is_empty());
+    assert!(comment(json!({"repo": "Example-Org/Example"})).is_empty());
     for (extra, want) in [
         (
             json!({"item_number": 8}),

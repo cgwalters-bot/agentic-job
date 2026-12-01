@@ -50,22 +50,23 @@ mod tests {
     #[test]
     fn only_the_policy_repository_and_a_full_head() {
         let policy = policy();
-        let target = checked_target(Some(("Bootc-Dev/Bootc", 7)), Some(HEAD), &policy).unwrap();
+        let target = checked_target(Some(("Example-Org/Example", 7)), Some(HEAD), &policy).unwrap();
         assert_eq!(
             target,
             CheckedTarget {
-                repo: "bootc-dev/bootc".into(),
+                repo: "example-org/example".into(),
                 number: 7,
                 head: HEAD.into(),
             }
         );
         for (comment, head) in [
             (None, Some(HEAD)),
-            (Some(("other/repo", 7)), Some(HEAD)),
-            (Some(("bootc-dev/bootc", 0)), Some(HEAD)),
-            (Some(("bootc-dev/bootc", 7)), None),
-            (Some(("bootc-dev/bootc", 7)), Some("abcdef01")),
-            (Some(("bootc-dev/bootc", 7)), Some(&HEAD.to_uppercase())),
+            (Some(("other/example", 7)), Some(HEAD)),
+            (Some(("example-org/other", 7)), Some(HEAD)),
+            (Some(("example-org/example", 0)), Some(HEAD)),
+            (Some(("example-org/example", 7)), None),
+            (Some(("example-org/example", 7)), Some("abcdef01")),
+            (Some(("example-org/example", 7)), Some(&HEAD.to_uppercase())),
         ] {
             assert!(
                 checked_target(comment, head, &policy).is_err(),

@@ -2079,10 +2079,6 @@ missing_data = { max = 3 }
         ] {
             let text = std::fs::read_to_string(data.join(file)).unwrap();
             let mut fixture: Policy = serde_json::from_str(&text).unwrap();
-            // Destination names are incidental to these shared contract
-            // fixtures; this module uses its own neutral caller identity.
-            fixture.repo = REPO.to_owned();
-            fixture.clone_url = request().clone_url.to_owned();
             fixture.allowed_domains = link_domains().to_vec();
             fixture.push_repo = push_repo.map(str::to_owned);
             if push_repo.is_some() {

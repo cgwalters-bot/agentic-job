@@ -5,7 +5,7 @@
 use crate::contract::Policy;
 use crate::{Forge, link_domains};
 
-/// A run on `bootc-dev/bootc`'s `main` that may open a pull request.
+/// A run on `example-org/example`'s `main` that may open a pull request.
 const POLICY: &str = include_str!("../../tests/data/policy.json");
 
 /// A run that pushes to pull request 42's branch, `agent-run-12`.

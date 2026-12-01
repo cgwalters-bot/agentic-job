@@ -1287,7 +1287,7 @@ mod tests {
     const BRANCH: &str = "agent-run-7";
     const PATCH_NAME: &str = "aw-agent-run-7.patch";
     const RUN: &str = "https://forge.example/o/r/actions/runs/7";
-    const PUSH_REPO: &str = "bot/bootc";
+    const PUSH_REPO: &str = "bot/example";
 
     /// The caller's no-follow read, as far as these tests need it.
     pub(super) fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
@@ -1376,7 +1376,7 @@ mod tests {
         json!({"type": "add_comment", "body": "Done."})
     }
 
-    const REPO: &str = "bootc-dev/bootc";
+    const REPO: &str = "example-org/example";
 
     fn issue_item() -> Value {
         json!({"type": CREATE_ISSUE, "repo": REPO, "title": "Flaky @user test",
@@ -1488,7 +1488,7 @@ mod tests {
     pub(super) fn target(comment_target: Option<u64>) -> Target<'static> {
         Target {
             forge: Forge::Forgejo,
-            repo: "bootc-dev/bootc",
+            repo: REPO,
             push_repo: Some(PUSH_REPO),
             comment_target,
             run_url: RUN,
@@ -1642,8 +1642,8 @@ mod tests {
     fn own_branches_on_gitlab() {
         let own = |policy: &mut Policy, target: &mut Target<'static>| {
             policy.push_repo = None;
-            policy.safe_outputs.own_branch_repos = vec![vec!["Bootc-Dev/*".to_owned()]];
-            target.push_repo = Some("bootc-dev/bootc");
+            policy.safe_outputs.own_branch_repos = vec![vec!["Example-Org/*".to_owned()]];
+            target.push_repo = Some(REPO);
         };
         let not_accepted = "is the target itself, which the caller's own-branch-repos bounds \
                             do not accept";
@@ -1679,7 +1679,7 @@ mod tests {
             (
                 BRANCH,
                 |policy, _| policy.push_repo = Some(PUSH_REPO.to_owned()),
-                "is of the owner of bootc-dev/bootc",
+                "is of the owner of example-org/example",
             ),
             (
                 BRANCH,
@@ -1687,7 +1687,7 @@ mod tests {
                     policy.forge = crate::Forge::Forgejo;
                     target.forge = Forge::Forgejo;
                 },
-                "is of the owner of bootc-dev/bootc",
+                "is of the owner of example-org/example",
             ),
         ];
         for (branch, change, want) in cases {
@@ -1703,7 +1703,7 @@ mod tests {
                     let Op::PullRequest(pr) = &ops[0] else {
                         panic!("{ops:?}")
                     };
-                    assert_eq!(pr.push_repo, "bootc-dev/bootc");
+                    assert_eq!(pr.push_repo, REPO);
                     assert_eq!(pr.title, "Draft: Fix it");
                 }
                 Err(errors) if !want.is_empty() => {
@@ -1721,7 +1721,7 @@ mod tests {
         let Op::Push(push) = &ops[0] else {
             panic!("{ops:?}")
         };
-        assert_eq!(push.push_repo, "bootc-dev/bootc");
+        assert_eq!(push.push_repo, REPO);
     }
 
     #[test]
@@ -2304,8 +2304,8 @@ mod tests {
             ),
             (
                 &[comment_item()],
-                |_, _, target| target.repo = "bootc-dev/other",
-                "the policy is for bootc-dev/bootc",
+                |_, _, target| target.repo = "example-org/other",
+                "the policy is for example-org/example",
             ),
             (
                 &[comment_item()],
@@ -2494,8 +2494,8 @@ mod tests {
             ),
             (
                 &[pull_request_item()],
-                |_, _, target| target.push_repo = Some("other/bootc"),
-                "--push-repo other/bootc is not the push_repo the bounds name (bot/bootc)",
+                |_, _, target| target.push_repo = Some("other/example"),
+                "--push-repo other/example is not the push_repo the bounds name (bot/example)",
             ),
             (
                 &[pull_request_item()],
@@ -2505,18 +2505,18 @@ mod tests {
             (
                 &[pull_request_item()],
                 |_, policy, target| {
-                    policy.push_repo = Some("Bootc-Dev/Bootc".to_owned());
-                    target.push_repo = Some("bootc-dev/bootc");
+                    policy.push_repo = Some("Example-Org/Example".to_owned());
+                    target.push_repo = Some(REPO);
                 },
-                "is of the owner of bootc-dev/bootc",
+                "is of the owner of example-org/example",
             ),
             (
                 &[pull_request_item()],
                 |_, policy, target| {
-                    policy.push_repo = Some("bootc-dev/bootc-fork".to_owned());
-                    target.push_repo = Some("bootc-dev/bootc-fork");
+                    policy.push_repo = Some("example-org/example-fork".to_owned());
+                    target.push_repo = Some("example-org/example-fork");
                 },
-                "is of the owner of bootc-dev/bootc",
+                "is of the owner of example-org/example",
             ),
         ];
         for (items, change, want) in cases {
@@ -2572,13 +2572,12 @@ mod tests {
         ] {
             let dir = checked_push(&[
                 push_item(),
-                json!({"type": CREATE_REVIEW_COMMENT, "repo": "bootc-dev/bootc",
+                json!({"type": CREATE_REVIEW_COMMENT, "repo": REPO,
                     "pull_request_number": number, "path": "src/x", "line": 2, "body": "Finding."}),
             ]);
             let path = dir.path().join(REPORT_FILE);
             let mut report: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            report["inline_target"] =
-                json!({"repo": "bootc-dev/bootc", "number": number, "head": HEAD});
+            report["inline_target"] = json!({"repo": REPO, "number": number, "head": HEAD});
             std::fs::write(&path, report.to_string()).unwrap();
             let mut policy = push_policy();
             policy.safe_outputs.others.insert(
@@ -2697,16 +2696,16 @@ mod tests {
             ),
             (
                 push_item(),
-                |_, _, target| target.push_repo = Some("other/bootc"),
-                "--push-repo other/bootc is not the push_repo the bounds name (bot/bootc)",
+                |_, _, target| target.push_repo = Some("other/example"),
+                "--push-repo other/example is not the push_repo the bounds name (bot/example)",
             ),
             (
                 push_item(),
                 |_, policy, target| {
-                    policy.push_repo = Some("bootc-dev/fork".to_owned());
-                    target.push_repo = Some("bootc-dev/fork");
+                    policy.push_repo = Some("example-org/fork".to_owned());
+                    target.push_repo = Some("example-org/fork");
                 },
-                "is of the owner of bootc-dev/bootc",
+                "is of the owner of example-org/example",
             ),
             // The pull request and branch are the policy's.
             (

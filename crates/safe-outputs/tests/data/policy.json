@@ -1,6 +1,6 @@
 {
-  "repo": "bootc-dev/bootc",
-  "clone_url": "https://github.com/bootc-dev/bootc",
+  "repo": "example-org/example",
+  "clone_url": "https://github.com/example-org/example",
   "base": "main",
   "kind": "branch",
   "max_outputs": 3,
