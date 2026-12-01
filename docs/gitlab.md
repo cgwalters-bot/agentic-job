@@ -83,22 +83,6 @@ set `[session] listen = true` and `bind = "ADDRESS:PORT"`, and supply a
 fresh per-run `AGENTIC_JOB_ATTACH_TOKEN`; a missing/short secret
 is still refused. A taskless session waits for the client's first prompt.
 
-`run` names a new pull request's branch `agent-run-ID` and its patch
-`aw-agent-run-ID.patch` from the metadata's `run_id`. In a producer
-pipeline that a [cross-pipeline caller](../specs/gitlab-caller.md)
-fetches, the caller accepts only the branch named after the producer
-pipeline's ID, so write the metadata from it, for the pipeline's one
-`run`. No space follows the colon, so the line stays a plain YAML
-`script:` item:
-
-```sh
-printf '{"run_id":%s}\n' "$CI_PIPELINE_ID" > meta.json
-```
-
-A deterministic producer sets `agent-run-$CI_PIPELINE_ID` as its
-`create_pull_request` line's `branch` and names its patch
-`aw-agent-run-$CI_PIPELINE_ID.patch`.
-
 The runner host must provide **one job per runner**, a fresh environment
 for each run, an egress allowlist (including blocking cloud metadata), and
 no credentials beyond the run's own. Do not mount a Kubernetes service
@@ -129,6 +113,30 @@ Any readiness check must delegate only host-control evidence (privileges,
 process isolation and local network enforcement), never its reachable
 credential refusals. External mode does not supply an inference identity or
 establish live GitLab deployment proof.
+
+## Cross-pipeline producer metadata
+
+A [cross-pipeline caller](../specs/gitlab-caller.md) accepts a merge request
+only on `agent-run-$CI_PIPELINE_ID`, using the **producer** pipeline's ID.
+A deterministic producer sets that branch in its `create_pull_request`
+line and names its patch `aw-agent-run-$CI_PIPELINE_ID.patch`. It does
+not need the agent host setup above.
+
+When agent inference on GitLab is supported, a producer using `run` can
+get both names from the metadata's `run_id`. Add these steps to the
+producer's one agent job after setting `RUNNER_HOME` to its prepared home
+directory and writing the policy and task. Mount a
+[trusted configuration](interface.md#files-read) read-only at `runner.toml`.
+
+```yaml
+agent:
+  script:
+    - |-
+      printf '{"run_id":%s}\n' "$CI_PIPELINE_ID" > meta.json
+    - >-
+      agentic-job run --config runner.toml --runner-home "$RUNNER_HOME"
+      --policy policy.json --task task.md --meta meta.json --out out
+```
 
 ## Pinned release binaries
 

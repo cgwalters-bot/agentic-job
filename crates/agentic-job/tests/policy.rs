@@ -1143,9 +1143,11 @@ fn documented_gitlab_caller_fits_its_bounds() {
         config.sandbox.isolation,
         agentic_job::config::Isolation::External
     );
-    let pipeline = YamlLoader::load_from_str(blocks("```yaml\n")[0])
-        .unwrap()
-        .remove(0);
+    let pipeline = blocks("```yaml\n")
+        .into_iter()
+        .flat_map(|block| YamlLoader::load_from_str(block).unwrap())
+        .find(|doc| !doc["variables"]["AGENTIC_JOB_RELEASE"].is_badvalue())
+        .expect("the deterministic pipeline pins an agentic-job release");
     for (_, job) in pipeline.as_hash().unwrap() {
         for key in ["before_script", "script"] {
             let script = job[key]

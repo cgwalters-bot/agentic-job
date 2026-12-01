@@ -10,7 +10,7 @@ receipt, and policy and check take its receipt; offline API fixtures cover
 the [Acceptance](#acceptance) refusals. `external-release` and apply take
 a GitLab receipt only with the caller's [detection result](#detection-result),
 which no live detect job can produce yet, since GitLab has no broker
-registration for `detect`. The [guide](../docs/gitlab.md#explicit-external-host-isolation)
+registration for `detect`. The [guide](../docs/gitlab.md#cross-pipeline-producer-metadata)
 has the producer write `CI_PIPELINE_ID` as its `run`'s `--meta`
 `run_id`, which names the branch; `run` itself does not check it,
 the caller's release gate does. The Testing Farm launcher

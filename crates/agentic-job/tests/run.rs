@@ -2985,7 +2985,7 @@ fn unchanged_candidate_crosses_producer_collector_checker_and_apply() {
 /// the body, written for reviewers, reaches history.
 #[test]
 fn a_change_is_handed_back_and_the_check_accepts_it() {
-    change_is_handed_back(None);
+    change_is_handed_back(None, None);
 }
 
 #[test]
@@ -3058,52 +3058,34 @@ fn producer_refuses_unchanged_candidates_for_changed_stopped_or_incomplete_work(
 
 #[test]
 fn external_isolation_is_recorded_and_check_can_see_it() {
-    change_is_handed_back(Some(Delegation::Declared));
+    // Use a distinct producer pipeline ID so the branch and patch assertions
+    // cannot pass by falling back to the usual metadata fixture.
+    change_is_handed_back(Some(Delegation::Declared), Some("5002"));
 }
 
-/// The GitLab guide's producer metadata names the branch after the
-/// producer pipeline, the one a cross-pipeline caller's check accepts
-/// (`gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_detection`
-/// in tests/external.rs).
+const GITLAB_PRODUCER_METADATA: &str = r#"printf '{"run_id":%s}\n' "$CI_PIPELINE_ID" > meta.json"#;
+
 #[test]
-fn gitlab_producer_metadata_names_the_branch_after_its_pipeline() {
-    const PIPELINE: &str = "5002";
+fn documented_gitlab_producer_passes_pipeline_metadata_to_run() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let guide = std::fs::read_to_string(root.join("docs/gitlab.md")).unwrap();
-    let line = guide
-        .lines()
-        .find(|line| line.contains("CI_PIPELINE_ID") && line.ends_with("> meta.json"))
-        .expect("the guide writes the producer's meta.json");
-    let proxy = Proxy::start();
-    proxy.admit_unproven();
-    let job = Job::new("gitlab-producer");
-    let written = Command::new("sh")
-        .args(["-c", line])
-        .env("CI_PIPELINE_ID", PIPELINE)
-        .current_dir(&job.dir)
-        .status()
-        .unwrap();
-    assert!(written.success(), "{line}");
-    job.own_repository();
-    job.allow(pull_requests());
-    let request = json!({"type": "create_pull_request", "title": "docs: Add a greeting",
-        "body": "Why."});
-    job.script(&json!([
-        canary(),
-        {"write": {"title": "Write", "path": "{cwd}/GREETING.md", "content": "Hello.\n"}},
-        {"write": {"title": "Write", "path": "{home}/out/safe-outputs.jsonl",
-            "content": format!("{request}\n")}},
-        {"say": "Done."},
-    ]));
-    let got = job.own_run(&Delegation::Declared.config(&plain(&proxy)));
-    assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
-    let branch = format!("agent-run-{PIPELINE}");
-    let outputs = job.text("out/safe-outputs/outputs.jsonl");
-    let first: Value = serde_json::from_str(outputs.lines().next().unwrap()).unwrap();
-    assert_eq!(first["branch"], branch.as_str());
-    assert!(
-        job.path(&format!("out/safe-outputs/aw-{branch}.patch"))
-            .is_file()
+    let yaml = guide
+        .split_once("## Cross-pipeline producer metadata\n")
+        .and_then(|(_, section)| section.split_once("```yaml\n"))
+        .and_then(|(_, block)| block.split_once("\n```"))
+        .expect("the guide shows a GitLab producer job")
+        .0;
+    let docs = yaml_rust2::YamlLoader::load_from_str(yaml).unwrap();
+    let script = docs[0]["agent"]["script"].as_vec().unwrap();
+    assert_eq!(
+        script.iter().map(|line| line.as_str()).collect::<Vec<_>>(),
+        [
+            Some(GITLAB_PRODUCER_METADATA),
+            Some(concat!(
+                r#"agentic-job run --config runner.toml --runner-home "$RUNNER_HOME" "#,
+                "--policy policy.json --task task.md --meta meta.json --out out"
+            ))
+        ]
     );
 }
 
@@ -3112,7 +3094,7 @@ fn gitlab_producer_metadata_names_the_branch_after_its_pipeline() {
 fn detected_isolation_starts_task_and_session() {
     assert!(rustix::process::geteuid().as_raw() != 0);
     gitlab_shell_hints_do_not_delegate_isolation();
-    change_is_handed_back(Some(Delegation::Detected));
+    change_is_handed_back(Some(Delegation::Detected), None);
     taskless_sessions([(None, Some(Delegation::Detected))]);
     credential_and_session_refusals(Delegation::Detected);
 }
@@ -3180,7 +3162,7 @@ fn gitlab_shell_hints_do_not_delegate_isolation() {
     assert!(!job.path("home").exists());
 }
 
-fn change_is_handed_back(delegation: Option<Delegation>) {
+fn change_is_handed_back(delegation: Option<Delegation>, pipeline_id: Option<&str>) {
     let external = delegation.is_some();
     let body = "The greeting was missing, so add one.\n\n---\n--- a/.github/workflows/x.yml\n\
                 +++ b/.github/workflows/x.yml\n@@ -0,0 +1 @@\n+on: push\n\
@@ -3194,6 +3176,17 @@ fn change_is_handed_back(delegation: Option<Delegation>) {
     } else {
         "handback"
     });
+    if let Some(id) = pipeline_id {
+        // Execute the test-owned command, never text read from the guide.
+        let status = Command::new("sh")
+            .args(["-ec", GITLAB_PRODUCER_METADATA])
+            .env_clear()
+            .env("CI_PIPELINE_ID", id)
+            .current_dir(&job.dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
     job.own_repository();
     job.allow(pull_requests());
     job.script(&json!([
@@ -3285,7 +3278,9 @@ fn change_is_handed_back(delegation: Option<Delegation>) {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    let mut expected = vec!["aw-agent-run-4242.patch", "base.json", "outputs.jsonl"];
+    let branch = format!("agent-run-{}", pipeline_id.unwrap_or(RUN_ID));
+    let patch_name = format!("aw-{branch}.patch");
+    let mut expected = vec![patch_name.as_str(), "base.json", "outputs.jsonl"];
     if external {
         expected.push("host-isolation.json");
         expected.sort();
@@ -3293,12 +3288,12 @@ fn change_is_handed_back(delegation: Option<Delegation>) {
     assert_eq!(names, expected);
     let outputs = job.text("out/safe-outputs/outputs.jsonl");
     let first: Value = serde_json::from_str(outputs.lines().next().unwrap()).unwrap();
-    assert_eq!(first["branch"], "agent-run-4242");
+    assert_eq!(first["branch"], branch);
     assert_eq!(first["title"], "docs: Add a greeting");
     let base = job.json("out/safe-outputs/base.json");
     assert_eq!(base["repo"], format!("local/{}", job.name));
     assert_eq!(base["ref"], "main");
-    let patch = job.text(PATCH);
+    let patch = job.text(&format!("out/safe-outputs/{patch_name}"));
     assert!(
         patch.contains(&format!(
             "\nX-GH-AW-Base-Commit: {}\nFrom: A Bot <bot@example.com>\n",
