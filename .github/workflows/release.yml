@@ -69,8 +69,9 @@ jobs:
 
   # Signs the manifest, so that a caller pinning the tag takes the binaries
   # by checksums this workflow on main made for the tag's commit, not by
-  # whatever a release editor uploads. Its own job: the publish job runs the
-  # binary, which must not see the OIDC request credential.
+  # whatever a release editor uploads. Its own job: the check job runs the
+  # downloaded executables and holds no write or OIDC credential; the
+  # publish and attest jobs, which hold them, run nothing of the build's.
   attest:
     needs: build
     runs-on: ubuntu-26.04
