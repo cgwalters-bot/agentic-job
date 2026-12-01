@@ -134,7 +134,16 @@ class RepositoryLinksTest(unittest.TestCase):
         docs = ROOT / "site/dist/docs"
         inference = (docs / "inference/index.html").read_text()
         praxis = (docs / "inference-praxis/index.html").read_text()
-        for fragment in ("configuration", "registration-modes", "what-you-can-rely-on", "forges"):
+        for fragment in (
+            "what-a-broker-provides",
+            "what-run-does",
+            "configuration",
+            "registration-modes",
+            "what-you-can-rely-on",
+            "forges",
+            "which-workflows-a-broker-admits",
+            "prompt-caching",
+        ):
             with self.subTest(fragment=fragment):
                 self.assertRegex(
                     inference,

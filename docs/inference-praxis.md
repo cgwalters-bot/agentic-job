@@ -151,3 +151,12 @@ See the [egress write policy](secure-host.md#the-egress-write-policy-for-an-agen
 for routing a public broker or using `egress.direct` for a tailnet IPv4
 address. If you join a tailnet, do it in trusted steps before host lockdown,
 with no join credential left readable by the agent.
+
+## Prompt caching
+
+`summary.json` reports `cache_ratio` from the broker's `cache_read` and
+`input` token counts, or marks agent-reported figures as such when the broker
+has no record. Caching is set by agent and provider configuration. For
+OpenCode models that need encrypted reasoning replay, set
+`"options": {"include": ["reasoning.encrypted_content"]}` in the configuration
+repository.

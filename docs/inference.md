@@ -234,12 +234,8 @@ See [Praxis runner egress and broker routing](inference-praxis.md#reaching-the-b
 
 ## Prompt caching
 
-`summary.json` reports `cache_ratio` from the broker's `cache_read` and
-`input` token counts, or marks agent-reported figures as such when the broker
-has no record. Caching is set by agent and provider configuration. For
-opencode models that need encrypted reasoning replay, set
-`"options": {"include": ["reasoning.encrypted_content"]}` in the configuration
-repository.
+See [Praxis prompt caching](inference-praxis.md#prompt-caching) for the
+current integration's cache reporting and configuration.
 
 ## A provider API key
 
