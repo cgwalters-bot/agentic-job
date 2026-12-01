@@ -1760,6 +1760,7 @@ fn runner_gate_starts_an_agent_only_without_credential_exposures() {
     let proxy = Proxy::start();
     proxy.admit_unproven();
     let config = own_config(&plain(&proxy)).replace(NO_PROXY, "[egress]\nwrite-policy = true\n");
+    let no_policy = config.replace("write-policy = true", "write-policy = false");
     // A passing baseline is required, not skipped when the host refuses.
     let job = Job::new("gate-success");
     job.own_repository();
@@ -1776,44 +1777,67 @@ fn runner_gate_starts_an_agent_only_without_credential_exposures() {
         "success"
     );
 
-    for case in ["environment", "store", "process"] {
+    let fixture = secure_host::check::canary().unwrap();
+    for case in ["environment", "store", "process", "no-policy"] {
         let job = Job::new(&format!("gate-fresh-{case}"));
         job.own_repository();
         job.script(&json!([canary()]));
-        let mut command = job.own_command(&config);
+        let mut command = job.own_command(if case == "no-policy" {
+            &no_policy
+        } else {
+            &config
+        });
         command.arg("--runner-gate");
         let mut child = None;
-        match case {
+        let expected = match case {
             "environment" => {
-                command.env("DEPLOY_PASSWORD", "opaque-fixture");
+                command.env("DEPLOY_PASSWORD", &fixture);
+                Some("DEPLOY_PASSWORD".to_owned())
             }
             "store" => {
-                std::fs::write(job.path("home/.netrc"), "opaque-fixture").unwrap();
+                job.write("home/.netrc", &fixture);
+                Some(".netrc".to_owned())
             }
             "process" => {
-                child = Some(
-                    Command::new("sleep")
-                        .arg("60")
-                        .env("DEPLOY_PASSWORD", "opaque-fixture")
-                        .spawn()
-                        .unwrap(),
-                );
+                let process = Command::new("sleep")
+                    .arg("60")
+                    .env_clear()
+                    .env("DEPLOY_PASSWORD", &fixture)
+                    .spawn()
+                    .unwrap();
+                let pid = process.id();
+                child = Some(process);
+                // A protected sibling is an isolation control, not a
+                // reachable-credential control.
+                sibling_environment_readable(pid)
+                    .then(|| format!("process {pid} holds a credential-named variable"))
             }
+            "no-policy" => Some("egress.write-policy is off".to_owned()),
             _ => unreachable!(),
-        }
+        };
         let output = command.output();
         if let Some(mut child) = child {
             let _ = child.kill();
             child.wait().unwrap();
         }
         let got = Finished::of(output.unwrap());
-        assert_eq!(got.code, Some(EXIT_ERROR), "{case}: {}", got.all());
-        assert!(
-            got.stderr.contains("run --runner-gate refuses"),
-            "{}",
-            got.all()
-        );
-        assert!(!job.path("out/work/harness/harness.json").exists());
+        assert!(!got.all().contains(&fixture), "{case}: fixture disclosed");
+        if let Some(expected) = expected {
+            assert_eq!(got.code, Some(EXIT_ERROR), "{case}: {}", got.all());
+            assert!(
+                got.stderr.contains("run --runner-gate refuses"),
+                "{}",
+                got.all()
+            );
+            assert!(got.stderr.contains(&expected), "{case}: {}", got.all());
+            assert!(!job.path("out/work/harness/harness.json").exists());
+        } else {
+            assert_eq!(got.code, Some(EXIT_SUCCESS), "{case}: {}", got.all());
+            assert_eq!(
+                job.json("out/work/harness/harness.json")["result"],
+                "success"
+            );
+        }
     }
 }
 

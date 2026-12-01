@@ -100,6 +100,46 @@ The agent can read the token from `run`'s environment. Do not rely on a passing
 check to protect credentials accessible to the runner's user. See
 [what the sandbox tests](sandbox.md#what-is-tested).
 
+## Verify the runner-only launch gate
+
+Use a fresh disposable host for the [opt-in gate](secure-host.md#the-runner-only-launch-gate).
+Use a dedicated trial workflow that mirrors the intended hosted agent job and
+runner image, without an apply job or production credentials. Run as the
+locked runner user with only a trusted canary in place of the agent. Keep the
+runner-read policy enabled. An opt-in flag, a passing `sandbox check`, or a
+passing local fixture is not hosted launch evidence.
+
+Collect all of the following for the same hosted configuration:
+
+- **Launch and credentials:** The clean canary starts with the gate on.
+  Account for forge, supervisor, CI runtime and OIDC, and inference lifecycle
+  credentials across the job, not just in the canary's environment. Use dummy
+  credentials for controls, one case at a time. Check for the expected refusal,
+  no canary start, and no dummy value in the diagnostics.
+- **Memory:** Record independent evidence of same-UID memory denial from
+  the runner UID, using disposable processes and a positive control for the
+  measurement itself. Credential scans and different-UID denial do not count.
+- **Egress:** Demonstrate an allowed request and a policy-denied request
+  from the runner UID, using test endpoints. Show that direct egress and
+  metadata restrictions are in force; an unexplained timeout or a rule file
+  alone is not evidence. In a separate trial, make one probe inconclusive while
+  the others still give decisive results, and check for its specific refusal
+  and no canary start. Keep hosts with unproven subordinate-UID enforcement refused.
+
+The `runner_gate_starts_an_agent_only_without_credential_exposures` ignored
+test in the `run` integration suite is a local control for a **fresh, already
+secured** host, not a substitute for the hosted run. It requires a passing clean
+launch before checking credential and missing-policy refusals. A sibling with
+an unreadable environment is an isolation control, not evidence of credential
+detection. The ordinary
+`metadata_and_egress_must_be_refused_not_unknown` test covers inconclusive
+probe results without touching the host's firewall.
+
+Record the workflow revision, runner image and binary versions, run link,
+expected and observed outcomes, and skipped or inconclusive controls. Record
+statuses, not credential values, process dumps, or raw environments. Leave
+the default off until the hosted evidence is available and reviewed.
+
 ## A session's bridge
 
 The check does not probe the [session bridge](../specs/session.md). An agent

@@ -228,7 +228,8 @@ make one pass. The reusable workflow's `runner-gate` input turns the gate
 on; a gated caller also sets `github-reads: false`, since the agent's job
 token fails the gate. `dispatch.yml` does both for a non-scripted run of a
 caller whose `RUNNER_GATE` variable is `true`. [`run/gate.rs`](../crates/agentic-job/src/run/gate.rs)
-documents each check.
+documents each check. Before enabling the gate beyond a trial, collect
+[hosted launch evidence](sandbox-check.md#verify-the-runner-only-launch-gate).
 
 ## The secure-host binary
 

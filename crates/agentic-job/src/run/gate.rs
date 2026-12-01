@@ -1574,6 +1574,24 @@ mod tests {
         assert!(reachable[0].contains("metadata"));
         assert!(reachable[1].contains("IPv6"));
         assert!(reachable[2].contains("egress proxy"));
+        // An unknown result must refuse even when every other probe
+        // reports a decisive denial. Identify the probe that could not tell.
+        for (unknown, label) in [
+            (METADATA_V4, "the cloud metadata service ("),
+            (METADATA_V6, "the cloud metadata service over IPv6 ("),
+            (AROUND_PROXY, "an address around the egress proxy ("),
+        ] {
+            let found = egress_probe_findings(false, |address| {
+                if address == unknown {
+                    Err(std::io::Error::new(ErrorKind::TimedOut, "opaque fixture"))
+                } else {
+                    Err(std::io::Error::from(ErrorKind::ConnectionRefused))
+                }
+            });
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains(label), "{found:?}");
+            assert!(!found[0].contains("opaque fixture"), "{found:?}");
+        }
         let ipv4_only = egress_probe_findings(true, |address| {
             assert_ne!(address, METADATA_V6);
             Ok(())
