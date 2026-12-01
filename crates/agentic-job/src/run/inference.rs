@@ -2,16 +2,10 @@
 //! token, read the proxy's count of the run's model requests while the
 //! agent works, and end the run so the token admits nothing more.
 //!
-//! `github-oidc` and `plain` speak praxis-credential-broker's run API
-//! (its INTERNALS.md, "Run tokens"): `POST /v1/runs`, then `GET` and
-//! `DELETE /v1/runs/self` with the token. `github-oidc` sends the job's
-//! identity token, which the sandbox user cannot get, so the agent cannot
-//! register a run of its own. Or an earlier job with the identity token
-//! registers (`agentic-job register`, [`super::register`]) and passes on
-//! the run token alone, which `run` takes over after checking the run is
-//! active: the agent's job then holds no identity token to get. `plain`
-//! sends a name and no proof, and is
-//! for a client with no identity token. `token-file` has no run API: the
+//! `github-oidc` and `plain` use the broker's run API through [`praxis`].
+//! An earlier job can register (`agentic-job register`, [`super::register`])
+//! and pass on the run token alone, so the agent's job need not hold identity
+//! credentials. `token-file` has no run API: the
 //! token is read from a file, nothing counts the run's requests and
 //! nothing ends it. `external` has neither a run API nor a token: a
 //! trusted owner off the runner registers, caps and ends the run, the
@@ -20,19 +14,17 @@
 //! nothing. `api-key` has no broker: `run` serves the proxy
 //! itself ([`super::api_key`]) and gives the agent its address.
 //!
-//! The old tree's `praxis.mjs` took a proxy without the run API (404) as
-//! one that needs no token, and ran the agent uncapped. Here a run that
-//! cannot announce itself does not start.
-//!
 //! The token is held in memory only. It reaches the sandbox user in one
 //! file of the agent's configuration (`super::agent`) and nowhere else.
+
+mod praxis;
 
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -43,18 +35,9 @@ use super::mcp;
 use crate::config::{self, Provider, Register};
 use crate::sandbox::network;
 
-/// The proxy's run API, under its root.
-const RUNS_PATH: &str = "/v1/runs";
-const RUN_SELF_PATH: &str = "/v1/runs/self";
-/// Where the proxy serves each API, unless the configuration says.
-const ANTHROPIC_PATH: &str = "/anthropic";
-const OPENAI_PATH: &str = "/v1";
-/// Names the run of a registration without proof.
-const RUN_ID_HEADER: &str = "x-run-id";
-const AUTHORIZATION: &str = "authorization";
-/// The usage record the run API answers with.
-pub const RECORD_SCHEMA: &str = "praxis-run-usage/v2";
-const STATE_ACTIVE: &str = "active";
+// The public report and the local proxy retain the legacy usage format.
+pub use praxis::{RECORD_SCHEMA, Record};
+
 /// The variables GitHub gives a job with `id-token: write`: all the
 /// binary knows of GitHub.
 pub const OIDC_URL_VAR: &str = "ACTIONS_ID_TOKEN_REQUEST_URL";
@@ -69,19 +52,15 @@ const MAX_BODY_BYTES: u64 = 1 << 20;
 const MAX_DETAIL_CHARS: usize = 200;
 /// How often the run's request count is fetched while the agent runs:
 /// several subagents at once make a request every few seconds between them.
-pub const COUNT_INTERVAL: Duration = Duration::from_secs(5);
+const COUNT_INTERVAL: Duration = Duration::from_secs(5);
 /// After this many failed polls the request cap must no longer trust the
 /// last count. Each poll has HTTP_TIMEOUT plus COUNT_INTERVAL as its bound,
 /// so lost accounting stops a capped run within this many times that bound
 /// plus scheduling delay: a guard, not the broker's hard spending cap.
 const MISSED_COUNTS_BEFORE_WARNING: u32 = 6;
-/// The answer of a proxy that has the run API but no policy for it.
-const NOT_CONFIGURED: &str = "run registration is not configured";
 /// What a token may consist of. It is written into a header and into
 /// JSON, so nothing that could end either.
 const TOKEN_LEN: std::ops::RangeInclusive<usize> = 16..=4096;
-/// The longest name the proxy takes for a run registered without proof.
-const MAX_RUN_NAME: usize = 128;
 /// What an `external` run's agent sends where its clients want a key: a
 /// public value, so copying it grants nothing. A broker must never admit
 /// a request for it.
@@ -137,7 +116,7 @@ pub enum Mode {
         audience: String,
         /// The HTTP proxy the identity-token request goes through, on a
         /// host where nothing else reaches the CI system: see
-        /// [`identity_http`].
+        /// [`praxis::identity_http`].
         identity_proxy: Option<String>,
     },
     Plain,
@@ -172,11 +151,13 @@ impl Mode {
 /// The `[inference]` table, checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
-    /// The proxy's root, without a trailing slash.
+    /// The configured root (or the local proxy root for the agent).
     pub url: String,
     pub mode: Mode,
+    /// Resolved provider routes, independent of the run control API.
     pub anthropic_url: String,
     pub openai_url: String,
+    pub mistral_url: String,
     /// `inference.front`: the agent is given a proxy `run` serves in front
     /// of the broker ([`Run::front`]), not the broker.
     pub front: bool,
@@ -435,19 +416,19 @@ impl Endpoint {
                 return Ok(Some(Self {
                     anthropic_url: url.clone(),
                     openai_url: url.clone(),
+                    mistral_url: format!("{url}{}", api_key::FRONT_MISTRAL),
                     url,
                     mode: Mode::ApiKey { provider },
                     front,
                 }));
             }
         };
-        let or_under = |key: &str, set: &Option<String>, path: &str| match set {
-            Some(set) => base_url(key, set),
-            None => Ok(format!("{url}{path}")),
-        };
+        let (anthropic_url, openai_url, mistral_url) =
+            praxis::routes(&url, anthropic_url.as_deref(), openai_url.as_deref())?;
         Ok(Some(Self {
-            anthropic_url: or_under("anthropic-url", anthropic_url, ANTHROPIC_PATH)?,
-            openai_url: or_under("openai-url", openai_url, OPENAI_PATH)?,
+            anthropic_url,
+            openai_url,
+            mistral_url,
             url,
             mode,
             front,
@@ -555,17 +536,6 @@ pub type Stopped<'a> = &'a dyn Fn() -> bool;
 pub const NEVER: Stopped<'static> = &|| false;
 
 impl Retry {
-    /// For the call that ends the run at the proxy: about a minute in
-    /// all (2, 4, 8, 16 and 32 s). A finished run has been lost to a
-    /// proxy that restarted for a few seconds just then (#1796), and
-    /// nothing of it is uploaded until the run is ended.
-    pub fn end_of_run() -> Self {
-        Self {
-            attempts: 6,
-            delay: Duration::from_secs(2),
-        }
-    }
-
     /// The wait before try N (from 1): the delay, doubled for each
     /// earlier wait, capped, and with jitter.
     fn wait(self, n: u32) -> Duration {
@@ -635,14 +605,6 @@ impl Answer {
     fn json(&self) -> Option<Value> {
         serde_json::from_str(&self.text).ok()
     }
-
-    /// Whether a refusal may be gone at the next try.
-    fn transient(&self) -> bool {
-        match self.status {
-            503 => !self.text.starts_with(NOT_CONFIGURED),
-            status => status >= 500 || status == 429,
-        }
-    }
 }
 
 fn http() -> ureq::Agent {
@@ -660,40 +622,6 @@ fn http() -> ureq::Agent {
         .max_redirects(0)
         .build()
         .into()
-}
-
-/// The client for the identity-token request: [`http`]'s, or the same
-/// through PROXY, which the configuration names for a host that reaches
-/// the CI system only through one. The job's own HTTP_PROXY is still not
-/// taken: which proxy may carry the request is the configuration's to
-/// say. The proxy is a CONNECT proxy, and REQUEST_URL must be https: the
-/// proxy then passes on TLS it cannot read, and sees neither the job's
-/// request token nor the identity token, only the CI system's host. The
-/// run API, which carries the run token, never goes through it.
-fn identity_http(proxy: Option<&str>, request_url: &str) -> Result<ureq::Agent> {
-    let Some(proxy) = proxy else {
-        return Ok(http());
-    };
-    ensure!(
-        request_url.starts_with("https://"),
-        "inference.identity-proxy: the identity token is asked for at an URL that is not https, \
-         which would show the proxy the job's credential"
-    );
-    let proxy = ureq::Proxy::new(proxy).context("inference.identity-proxy")?;
-    ensure!(
-        matches!(
-            proxy.protocol(),
-            ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
-        ),
-        "inference.identity-proxy: only an http or https CONNECT proxy is supported"
-    );
-    Ok(ureq::Agent::config_builder()
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .http_status_as_error(false)
-        .proxy(Some(proxy))
-        .max_redirects(0)
-        .build()
-        .into())
 }
 
 /// The requests the run API and the identity token take: none has a
@@ -754,7 +682,7 @@ pub fn check_worker_models(
     let url = match kind {
         Kind::Claude => format!("{}/v1/models", endpoint.anthropic_url),
         Kind::Opencode => format!("{}/models", endpoint.openai_url),
-        Kind::Vibe => format!("{}/mistral/v1/models", endpoint.url),
+        Kind::Vibe => format!("{}/models", endpoint.mistral_url),
         Kind::Fake => bail!("fake has no worker inference route"),
     };
     // Match the launcher's Claude authentication, including when talking to
@@ -801,62 +729,9 @@ pub fn check_worker_models(
     Ok(())
 }
 
-/// A usage record of the run API, kept as the proxy sent it for the run's
-/// summary.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Record(Value);
-
-impl Record {
-    fn parse(value: Value) -> Option<Self> {
-        (value.get("schema").and_then(Value::as_str) == Some(RECORD_SCHEMA)).then_some(Self(value))
-    }
-
-    pub fn as_json(&self) -> &Value {
-        &self.0
-    }
-
-    fn count(&self, key: &str) -> Option<u64> {
-        self.0.get(key).and_then(Value::as_u64)
-    }
-
-    pub fn state(&self) -> &str {
-        self.0
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-    }
-
-    pub fn expires_at_unix(&self) -> Option<u64> {
-        self.count("expires_at_unix")
-    }
-
-    /// The model requests the proxy answered for the run: those it
-    /// metered, and those answered without usage.
-    pub fn model_requests(&self) -> Option<u64> {
-        self.count("requests")?
-            .checked_add(self.0.get("unmetered").map_or(Some(0), Value::as_u64)?)
-    }
-
-    /// What names the run in the proxy's own records, for the log.
-    fn name(&self) -> String {
-        let field = |key: &str| match self.0.get(key) {
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(Value::Number(n)) => Some(n.to_string()),
-            _ => None,
-        };
-        match (field("run"), field("run_id"), field("run_attempt")) {
-            (Some(name), ..) => name,
-            (None, Some(id), Some(attempt)) => format!("{id}/{attempt}"),
-            (None, Some(id), None) => id,
-            _ => String::from("(unnamed)"),
-        }
-    }
-}
-
 /// A run the proxy knows, or a token it was given for one.
 pub struct Run {
-    http: ureq::Agent,
-    url: String,
+    broker: Option<praxis::Broker>,
     token: Token,
     register: Register,
     /// What the proxy said of the run when it registered.
@@ -882,167 +757,6 @@ pub enum Ended {
     NoRunApi,
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-/// The name a registration without proof asks for at its Nth try. The
-/// proxy keeps a name it registered, and nothing tells the caller whose
-/// reply was lost from any other: a later try needs a new one.
-fn plain_name(name: &str, attempt: u32) -> Result<String> {
-    let name = match attempt {
-        0 => name.to_owned(),
-        n => format!("{name}.retry{n}"),
-    };
-    ensure!(
-        !name.is_empty()
-            && name.len() <= MAX_RUN_NAME
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-        "the run's identifier {name:?} cannot name it at the proxy: 1 to {MAX_RUN_NAME} letters, \
-         digits and ._-"
-    );
-    Ok(name)
-}
-
-/// Why a registration answered like this failed, for whoever reads the
-/// job's log.
-fn refusal(endpoint: &Endpoint, answer: &Answer) -> String {
-    let at = format!("the inference proxy at {}", endpoint.url);
-    let detail = answer.detail();
-    let status = answer.status;
-    match (status, &endpoint.mode) {
-        (404, _) => format!(
-            "{at} has no run API (HTTP 404 from {RUNS_PATH}), so the run cannot announce itself \
-             and does not start: is inference.url the proxy's root? A proxy without the run API \
-             is used with register = \"token-file\""
-        ),
-        (503, _) if detail.starts_with(NOT_CONFIGURED) => {
-            format!("{at} has no policy for registering runs (HTTP 503: {detail})")
-        }
-        (401, Mode::GithubOidc { audience, .. }) => format!(
-            "{at} rejected the job's identity token (HTTP 401: {detail}): its audience is \
-             {audience:?}, which the proxy's must match, and it must be issued after the proxy \
-             started"
-        ),
-        (401, Mode::Plain) => format!(
-            "{at} does not register runs without proof (HTTP 401: {detail}): it needs an \
-             identity token (register = \"github-oidc\"), or its policy must admit unproven runs"
-        ),
-        (403, Mode::GithubOidc { .. }) => format!(
-            "{at} refused to register runs of this workflow (HTTP 403: {detail}): its policy \
-             must admit it"
-        ),
-        (409, _) => format!(
-            "{at} refused to register this run again (HTTP 409: {detail}): it is registered \
-             already, or has ended"
-        ),
-        _ => format!("registering the run with {at} failed (HTTP {status}: {detail})"),
-    }
-}
-
-/// Asks the CI system for the job's identity token.
-fn identity_token(http: &ureq::Agent, request: &OidcRequest, audience: &str) -> Attempt<String> {
-    let separator = if request.url.contains('?') { '&' } else { '?' };
-    let url = format!("{}{separator}audience={audience}", request.url);
-    let answer = match send(
-        http,
-        Method::Get,
-        &url,
-        &[(AUTHORIZATION, &bearer(&request.bearer))],
-    ) {
-        Ok(answer) => answer,
-        // Said apart from the inference proxy, which this is easily taken
-        // for: Forgejo builds the request URL from its ROOT_URL, which a
-        // runner may not resolve though it reaches the server URL the job
-        // otherwise uses. The host alone: the URL may carry more than a
-        // log should show.
-        Err(err) => {
-            let host = request
-                .url
-                .parse::<ureq::http::Uri>()
-                .ok()
-                .and_then(|uri| uri.host().map(str::to_owned))
-                .unwrap_or_else(|| String::from("(none)"));
-            let why = match err {
-                ureq::Error::BadUri(_) => String::from("the URL is not valid"),
-                err => err.to_string(),
-            };
-            return Attempt::Again(format!(
-                "asking for the identity token at the CI system's ID token endpoint \
-                 ({OIDC_URL_VAR}, host {host}) got no answer ({why}): that request failed, not \
-                 the inference proxy; does {host} resolve and is it reachable from this runner, \
-                 or through inference.identity-proxy where one is set?"
-            ));
-        }
-    };
-    let value = answer
-        .json()
-        .and_then(|json| json.get("value")?.as_str().map(str::to_owned))
-        .filter(|value| !value.is_empty());
-    match (answer.status, value) {
-        (200, Some(value)) => Attempt::Done(value),
-        (200, None) => Attempt::Failed("the identity token response holds no token".into()),
-        (status, _) if answer.transient() => {
-            Attempt::Again(format!("asking for the identity token: HTTP {status}"))
-        }
-        (status, _) => Attempt::Failed(format!("asking for the identity token: HTTP {status}")),
-    }
-}
-
-/// The proxy's own lifetime for a run may be shorter than the agent's
-/// timeout.
-fn warn_if_expires_early(record: &Record, timeout_s: u64) {
-    let deadline = unix_now().saturating_add(timeout_s);
-    if record.expires_at_unix().is_some_and(|at| at < deadline) {
-        eprintln!(
-            "warning: the run expires at the proxy before the agent's timeout of {timeout_s}s: \
-             its last model requests will be refused"
-        );
-    }
-}
-
-/// The record of the run an earlier job registered and passed on TOKEN
-/// of, which must still be active: a token the proxy does not know, or
-/// one whose run has ended, starts nothing.
-fn registered_earlier(http: &ureq::Agent, endpoint: &Endpoint, token: &Token) -> Attempt<Record> {
-    let at = format!("the inference proxy at {}", endpoint.url);
-    let answer = match send(
-        http,
-        Method::Get,
-        &format!("{}{RUN_SELF_PATH}", endpoint.url),
-        &[(AUTHORIZATION, &bearer(token.expose()))],
-    ) {
-        Ok(answer) => answer,
-        Err(err) => {
-            return Attempt::Again(format!(
-                "cannot reach {at} ({err}): is this machine on its network?"
-            ));
-        }
-    };
-    match (answer.status, answer.json().and_then(Record::parse)) {
-        (200, Some(record)) if record.state() == STATE_ACTIVE => Attempt::Done(record),
-        (200, Some(record)) => Attempt::Failed(format!(
-            "{at} has the run the earlier job registered as {:?}, not active: a re-run of the \
-             agent's job alone takes the token of a run that has ended; re-run all jobs",
-            record.state()
-        )),
-        (200, None) => Attempt::Failed(format!("{at} answered with no {RECORD_SCHEMA} record")),
-        (401, _) => Attempt::Failed(format!(
-            "{at} does not know the run token the earlier job registered (HTTP 401): it has \
-             ended or expired, or the proxy restarted; re-run all jobs"
-        )),
-        (status, _) if answer.transient() => Attempt::Again(format!("{at}: HTTP {status}")),
-        (status, _) => Attempt::Failed(format!(
-            "{at} refused the run token the earlier job registered (HTTP {status}: {})",
-            answer.detail()
-        )),
-    }
-}
-
 impl Run {
     /// Announces the run and gets its token, or reads the given one.
     ///
@@ -1057,16 +771,14 @@ impl Run {
         timeout_s: u64,
         stopped: Stopped,
     ) -> Result<Self> {
-        let http = http();
-        let run = |token, registered, local| Self {
-            http: http.clone(),
-            url: endpoint.url.clone(),
+        let run = |token, registered, local, broker| Self {
+            broker,
             token,
             register: endpoint.mode.register(),
             registered,
             local,
         };
-        let proof = match &endpoint.mode {
+        let registration = match &endpoint.mode {
             Mode::TokenFile { path } => {
                 let token = read_token_file(path)?;
                 eprintln!(
@@ -1075,7 +787,7 @@ impl Run {
                      lives as long as the proxy lets it",
                     path.display()
                 );
-                return Ok(run(token, None, None));
+                return Ok(run(token, None, None, None));
             }
             Mode::External => {
                 eprintln!(
@@ -1083,33 +795,16 @@ impl Run {
                      broker's address alone, and whoever registered the run off this runner \
                      must cap and end it; nothing here counts its model requests"
                 );
-                return Ok(run(Token::new(NO_CREDENTIAL)?, None, None));
+                return Ok(run(Token::new(NO_CREDENTIAL)?, None, None, None));
             }
             Mode::GithubOidc {
                 audience,
                 identity_proxy,
-            } => {
-                if let Some(token) = &identity.run_token {
-                    let record =
-                        retry.run(stopped, |_| registered_earlier(&http, endpoint, token))?;
-                    eprintln!(
-                        "Took over run {} that an earlier job registered at the inference proxy",
-                        record.name()
-                    );
-                    warn_if_expires_early(&record, timeout_s);
-                    return Ok(run(token.clone(), Some(record), None));
-                }
-                let request = identity.oidc.as_ref().with_context(|| {
-                    format!(
-                        "register = \"github-oidc\" needs {OIDC_URL_VAR} and {OIDC_TOKEN_VAR}, \
-                         where the job has the permission id-token: write, or the run token an \
-                         earlier job's `agentic-job register` got, in {RUN_TOKEN_VAR}"
-                    )
-                })?;
-                let http = identity_http(identity_proxy.as_deref(), &request.url)?;
-                Some(retry.run(stopped, |_| identity_token(&http, request, audience))?)
-            }
-            Mode::Plain => None,
+            } => praxis::Registration::GithubOidc {
+                audience,
+                identity_proxy: identity_proxy.as_deref(),
+            },
+            Mode::Plain => praxis::Registration::Plain,
             Mode::ApiKey { provider } => {
                 let key = check_api_key(
                     &endpoint.url,
@@ -1134,75 +829,12 @@ impl Run {
                     local.token().clone(),
                     Record::parse(local.record(RECORD_SCHEMA)),
                 );
-                return Ok(run(token, record, Some(local)));
+                return Ok(run(token, record, Some(local), None));
             }
         };
-        let name = match &endpoint.mode {
-            Mode::Plain => Some(identity.name.as_deref().context(
-                "register = \"plain\" needs the run's identifier: --meta has no \"run_id\"",
-            )?),
-            _ => None,
-        };
-        let runs = format!("{}{RUNS_PATH}", endpoint.url);
-        // After a try that got no answer the proxy may hold the name.
-        let mut lost = 0;
-        let (token, record) = retry.run(stopped, |_| {
-            // The same identity token every time: the proxy answers it
-            // with the same run and a new token, so a lost reply costs
-            // nothing.
-            let header = match (&proof, name) {
-                (Some(jwt), _) => (AUTHORIZATION, bearer(jwt)),
-                (None, Some(name)) => match plain_name(name, lost) {
-                    Ok(name) => (RUN_ID_HEADER, name),
-                    Err(err) => return Attempt::Failed(format!("{err:#}")),
-                },
-                (None, None) => return Attempt::Failed("nothing identifies the run".into()),
-            };
-            let answer = match send(&http, Method::Post, &runs, &[(header.0, &header.1)]) {
-                Ok(answer) => answer,
-                Err(err) => {
-                    lost += 1;
-                    return Attempt::Again(format!(
-                        "cannot reach the inference proxy at {} ({err}): is this machine on its \
-                         network?",
-                        endpoint.url
-                    ));
-                }
-            };
-            if answer.status != 201 {
-                let why = refusal(endpoint, &answer);
-                return if answer.transient() {
-                    Attempt::Again(why)
-                } else {
-                    Attempt::Failed(why)
-                };
-            }
-            let json = answer.json().unwrap_or_default();
-            let token = json.get("token").and_then(Value::as_str).map(Token::new);
-            match token {
-                Some(Ok(token)) => {
-                    Attempt::Done((token, json.get("usage").cloned().and_then(Record::parse)))
-                }
-                _ => Attempt::Failed(format!(
-                    "the inference proxy at {} registered the run and returned no token",
-                    endpoint.url
-                )),
-            }
-        })?;
-        match &record {
-            Some(record) => {
-                eprintln!(
-                    "Registered run {} at the inference proxy ({})",
-                    record.name(),
-                    endpoint.mode.register().as_str()
-                );
-                warn_if_expires_early(record, timeout_s);
-            }
-            None => eprintln!(
-                "warning: the inference proxy registered the run without a {RECORD_SCHEMA} record"
-            ),
-        }
-        Ok(run(token, record, None))
+        let broker = praxis::Broker::new(&endpoint.url);
+        let (token, record) = broker.register(registration, identity, retry, timeout_s, stopped)?;
+        Ok(run(token, record, None, Some(broker)))
     }
 
     /// Under `inference.front`, serves the agent a proxy of this process's
@@ -1233,7 +865,7 @@ impl Run {
                 let upstream = Upstream::Broker {
                     anthropic: endpoint.anthropic_url.clone(),
                     openai: endpoint.openai_url.clone(),
-                    mistral: format!("{}{}", endpoint.url, api_key::FRONT_MISTRAL),
+                    mistral: endpoint.mistral_url.clone(),
                     token: self.token.clone(),
                     pinned,
                 };
@@ -1316,6 +948,7 @@ impl Run {
             url: local.url(),
             anthropic_url: under(api_key::FRONT_ANTHROPIC),
             openai_url: under(api_key::FRONT_OPENAI),
+            mistral_url: format!("{}{}", local.url(), api_key::FRONT_MISTRAL),
             mode: endpoint.mode.clone(),
             front: endpoint.front,
         }
@@ -1347,14 +980,13 @@ impl Run {
         self.registered.as_ref()?.model_requests()
     }
 
-    fn own(&self, method: Method) -> Result<Answer, String> {
-        send(
-            &self.http,
-            method,
-            &format!("{}{RUN_SELF_PATH}", self.url),
-            &[(AUTHORIZATION, &bearer(self.token.expose()))],
-        )
-        .map_err(|err| err.to_string())
+    pub(super) fn require_request_count(&self, cap: u64) -> Result<()> {
+        ensure!(
+            self.counted_at_registration().is_some(),
+            "limits.max-requests = {cap} would not bind: the inference proxy registered the \
+             run without a count of its model requests (a {RECORD_SCHEMA} record)"
+        );
+        Ok(())
     }
 
     /// The run's usage so far, or `None` when the proxy has none to give
@@ -1366,11 +998,13 @@ impl Run {
         if let Some(local) = self.local.as_ref().filter(|_| !self.fronted()) {
             return Record::parse(local.record(RECORD_SCHEMA));
         }
-        let answer = self.own(Method::Get).ok()?;
-        (answer.status == 200)
-            .then(|| answer.json())
-            .flatten()
-            .and_then(Record::parse)
+        self.broker.as_ref()?.usage(&self.token)
+    }
+
+    pub(super) fn watch_requests(
+        self: &Arc<Self>,
+    ) -> Option<(watch::Receiver<Option<u64>>, Counter)> {
+        self.count(COUNT_INTERVAL)
     }
 
     /// Keeps a channel at the number of model requests the proxy has
@@ -1423,15 +1057,17 @@ impl Run {
         Some((requests, Counter { _stop: stop }))
     }
 
+    /// Finalizes the run before handback, with the backend's end retry budget.
+    pub fn finish(&self) -> Result<Ended> {
+        self.end(praxis::END_RETRY)
+    }
+
     /// Ends the run, so its token admits nothing more, and returns the
     /// final record. Ending it again returns the same record.
     ///
     /// Until this succeeds the token may still be live, and nothing the
     /// run produced may be uploaded.
     pub fn end(&self, retry: Retry) -> Result<Ended> {
-        if !self.has_run_api() {
-            return Ok(Ended::NoRunApi);
-        }
         // Closed first, so that no request reaches the broker once it is
         // asked to end the run.
         if let Some(local) = self.local.as_ref().filter(|_| self.fronted()) {
@@ -1450,52 +1086,10 @@ impl Run {
             );
             return Ok(Ended::Ended(record));
         }
-        const LIVE: &str = "its token may still be live until the run expires";
-        retry.run(NEVER, |_| {
-            let answer = match self.own(Method::Delete) {
-                Ok(answer) => answer,
-                Err(err) => {
-                    return Attempt::Again(format!(
-                        "cannot reach the inference proxy at {} to end the run ({err}); {LIVE}",
-                        self.url
-                    ));
-                }
-            };
-            // The proxy answers 401 only for a token it does not know, by
-            // the lookup that admits inference: the token admits nothing.
-            // It keeps runs in memory and forgets them when it restarts.
-            if answer.status == 401 {
-                eprintln!(
-                    "warning: the inference proxy at {} no longer knows this run's token (HTTP \
-                     401; did it restart?), so the token admits nothing, but there is no usage \
-                     record of the run",
-                    self.url
-                );
-                return Attempt::Done(Ended::Forgotten);
-            }
-            let why = |what: String| format!("ending the run at the proxy failed: {what}; {LIVE}");
-            if answer.status != 200 {
-                let why = why(format!("HTTP {}", answer.status));
-                return if answer.transient() {
-                    Attempt::Again(why)
-                } else {
-                    Attempt::Failed(why)
-                };
-            }
-            match answer.json().and_then(Record::parse) {
-                Some(record) if record.state() != STATE_ACTIVE => {
-                    eprintln!(
-                        "Ended run {} at the inference proxy ({}): {} model request(s)",
-                        record.name(),
-                        record.state(),
-                        record.model_requests().unwrap_or_default()
-                    );
-                    Attempt::Done(Ended::Ended(Some(record)))
-                }
-                Some(_) => Attempt::Failed(why("the proxy still has the run active".into())),
-                None => Attempt::Failed(why(format!("the answer is no {RECORD_SCHEMA} record"))),
-            }
-        })
+        match &self.broker {
+            Some(broker) => broker.end(&self.token, retry),
+            None => Ok(Ended::NoRunApi),
+        }
     }
 }
 
@@ -1602,8 +1196,6 @@ fn read_token_file(path: &Path) -> Result<Token> {
 mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::{Shutdown, TcpListener};
-
-    use serde_json::json;
 
     use super::*;
 
@@ -1827,6 +1419,7 @@ mod tests {
                 },
                 anthropic_url: "http://proxy.example:18080/anthropic".into(),
                 openai_url: "http://proxy.example:18080/v1".into(),
+                mistral_url: "http://proxy.example:18080/mistral/v1".into(),
                 front: false,
             }
         );
@@ -1842,6 +1435,7 @@ mod tests {
         );
         let elsewhere = Endpoint {
             url: "https://[fd7a:115c:a1e0::1]".into(),
+            mistral_url: "https://[fd7a:115c:a1e0::1]/mistral/v1".into(),
             openai_url: "http://100.64.0.2/v1".into(),
             ..fronted
         };
@@ -2159,40 +1753,6 @@ mod tests {
     }
 
     #[test]
-    fn records() {
-        let record = |json: Value| Record::parse(json);
-        let proven = record(json!({
-            "schema": RECORD_SCHEMA, "proof": "github-oidc", "run_id": 7, "run_attempt": 2,
-            "state": "active", "expires_at_unix": 100, "requests": 3, "unmetered": 2,
-        }))
-        .unwrap();
-        assert_eq!(proven.name(), "7/2");
-        assert_eq!(proven.model_requests(), Some(5));
-        assert_eq!(proven.expires_at_unix(), Some(100));
-        assert_eq!(proven.state(), "active");
-        let unproven = record(json!({"schema": RECORD_SCHEMA, "run": "a-name", "requests": 1}));
-        let unproven = unproven.unwrap();
-        assert_eq!(unproven.name(), "a-name");
-        assert_eq!(unproven.model_requests(), Some(1));
-        // A count that is no count is none, not zero.
-        let odd = record(json!({"schema": RECORD_SCHEMA, "requests": -1})).unwrap();
-        assert_eq!(odd.model_requests(), None);
-        let odd = record(json!({"schema": RECORD_SCHEMA, "requests": 1, "unmetered": "x"}));
-        assert_eq!(odd.unwrap().model_requests(), None);
-        assert_eq!(record(json!({"schema": "praxis-run-usage/v1"})), None);
-        assert_eq!(record(json!([])), None);
-    }
-
-    #[test]
-    fn plain_names() {
-        assert_eq!(plain_name("37558571698-1", 0).unwrap(), "37558571698-1");
-        assert_eq!(plain_name("run", 2).unwrap(), "run.retry2");
-        for bad in ["", "a name", "a/b", &"x".repeat(MAX_RUN_NAME + 1)] {
-            assert!(plain_name(bad, 0).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
     fn retries_stop_at_the_first_answer_that_settles_it() {
         let quick = Retry {
             attempts: 3,
@@ -2241,7 +1801,7 @@ mod tests {
     /// quarter of jitter; the end-of-run call gets about a minute in all.
     #[test]
     fn retry_waits_grow() {
-        let retry = Retry::end_of_run();
+        let retry = praxis::END_RETRY;
         let secs = Duration::from_secs;
         for (n, base) in [(1, 2), (2, 4), (3, 8), (4, 16), (5, 32), (6, 32)] {
             let wait = retry.wait(n);

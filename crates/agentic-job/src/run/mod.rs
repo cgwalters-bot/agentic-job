@@ -1081,12 +1081,7 @@ impl Plan {
             // The proxy has the run API and still gave no count: the
             // session would wait for one that never comes, and the cap
             // would never bind.
-            ensure!(
-                run.counted_at_registration().is_some(),
-                "limits.max-requests = {cap} would not bind: the inference proxy registered the \
-                 run without a count of its model requests (a {} record)",
-                inference::RECORD_SCHEMA
-            );
+            run.require_request_count(cap)?;
         }
         // Under `api-key` and `inference.front`, the proxy this process
         // serves, not the provider or the broker.
@@ -1239,9 +1234,7 @@ impl Plan {
         if self.kind != Kind::Fake {
             spec.command = launch::command(&self.exe, self.kind);
         }
-        let (requests, counter) = run
-            .and_then(|run| run.count(inference::COUNT_INTERVAL))
-            .unzip();
+        let (requests, counter) = run.and_then(Run::watch_requests).unzip();
         // The agent can read its token, and its words are in these lines
         // and in every file of the session.
         let mcp = mcp.zip(self.mcp_credential.as_deref());
@@ -1743,7 +1736,7 @@ async fn end_run(run: Arc<Run>, work: &Path) -> Result<Settled> {
     let ending = Arc::clone(&run);
     // With time for a proxy that is restarting just then (#1796): until
     // the run is ended, nothing of it is uploaded.
-    let ended = tokio::task::spawn_blocking(move || ending.end(Retry::end_of_run()))
+    let ended = tokio::task::spawn_blocking(move || ending.finish())
         .await
         .context("ending the run at the proxy")?;
     let forgotten = matches!(ended, Ok(Ended::Forgotten));
@@ -2275,6 +2268,7 @@ mod tests {
             mode,
             anthropic_url: format!("{url}/anthropic"),
             openai_url: "http://[fd7a:115c:a1e0::1]:18081".to_owned(),
+            mistral_url: format!("{url}/mistral/v1"),
             front: false,
         };
         let gateway = endpoint("http://100.64.0.7:18080", inference::Mode::Plain);

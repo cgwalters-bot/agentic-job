@@ -176,7 +176,7 @@ pub fn run(args: &Args) -> Result<Exit> {
                 .context("missing detector verdict")?,
         )
     })();
-    let ended = run.end(Retry::end_of_run());
+    let ended = run.finish();
     result?;
     ended?;
     if let Some((path, bytes)) = written {

@@ -35,6 +35,7 @@ fn endpoint(proxy: &Proxy, mode: Mode) -> Endpoint {
         mode,
         anthropic_url: format!("{}/anthropic", proxy.url),
         openai_url: format!("{}/v1", proxy.url),
+        mistral_url: format!("{}/mistral/v1", proxy.url),
         front: false,
     }
 }
@@ -959,6 +960,7 @@ fn a_fronted_broker_gets_the_run_token_and_the_agent_never_does() {
     assert_eq!(run.broker_addresses(), [at]);
     assert_eq!(agent.anthropic_url, format!("{}/anthropic", agent.url));
     assert_eq!(agent.openai_url, format!("{}/openai", agent.url));
+    assert_eq!(agent.mistral_url, format!("{}/mistral/v1", agent.url));
 
     // As Claude Code, opencode and Vibe send them.
     let placeholder = "Bearer praxis-substitute:anthropic";
@@ -975,7 +977,7 @@ fn a_fronted_broker_gets_the_run_token_and_the_agent_never_does() {
             "/v1/responses",
         ),
         (
-            format!("{}/mistral/v1/chat/completions", agent.url),
+            format!("{}/chat/completions", agent.mistral_url),
             vec![("authorization", bearer.as_str())],
             "/mistral/v1/chat/completions",
         ),
@@ -1019,6 +1021,35 @@ fn a_fronted_broker_gets_the_run_token_and_the_agent_never_does() {
         assert_eq!(status, 403, "{path}");
     }
     assert_eq!(registrations(), 1);
+}
+
+#[test]
+fn provider_overrides_do_not_move_the_run_control_api() {
+    let broker = Proxy::start();
+    let provider = Proxy::start();
+    broker.admit_unproven();
+    let config = agentic_job::config::Config::parse(&format!(
+        "[inference]\nurl = '{}'\nregister = 'plain'\n\
+         anthropic-url = '{}/override-anthropic/'\nopenai-url = '{}/v1/'\n",
+        broker.url, provider.url, provider.url,
+    ))
+    .unwrap();
+    let endpoint = Endpoint::from_config(&config.inference).unwrap().unwrap();
+    let run = Run::register(&endpoint, &job(&broker), QUICK, TIMEOUT_S, NEVER).unwrap();
+    let agent = run.agent_endpoint(&endpoint);
+    assert_eq!(
+        agent.anthropic_url,
+        format!("{}/override-anthropic", provider.url)
+    );
+    assert_eq!(agent.openai_url, format!("{}/v1", provider.url));
+    assert_eq!(agent.mistral_url, format!("{}/mistral/v1", broker.url));
+    assert!(run.usage().is_some());
+    assert!(matches!(run.finish().unwrap(), Ended::Ended(Some(_))));
+    assert_eq!(
+        broker.seen(),
+        ["POST /v1/runs", "GET /v1/runs/self", "DELETE /v1/runs/self"]
+    );
+    assert!(provider.seen().is_empty());
 }
 
 /// What the broker is sent through `run`'s proxy is held to its checks:

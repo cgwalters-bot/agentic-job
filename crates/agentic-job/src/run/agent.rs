@@ -272,8 +272,8 @@ impl Kind {
         !matches!(self, Self::Fake)
     }
 
-    /// Where the agent sends its model requests, of the two addresses
-    /// ENDPOINT has: none for an agent that makes none.
+    /// The configured address to check for direct egress: Vibe's route
+    /// is always under the root. `Fake` makes no requests.
     pub fn api_url(self, endpoint: &Endpoint) -> Option<&str> {
         match self {
             Self::Claude => Some(&endpoint.anthropic_url),
@@ -627,7 +627,7 @@ pub fn vibe(
         .unwrap_or(VIBE_OUTPUT_TOKENS);
     let provider = |name: &str| {
         json!({
-            "name": name, "api_base": format!("{}/mistral/v1", endpoint.url),
+            "name": name, "api_base": endpoint.mistral_url,
             "api_style": "openai", "backend": "generic", "api_key_env_var": "",
             "browser_auth_base_url": "", "browser_auth_api_base_url": "",
             "extra_headers": {"Authorization": format!("Bearer {}", token.expose())},
@@ -1595,6 +1595,7 @@ mod tests {
             mode,
             anthropic_url: "http://100.64.0.1:18080/anthropic".into(),
             openai_url: "http://100.64.0.1:18080/v1".into(),
+            mistral_url: "http://100.64.0.1:18080/mistral/v1".into(),
             front: false,
         }
     }
@@ -1755,6 +1756,7 @@ mod tests {
             url: root.clone(),
             anthropic_url: format!("{root}/anthropic"),
             openai_url: format!("{root}/openai"),
+            mistral_url: format!("{root}/mistral/v1"),
             ..configured.clone()
         };
         let got = claude(&agent, &token(), &Source::default());

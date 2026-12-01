@@ -1287,6 +1287,7 @@ model = \"m\"
             mode,
             anthropic_url: "http://proxy/anthropic".into(),
             openai_url: "http://proxy/v1".into(),
+            mistral_url: "http://proxy/mistral/v1".into(),
             front: false,
         };
         let table = |text: &str| {

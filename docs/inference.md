@@ -118,28 +118,21 @@ this contract and the required client/provider combinations. The mock result
 does not justify starting a credentialed sidecar from `run` or trading away a
 runner refusal or cap.
 
-### Migrate the current Praxis backend without changing it
+### Praxis migration
 
-Keep existing inputs, defaults and workflow jobs. Behind the current modes,
-move the Praxis protocol into an adapter, without changing registration proof,
-run-token handoff, usage polling, or retry and end-before-handback behavior.
-In particular, do not map current Praxis callers to `external`:
-that mode does not count requests or end a run.
+The [internal Praxis adapter](../crates/agentic-job/src/run/inference/praxis.rs)
+owns the current broker's route defaults, registration and takeover, usage
+decoding and polling requests, and end retries. Claude Code, OpenCode and Vibe
+use resolved provider URLs separately from the run control API. Existing
+configuration and workflow defaults, separate-job token handoff, request
+counting, end-before-handback, redaction, and legacy summary and audit fields
+are unchanged. No backend selector was added. Current Praxis callers should
+not switch to `external`: that mode neither counts requests nor ends a run.
 
-1. Keep [route defaults, registration headers, and usage schema](../crates/agentic-job/src/run/inference.rs#L47-L56)
-   in the Praxis adapter and retain its register, poll and end semantics.
-   Keep the separately registered workflow token and `plain`/`token-file`
-   behavior as they are. Cover the adapter with the existing mock broker tests.
-2. Share only client endpoint rendering across backends: today
-   [Claude Code](../crates/agentic-job/src/run/agent.rs#L658-L675) and
-   [OpenCode](../crates/agentic-job/src/run/agent.rs#L941) already take resolved
-   URLs; [Vibe](../crates/agentic-job/src/run/agent.rs#L630) derives a Praxis
-   path. Keep existing redaction and the compatibility fields in
-   [`summary.json`](../crates/agentic-job/src/run/summary.rs#L475-L486), which
-   the [audit reader](../crates/agentic-job/src/audit.rs#L144) consumes.
-3. Prove the external owner's isolation, readiness, metering, caps and
-   teardown on disposable mocks, then verify real client protocol behavior
-   and close the Vibe and Entra gaps before proposing new caller settings.
+The external owner still needs to demonstrate isolation, readiness, metering,
+caps and teardown with disposable mocks, then verify real client behavior and
+close the Vibe and Entra gaps before proposing new caller settings. The
+standalone AWF spike did not deploy a service or establish that contract.
 
 ## What a broker provides
 

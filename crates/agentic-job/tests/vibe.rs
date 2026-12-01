@@ -66,6 +66,7 @@ provider = "llamacpp"
                 mode: Mode::Plain,
                 anthropic_url: String::new(),
                 openai_url: String::new(),
+                mistral_url: "http://127.0.0.1:1/mistral/v1".into(),
                 front: false,
             },
             &Token::new("local-test-token-for-vibe").unwrap(),
@@ -128,6 +129,7 @@ fn finds_the_skills(python: &str) {
             mode: Mode::Plain,
             anthropic_url: String::new(),
             openai_url: String::new(),
+            mistral_url: "http://127.0.0.1:1/mistral/v1".into(),
             front: false,
         },
         &Token::new("local-test-token-for-vibe").unwrap(),
@@ -263,6 +265,7 @@ fn run_vibe(python: &str, handback: bool) {
     let token = Token::new("local-test-token-for-vibe").unwrap();
     let config = agent::vibe(
         &Endpoint {
+            mistral_url: format!("{url}/mistral/v1"),
             url,
             mode: Mode::Plain,
             anthropic_url: String::new(),
