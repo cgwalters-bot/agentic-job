@@ -2,50 +2,90 @@
 
 > This text is LLM generated.
 
-The harness starts the agent, sends it the task, watches its limits and records
-the session. Choose an agent that works with your [inference endpoint](inference.md),
-set limits, then use the run summary to see what happened.
+The [Agent Client Protocol](https://agentclientprotocol.com) (ACP) is how
+`agentic-job run` talks to an agent over standard input and output. The harness
+starts the agent, sends it the task, enforces run limits and records the session.
+The built-in adapters handle agent-specific launch, configuration and inference
+setup. Speaking ACP alone isn't enough: `run` only supports the adapters listed
+below, not arbitrary ACP servers.
 
 ## Agents
 
 ### Agent adapters
 
-For standalone `agentic-job run`, this TOML fragment selects Claude Code
-with a provider that resolves `opus`. Add the required
-[`[inference]` URL and registration mode](inference.md#what-run-does) and
-[`[limits]` settings](#limits) to make a run configuration:
+Start with OpenCode and choose its model in its native `opencode.json` in a
+trusted public configuration repository, separate from the repository the agent
+works on. For standalone `agentic-job run`, select the adapter and point it at
+the directory containing that file:
 
 ```toml
 [agent]
-name = "claude"
-model = "opus"
+name = "opencode"
+config-repo = "https://github.com/example-org/agent-config"
+config-ref = "main"
+config-path = "opencode"
 ```
 
-For the GitHub reusable workflow, set `with.agent`, `with.model`,
-`with.timeout` and `with.max-requests` to override the corresponding settings
-in `with.config`. Even if omitted, `with.agent`, `with.timeout` and
-`with.max-requests` override the file with their defaults: `fake`, 60 minutes
-and 150 requests. Follow the [real agent checklist](workflow.md#real-agent-checklist)
-for broker setup and limits.
+For example, `opencode/opencode.json` in that repository could contain:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "broker/coding-model",
+  "enabled_providers": ["broker"],
+  "provider": {
+    "broker": {
+      "npm": "@ai-sdk/openai",
+      "models": { "coding-model": { "name": "Coding model" } }
+    }
+  }
+}
+```
+
+Use a model your inference endpoint serves. The OpenCode adapter requires
+exactly one provider, enabled by itself in `enabled_providers`, with no
+`disabled_providers` key. It replaces that provider's address and API key with
+the run's inference endpoint and token and disables sharing. It also reads
+optional `AGENTS.md` and `opencode-runner.json` from the same directory; the
+latter can override settings but not providers. The adapter does not load the
+whole configuration repository as an OpenCode home.
+
+Add the required [`[inference]` URL and registration mode](inference.md#what-run-does)
+and [`[limits]` settings](#limits) to complete the run configuration. Standalone
+`run` requires an explicit `[agent] name`; it does not default to OpenCode.
+
+For the GitHub reusable workflow, set `with.agent` to `opencode` and use
+`with.agent-config-repo` (`example-org/agent-config`), `with.agent-config-ref`
+and `with.agent-config-path`. Even when omitted, `with.agent`, `with.timeout`
+and `with.max-requests` override the corresponding settings in `with.config`
+with their defaults: `fake`, 60 minutes and 150 requests. Follow the
+[real agent checklist](workflow.md#real-agent-checklist) for broker setup and limits.
 
 | `[agent] name` | Program and tested version | Inference | Live nudges and item updates |
 | --- | --- | --- | --- |
+| `opencode` | OpenCode via `opencode-ai` 1.18.35 | A configured OpenCode provider | Yes |
 | `claude` | Claude Code via `@agentclientprotocol/claude-agent-acp` 0.88.0 | Anthropic-compatible | Yes |
-| `opencode` | `opencode-ai` 1.18.35 | A configured opencode provider | Yes |
 | `vibe` | `mistral-vibe` 2.26.1, installed by sandbox setup | Mistral-compatible broker route | No |
 | `fake` | The released `fake-agent` binary | None; use it to test a run without a model | Yes |
 
 Use the [installation and PATH requirements](sandbox.md#who-installs-the-agents)
-when provisioning an agent. Other versions aren't covered by the adapter tests.
-There is no caller-defined adapter registry. For contributor information, see
-[Adding an agent](layout.md#adding-an-agent).
+when provisioning an agent. Other versions aren't covered by the adapter tests;
+in particular, [OpenCode 2.x](workflow.md#real-agent-checklist) isn't covered
+by the current runner checks. There is no caller-defined adapter registry.
+For contributor information, see [Adding an agent](layout.md#adding-an-agent).
 
 | Optional `[agent]` setting | Effect |
 | --- | --- |
-| `config-repo`, `config-ref`, `config-path` | Claude Code, OpenCode and Vibe only. Load supported settings from a trusted public repository URL. The ref defaults to its default branch, and the path to its root. See [Claude and opencode configuration](workflow.md#agent-configuration-repositories-and-model-names) or the Vibe rules below. |
+| `config-repo`, `config-ref`, `config-path` | OpenCode, Claude Code and Vibe only. Load supported files from a trusted public repository URL. The ref defaults to the repository's default branch and the path to its root. Claude Code takes `CLAUDE.md`, not native settings files; Vibe imports only the settings below. |
 | `[agent.context-windows]` | For Vibe models defined by the run, map model names to context windows in tokens. The default is 32,768; the maximum is 1,048,576. Match the window your provider actually serves. Models imported from a config repository declare their own. |
 | `fallback-model` | Claude Code and `fake` only. After retries for sustained provider overload, try one alternative model in the same session. The model must be available through the same provider. |
 | `skills`, `subagents` | Configure [skills or named worker subagents](skills.md). |
+
+Existing job-level `agent.model` and reusable-workflow `with.model` settings
+still work and take precedence over native model selection. Without a
+configuration repository, OpenCode and Vibe still require a job-level model.
+Some workflow entry points still require a model even with a configuration
+repository; see [workflow configuration and model names](workflow.md#agent-configuration-repositories-and-model-names).
 
 For Vibe, the configuration repository's `config.toml` can supply up to 32
 `[[models]]` using `provider = "mistral"` or `"llamacpp"`. Each entry needs
@@ -67,10 +107,9 @@ definitions, are not imported.
 
 ## What it does
 
-`agentic-job run` talks to the agent over standard input and output using the
-[Agent Client Protocol](https://agentclientprotocol.com) (ACP). The agent uses
-its own file and shell tools. ACP permission answers apply only to actions the
-agent asks about; the [sandbox](sandbox.md), not ACP, is the security boundary.
+The agent uses its own file and shell tools. ACP permission answers apply only
+to actions the agent asks about; the [sandbox](sandbox.md), not ACP, is the
+security boundary.
 
 The agent and `run` share the runner's user. Environment filtering doesn't hide
 credentials in files or processes accessible to that user. The agent can tamper
