@@ -307,26 +307,40 @@ artifact holds none of it, so opted-in readers verify the same six-file
 inventory as before.
 
 A standalone caller takes it from a version tag's release. Fetch
-`release.json`, `provenance.jsonl`, the binary and its `.sha256` (for
-example with `secure-host/binary.sh fetch --url … --out FILE` from a
-pinned bootstrap checkout), then bind the manifest to the release
-workflow and the tag's commit before comparing any digest, and only
-then the binary's digest to the signed manifest's:
+`release.json`, `provenance.jsonl` and the binary (for example with
+`secure-host/binary.sh fetch --url … --out FILE` from a pinned
+bootstrap checkout). The published `.sha256` sidecar is unsigned and
+plays no part in this decision: the executable must be bound to the
+digest in the attested manifest. Resolve the tag's commit, verify the
+manifest's attestation against that exact commit, require a valid
+64-hex digest under the manifest's `safe-outputs` key, and only then
+check the downloaded binary's own digest against that value — with
+`sha256sum --check --strict`, so a mismatch or a malformed line fails
+rather than passing — before installing it:
 
 ```sh
+set -euo pipefail
+# Resolve the tag's commit now; refuse to continue if the lookup fails.
 commit=$(gh api repos/OWNER/agentic-job/commits/vX.Y.Z --jq .sha)
 gh attestation verify release.json --bundle provenance.jsonl \
   --repo OWNER/agentic-job \
   --cert-identity "https://github.com/OWNER/agentic-job/.github/workflows/release.yml@refs/heads/main" \
   --source-ref refs/heads/main --source-digest "$commit" \
   --deny-self-hosted-runners
-sha256sum --check safe-outputs-x86_64-unknown-linux-musl.sha256
-jq -r .sha256.safe-outputs release.json
+# A missing, null or non-hex value refuses rather than checking nothing.
+expected=$(jq -r '.sha256["safe-outputs"]' release.json)
+printf '%s\n' "$expected" | grep -Exq '[0-9a-f]{64}'
+printf '%s  safe-outputs-x86_64-unknown-linux-musl\n' "$expected" \
+  | sha256sum --check --strict
+install -m 0755 safe-outputs-x86_64-unknown-linux-musl /usr/local/bin/safe-outputs
 ```
 
 The commit is the tag's, resolved through the API rather than taken
-from a moving branch or the release's editable metadata. This publishes
-this workspace's copy of the CLI; it does not satisfy
+from a moving branch or the release's editable metadata; an
+independently pinned commit serves the same role for a caller that
+pins one. A failed tag lookup or attestation verification aborts the
+install: the `set -e` above stops before the digest is even read. This
+publishes this workspace's copy of the CLI; it does not satisfy
 [#2398](https://github.com/cgwalters-forge/agentic-job/issues/2398)'s
 adoption requirement, which is to take an operator-provided external
 revision of the extracted crate rather than this copy.
