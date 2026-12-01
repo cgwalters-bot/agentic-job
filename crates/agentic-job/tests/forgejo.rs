@@ -560,6 +560,28 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
     let (written, logs) = accepted_trial(&doc, &env, &produce, &check);
     let checked = check.join("checked");
 
+    // Keep the admitted hand-back unchanged and change only the checker's pin.
+    let needed = needs_env(&doc, "check", "verify", &written);
+    for (pin, refusal) in [
+        ("0".repeat(64), "not the pinned"),
+        (String::new(), "lowercase hex"),
+    ] {
+        let check = tempfile::tempdir_in(temp.path()).unwrap();
+        install_checkout_binary(&doc, "check", check.path());
+        let mut env = env.to_vec();
+        env.extend(borrowed(&needed));
+        env.push(("AGENT_BOUNDS_SHA256", pin));
+        let (output, sent) = run_step(&doc, "check", "verify", check.path(), &env);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{refusal}: {stderr}");
+        assert!(stderr.contains(refusal), "{stderr}");
+        assert!(
+            sent.is_empty(),
+            "checker emitted outputs after refusing bounds"
+        );
+        assert!(!check.path().join("checked/report.json").exists());
+    }
+
     // Retention is off unless the runner names a directory.
     let run = |id: &str, retain: Option<&Path>| {
         let mut env = env.to_vec();
@@ -1498,7 +1520,7 @@ fn scripted_dispatch(forge: &Forge, dir: &Path) {
     assert!(!checked.join("outputs.jsonl").exists());
 }
 
-/// How long a dispatched trial has to finish, its image already built.
+/// How long the dispatched Docker trial has to finish, its image already built.
 const TRIAL_RUN: Duration = Duration::from_secs(240);
 
 /// Ubuntu 26.04, as CI's host, so the checkout's `agentic-job` runs in it.
@@ -1578,7 +1600,10 @@ fn runner_dispatch(forge: &Forge, dir: &Path) {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let authorization = format!("Basic {}", STANDARD.encode(format!("{ADMIN}:{PASSWORD}")));
+    let inputs = json!({
+        "task": "Exercise the runner's pin", "repo": format!("{ADMIN}/{NAME}"),
+        "item": "1", "kind": "implement", "pool": "trial", "base": "main",
+    });
     for (pin, accepted) in [(digest, true), ("0".repeat(64), false)] {
         // `docker_host: "-"` keeps the Docker socket out of the job.
         let config = trial.join("config.yml");
@@ -1628,55 +1653,24 @@ server:
                 .unwrap(),
             log: log_path,
         };
-        let run = forge.post(
-            &admin,
-            &format!("/repos/{repo}/actions/workflows/dispatch.yml/dispatches"),
-            &json!({"ref": "main", "return_run_info": true, "inputs": {
-                "task": "Exercise the runner's pin", "repo": format!("{ADMIN}/{NAME}"),
-                "item": "1", "kind": "implement", "pool": "trial", "base": "main",
-            }}),
+        let (run, status) = dispatch_run(
+            forge,
+            std::slice::from_ref(&daemon),
+            "dispatch.yml",
+            "main",
+            &inputs,
+            TRIAL_RUN,
         );
-        let start = Instant::now();
-        let status = loop {
-            let status =
-                forge.get(&admin, &format!("/repos/{repo}/actions/runs/{}", run["id"]))["status"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned();
-            if !["waiting", "running", "blocked"].contains(&status.as_str()) {
-                break status;
-            }
-            assert!(
-                start.elapsed() < TRIAL_RUN,
-                "run {run} is still {status}: {}",
-                std::fs::read_to_string(&daemon.log).unwrap()
-            );
-            std::thread::sleep(Duration::from_secs(2));
-        };
         drop(daemon);
-        // The log of the run's job INDEX: 0 is produce, 1 check.
-        let log = |index: usize| {
-            forge
-                .http
-                .get(format!(
-                    "{}/{repo}/actions/runs/{}/jobs/{index}/attempt/1/logs",
-                    forge.server, run["run_number"]
-                ))
-                .header("authorization", &authorization)
-                .call()
-                .unwrap_or_else(|err| panic!("run {run} ended {status}; job {index}'s log: {err}"))
-                .body_mut()
-                .read_to_string()
-                .unwrap()
-        };
-        let produced = log(0);
+        let logs = lts_job_logs(forge, run["run_number"].as_u64().unwrap());
+        let produced = &logs["produce"];
         let expected = if accepted { "success" } else { "failure" };
         assert_eq!(status, expected, "{produced}");
         // Produce's `policy` checks the pin first.
         assert_eq!(produced.contains("not the pinned"), !accepted, "{produced}");
         if accepted {
             // Check's summary, which only follows its own pinned `policy`.
-            let checked = log(1);
+            let checked = &logs["check"];
             assert!(checked.contains("Safe outputs: accepted"), "{checked}");
         }
     }
@@ -2075,16 +2069,15 @@ fn runner(forge: &Forge, dir: &Path, repo: &str, label: &str, secret: &str) -> R
     Runner { child, log }
 }
 
-/// Dispatches WORKFLOW in the dispatch repository on GIT_REF with INPUTS
-/// and waits for the run to end on RUNNERS: its ID, and each job's ID,
-/// name and status, in order.
-fn dispatched(
+/// Dispatches and waits for a terminal workflow status on either Forgejo version.
+fn dispatch_run(
     forge: &Forge,
     runners: &[Runner],
     workflow: &str,
     git_ref: &str,
     inputs: &Value,
-) -> (u64, Vec<(u64, String, String)>) {
+    timeout: Duration,
+) -> (Value, String) {
     let admin = Auth::Basic(ADMIN);
     let repo = format!("/repos/{ADMIN}/{DISPATCH}/actions");
     let run = forge.post(
@@ -2100,9 +2093,9 @@ fn dispatched(
             .unwrap()
             .to_owned();
         if ["success", "failure", "cancelled", "skipped"].contains(&status.as_str()) {
-            break;
+            return (run, status);
         }
-        if start.elapsed() > RUN_TIMEOUT {
+        if start.elapsed() > timeout {
             let logs: Vec<String> = runners
                 .iter()
                 .map(|runner| std::fs::read_to_string(&runner.log).unwrap())
@@ -2111,7 +2104,22 @@ fn dispatched(
         }
         std::thread::sleep(Duration::from_secs(2));
     }
-    let jobs = forge.get(&admin, &format!("{repo}/runs/{id}/jobs"));
+}
+
+/// Dispatches on the newer server: the run ID and each job's ID, name and status.
+fn dispatched(
+    forge: &Forge,
+    runners: &[Runner],
+    workflow: &str,
+    git_ref: &str,
+    inputs: &Value,
+) -> (u64, Vec<(u64, String, String)>) {
+    let (run, _) = dispatch_run(forge, runners, workflow, git_ref, inputs, RUN_TIMEOUT);
+    let id = run["id"].as_u64().unwrap();
+    let jobs = forge.get(
+        &Auth::Basic(ADMIN),
+        &format!("/repos/{ADMIN}/{DISPATCH}/actions/runs/{id}/jobs"),
+    );
     let jobs = jobs
         .as_array()
         .unwrap()
@@ -2129,23 +2137,55 @@ fn dispatched(
 
 /// The log of job ID in the dispatch repository, or why it has none.
 fn job_log(forge: &Forge, id: u64) -> String {
-    let url = format!(
-        "{}/api/v1/repos/{ADMIN}/{DISPATCH}/actions/jobs/{id}/logs",
-        forge.server
+    let (status, _, text) = fetch_job_log(
+        forge,
+        &format!("/api/v1/repos/{ADMIN}/{DISPATCH}/actions/jobs/{id}/logs"),
     );
-    let authorization = format!("Basic {}", STANDARD.encode(format!("{ADMIN}:{PASSWORD}")));
-    let mut response = forge
-        .http
-        .get(&url)
-        .header("authorization", &authorization)
-        .call()
-        .unwrap();
-    let status = response.status().as_u16();
-    let text = response.body_mut().read_to_string().unwrap();
     match status {
         200 => text,
         _ => format!("no log of job {id}: HTTP {status}"),
     }
+}
+
+/// Forgejo 15 has only the web download route. It addresses jobs by index
+/// but names each download `dispatch-<job name>-<task ID>.log`.
+fn lts_job_logs(forge: &Forge, run: u64) -> HashMap<&'static str, String> {
+    let mut logs = HashMap::new();
+    for index in 0..JOBS.len() {
+        let path = format!("/{ADMIN}/{DISPATCH}/actions/runs/{run}/jobs/{index}/attempt/1/logs");
+        let (status, disposition, text) = fetch_job_log(forge, &path);
+        if status == 404 {
+            continue; // A skipped job has no log.
+        }
+        assert_eq!(status, 200, "GET {path}: {status}");
+        let disposition = disposition.unwrap_or_else(|| panic!("GET {path}: missing log filename"));
+        let name = JOBS
+            .into_iter()
+            .find(|name| disposition.contains(&format!("dispatch-{name}-")))
+            .unwrap_or_else(|| panic!("GET {path}: unexpected log filename: {disposition}"));
+        assert!(
+            logs.insert(name, text).is_none(),
+            "duplicate log for {name}"
+        );
+    }
+    logs
+}
+
+fn fetch_job_log(forge: &Forge, path: &str) -> (u16, Option<String>, String) {
+    let authorization = format!("Basic {}", STANDARD.encode(format!("{ADMIN}:{PASSWORD}")));
+    let mut response = forge
+        .http
+        .get(format!("{}{path}", forge.server))
+        .header("authorization", &authorization)
+        .call()
+        .unwrap();
+    let status = response.status().as_u16();
+    let disposition = response
+        .headers()
+        .get("content-disposition")
+        .map(|value| value.to_str().unwrap().to_owned());
+    let text = response.body_mut().read_to_string().unwrap();
+    (status, disposition, text)
 }
 
 /// Each job's name and status, failing with every log unless they are

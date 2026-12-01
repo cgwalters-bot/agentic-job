@@ -296,6 +296,13 @@ fn open_read_only(path: &Path) -> Result<std::fs::File> {
         "the bounds file {} is not an absolute path (--allow-read-only)",
         path.display()
     );
+    // `components` drops a trailing slash or `/.`, which require a directory.
+    let raw = path.as_os_str().as_encoded_bytes();
+    ensure!(
+        !raw.ends_with(b"/") && !raw.ends_with(b"/."),
+        "the bounds file {} must end with a file name (--allow-read-only)",
+        path.display()
+    );
     let mut names = Vec::new();
     for component in path.components() {
         match component {

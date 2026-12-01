@@ -372,17 +372,19 @@ The bounds limit what a run may ask for, so a job must not be able to
 choose them. A persistent runner keeps the file on its host, owned by
 another user and read-only to jobs, and passes its absolute path.
 `policy --allow-read-only` checks that: it refuses a path that is not
-absolute or goes through a symbolic link, and the file if the job's uid
-can write it or a directory on its path, or owns one outside a read-only
-mount, so an earlier job running as the same user cannot have replaced
-it or repointed its path. An earlier step of the same job can change
+absolute, does not end with a file name, or goes through a symbolic link. It also
+refuses the file if the job's uid can write it or a directory on its path,
+or owns one outside a read-only mount, so an earlier job running as the
+same user cannot have replaced it or repointed its path.
+An earlier step of the same job can change
 the environment and tools the later steps run, so the check does not
 cover it. It is off by default, since bounds read from a caller's own
 checkout are writable by design; a caller adds it to its `policy`
-command. A job running as root is refused unless every directory on the
-path, `/` included, is on a read-only mount. The check assumes an
-unprivileged job and mounts the operator controls: it cannot see a job
-that may change mount flags, mount its own filesystem (such as FUSE,
+command. It guards only `--allow`; an operator using `--org-allow` must
+protect that file separately. A job running as root is refused unless
+every directory on the path, `/` included, is on a read-only mount.
+The check assumes an unprivileged job and mounts the operator controls:
+it cannot see a job that may change mount flags, mount its own filesystem (such as FUSE,
 which reports whatever owner and mode it likes) on the path, write the
 file through another mount, or override file permissions as another uid
 (`CAP_FOWNER`, `CAP_DAC_OVERRIDE`), so it does not replace those
@@ -428,7 +430,9 @@ from the runner's operator, not just a push.
 CI's `forgejo` job checks one of these patterns: it dispatches the trial
 through Forgejo Actions to Forgejo Runner v12.13.2 with a Docker job
 container whose image holds the bounds, and the job is accepted with the
-bounds' digest in `runner.envs` and refused at `policy` with another
+bounds' digest in `runner.envs` and refused at `policy` with another.
+An offline test runs the shipped check step with a valid hand-back and
+verifies that a mismatched or empty checker pin is refused
 (crates/agentic-job/tests/forgejo.rs). Not checked in CI: one-job Kubernetes pods,
 GitHub's self-hosted runner service environment, the pin on Forgejo
 Runner's `host` label (whose jobs also inherit the runner process's

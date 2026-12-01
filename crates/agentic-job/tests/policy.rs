@@ -401,6 +401,11 @@ fn job_writable_bounds() {
     let alias = temp.path().join("etc/passwd");
     let relative = PathBuf::from("allow.toml");
     let parent = temp.path().join("..").join("allow.toml");
+    let suffixed = |suffix| {
+        let mut file = read_only.clone().into_os_string();
+        file.push(suffix);
+        PathBuf::from(file)
+    };
     // The bounds file, whether the flag is given, the exit status and a
     // part of the refusal.
     for (file, flag, code, refusal) in [
@@ -412,6 +417,8 @@ fn job_writable_bounds() {
         (&alias, true, 2, "goes through the symbolic link"),
         (&relative, true, 2, "not an absolute path"),
         (&parent, true, 2, "has a `..` in its path"),
+        (&suffixed("/"), true, 2, "must end with a file name"),
+        (&suffixed("/."), true, 2, "must end with a file name"),
     ] {
         let output = Command::new(BIN)
             .arg("policy")
@@ -477,6 +484,51 @@ fn job_writable_bounds() {
         stderr.contains(&format!("is in {}, which", owned.display())),
         "{stderr}"
     );
+}
+
+#[test]
+fn job_writable_bounds_under_protected_ancestors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = || {
+        let mut command = Command::new("bwrap");
+        command.args(["--ro-bind", "/", "/", "--proc", "/proc"]);
+        command
+    };
+    match sandbox().args(["--", "/usr/bin/true"]).output() {
+        Ok(probe) if probe.status.success() => {}
+        probe => {
+            eprintln!("skipping private mount namespace test: {probe:?}");
+            return;
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let bounds = dir.join("bounds.toml");
+    std::fs::copy(data("allow.toml"), &bounds).unwrap();
+    std::fs::set_permissions(&bounds, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    for (writable_mount, code) in [(false, 0), (true, 2)] {
+        let mut command = sandbox();
+        command.arg("--ro-bind").arg(&dir).arg(&dir);
+        if writable_mount {
+            // Change the mount of just the file, not its inode or ancestors.
+            command.arg("--bind").arg(&bounds).arg(&bounds);
+        }
+        let output = command
+            .args(["--", BIN, "policy", "--allow-read-only", "--allow"])
+            .arg(&bounds)
+            .args(REQUEST.iter().flat_map(|(flag, value)| [*flag, *value]))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{stderr}");
+        assert_eq!(output.stdout.is_empty(), writable_mount, "{stderr}");
+        if writable_mount {
+            assert!(stderr.contains("is writable by this uid"), "{stderr}");
+        }
+    }
 }
 
 #[test]

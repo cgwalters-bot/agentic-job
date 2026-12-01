@@ -374,6 +374,66 @@ fn config_write_access_requires_acknowledgement() {
     );
 }
 
+#[test]
+fn config_write_access_check_refuses_eperm() {
+    let trace = || {
+        let mut command = Command::new("strace");
+        command.args([
+            "-qq",
+            "-e",
+            "trace=faccessat2",
+            "-e",
+            "inject=faccessat2:error=EPERM",
+            "--",
+        ]);
+        command
+    };
+    match trace().arg("/usr/bin/true").output() {
+        Ok(probe) if probe.status.success() => {}
+        probe => {
+            eprintln!("skipping syscall injection test: {probe:?}");
+            return;
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    // Even though the file is writable, the access check cannot tell.
+    std::fs::write(temp.path().join("config.toml"), "invalid TOML").unwrap();
+    let refused = Finished::of(
+        trace()
+            .args([
+                BIN,
+                "run",
+                "--config",
+                "config.toml",
+                "--policy",
+                "policy.json",
+                "--meta",
+                "meta.json",
+                "--out",
+                "out",
+                "--task",
+                "task.md",
+            ])
+            .current_dir(temp.path())
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(refused.code, Some(EXIT_ERROR), "{refused:?}");
+    assert!(
+        refused
+            .stderr
+            .contains("EPERM (Operation not permitted) (INJECTED)"),
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .stderr
+            .contains("checking configuration write access"),
+        "{refused:?}"
+    );
+}
+
 /// A configuration for a run whose agent is this user: the fake agent
 /// from where cargo built it, which the PATH a run gives it lacks.
 fn own_config(inference: &str) -> String {
