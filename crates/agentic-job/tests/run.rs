@@ -3260,6 +3260,145 @@ fn gitlab_shell_hints_do_not_delegate_isolation() {
     assert!(!job.path("home").exists());
 }
 
+#[test]
+fn agent_git_identity_preserves_prepared_home() {
+    let configured_author = r#"A \ "Bot"; #1 <fallback@example.com>"#;
+    let pin = "Pinned Bot <pinned@example.com>";
+    let existing = "Existing <existing@example.com>";
+    let caller = "GIT_AUTHOR_NAME = 'Caller Author', GIT_AUTHOR_EMAIL = 'author@example.com', \
+                  GIT_COMMITTER_NAME = 'Caller Committer', GIT_COMMITTER_EMAIL = 'signing@example.com', ";
+    for (case, pinned, configured, extra_env, expected) in [
+        (
+            "pinned",
+            Some(pin),
+            Some(configured_author),
+            caller,
+            [pin, "Caller Committer <signing@example.com>"],
+        ),
+        (
+            "configured",
+            None,
+            Some(configured_author),
+            "GIT_CONFIG_GLOBAL = '/dev/null', GIT_COMMITTER_NAME = 'Caller Committer', \
+             GIT_COMMITTER_EMAIL = 'signing@example.com', ",
+            [configured_author, "Caller Committer <signing@example.com>"],
+        ),
+        ("signed", Some(pin), None, "", [pin, existing]),
+        ("signed-other", Some(pin), None, "", [pin, existing]),
+        ("prepared", None, None, "", [existing; 2]),
+        ("fresh", None, None, "", [existing; 2]),
+        (
+            "caller",
+            None,
+            None,
+            caller,
+            [
+                "Caller Author <author@example.com>",
+                "Caller Committer <signing@example.com>",
+            ],
+        ),
+        (
+            "partial",
+            None,
+            None,
+            "GIT_COMMITTER_EMAIL = 'signing@example.com', ",
+            [existing, "Existing <signing@example.com>"],
+        ),
+    ] {
+        let job = Job::new(case);
+        job.own_repository();
+        let mut policy = job.json("policy.json");
+        policy["kind"] = json!("analysis");
+        policy["commit_author"] = json!(pinned);
+        job.write("policy.json", &policy.to_string());
+        let prepared = !matches!(case, "configured" | "fresh" | "signed-other");
+        let signed = matches!(case, "signed" | "signed-other");
+        let inspect_setting = if prepared || case == "signed-other" {
+            " && git config --get commit.gpgsign"
+        } else {
+            ""
+        };
+        let probe = if case == "fresh" {
+            // The starting checkout has no identity, but commits elsewhere
+            // must still use the identity Git finds there.
+            "! git var GIT_AUTHOR_IDENT && ! git var GIT_COMMITTER_IDENT && \
+             git init -q ~/other && cd ~/other && \
+             git config user.name Existing && git config user.email existing@example.com && \
+             git commit -qm probe --allow-empty && \
+             git log -1 --format='%an <%ae> %at%n%cn <%ce> %ct' > ~/git-probe"
+                .to_owned()
+        } else if signed {
+            let setup = if case == "signed-other" {
+                "! git var GIT_COMMITTER_IDENT && git clone -q . ~/other && cd ~/other && \
+                 git config committer.name Existing && \
+                 git config committer.email existing@example.com && git config commit.gpgsign true && "
+            } else {
+                ""
+            };
+            // Trace the actual signer invocation without needing a key.
+            format!(
+                "{setup}(git var GIT_AUTHOR_IDENT && git var GIT_COMMITTER_IDENT{inspect_setting} && \
+             ! GIT_TRACE=\"$HOME/signing-trace\" git -c gpg.program=/bin/false \
+             commit-tree -S 'HEAD^{{tree}}' -m Probe) > ~/git-probe"
+            )
+        } else {
+            format!(
+                "(git var GIT_AUTHOR_IDENT && git var GIT_COMMITTER_IDENT{inspect_setting}) > ~/git-probe"
+            )
+        };
+        job.script(&json!([
+            canary(),
+            {"execute": {"title": "Inspect Git identity", "command": probe}},
+            {"say": "Done."},
+        ]));
+        let gitconfig = "[commit]\n\tgpgsign = true\n[user]\n\tname = Existing\n\temail = existing@example.com\n";
+        if prepared {
+            job.write("home/.gitconfig", gitconfig);
+        }
+        // Disable system config and host-dependent auto-detection of identity.
+        let mut config = external_config("")
+            .replace("max-requests = 50", "uncapped = true")
+            .replace(
+                "env = { ",
+                &format!("env = {{ GIT_CONFIG_NOSYSTEM = '1', GIT_CONFIG_COUNT = '1', \
+                          GIT_CONFIG_KEY_0 = 'user.useConfigOnly', GIT_CONFIG_VALUE_0 = 'true', {extra_env}"),
+            );
+        if let Some(author) = configured {
+            config.push_str(&format!("[commit]\nauthor = {author:?}\n"));
+        }
+        let got = job.own_run(&config);
+        assert_eq!(got.code, Some(EXIT_SUCCESS), "{case}: {}", got.all());
+        if signed {
+            let trace = job.text("home/signing-trace");
+            assert!(
+                trace.lines().any(|line| line.contains(&format!(
+                    "run_command: /bin/false --status-fd=2 -bsau '{existing}'"
+                ))),
+                "{case}: Git did not select the configured committer for signing: {trace}"
+            );
+        }
+        if prepared {
+            assert_eq!(job.text("home/.gitconfig"), gitconfig, "{case}");
+        } else {
+            assert!(!job.path("home/.gitconfig").exists(), "{case}");
+        }
+        let probe = job.text("home/git-probe");
+        let mut lines = probe.lines();
+        for (role, expected) in ["author", "committer"].into_iter().zip(expected) {
+            assert!(
+                lines
+                    .next()
+                    .is_some_and(|ident| ident.starts_with(&format!("{expected} "))),
+                "{case}: unexpected {role} in {probe:?}"
+            );
+        }
+        if !inspect_setting.is_empty() {
+            assert_eq!(lines.next(), Some("true"), "{case}: {probe}");
+        }
+        assert_eq!(lines.next(), None, "{case}: {probe}");
+    }
+}
+
 fn change_is_handed_back(delegation: Option<Delegation>, pipeline_id: Option<&str>) {
     let external = delegation.is_some();
     let body = "The greeting was missing, so add one.\n\n---\n--- a/.github/workflows/x.yml\n\

@@ -175,6 +175,9 @@ The bounds file has these top-level keys: `hosts`, `allow_http`, `repos`,
 [`[provenance]`](safe-outputs.md#provenance-footer), and exactly one forge section: `[github]`, `[gitlab]`
 or `[forgejo]`, each with its `outputs.TYPE` tables.
 
+An explicit bounds `commit_author` or runner `[commit] author` sets the
+[agent's Git author](workflow.md#what-the-apply-job-does-before-it-writes).
+
 Repository names are `owner/name` on GitHub and Forgejo. On GitLab they may
 have more components, as in `group/subgroup/project`. A GitLab fork must
 be outside the target's top-level group

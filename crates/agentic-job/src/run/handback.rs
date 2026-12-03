@@ -109,7 +109,8 @@ const QUOTE: &str = "    ";
 /// sandbox user's own, stays in force: git runs as the agent, so it
 /// gives the agent nothing it did not have. What of it would change
 /// the commit or the mail made of it is overridden where they are made:
-/// the identity by [`IDENTITY_VARS`], the mail by [`FORMAT_PATCH`].
+/// the identity by [`AUTHOR_VARS`] and [`COMMITTER_VARS`], the mail by
+/// [`FORMAT_PATCH`].
 const GIT_SETTINGS: &[&str] = &[
     "core.fsmonitor=false",
     "core.hooksPath=/dev/null",
@@ -118,12 +119,8 @@ const GIT_SETTINGS: &[&str] = &[
 /// Who a commit is by, as git takes it from its environment: over
 /// anything the checkout's configuration says (`author.name`, for one,
 /// which `-c user.name=` would not override).
-const IDENTITY_VARS: [(&str, bool); 4] = [
-    ("GIT_AUTHOR_NAME", true),
-    ("GIT_AUTHOR_EMAIL", false),
-    ("GIT_COMMITTER_NAME", true),
-    ("GIT_COMMITTER_EMAIL", false),
-];
+const AUTHOR_VARS: [&str; 2] = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"];
+const COMMITTER_VARS: [&str; 2] = ["GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"];
 /// The patch, as `format-patch` writes one with no configuration. Each
 /// option after the first four takes back a setting of the checkout's
 /// that would change the mail: headers of the agent's own (a second
@@ -845,6 +842,44 @@ pub fn author(commit: &config::Commit) -> Result<(String, String)> {
     }
 }
 
+/// The hand-back identity, and whether it also overrides the agent's environment.
+pub(super) struct RunAuthor {
+    identity: (String, String),
+    explicit: bool,
+}
+
+impl RunAuthor {
+    pub fn launch_env(&self) -> impl Iterator<Item = String> {
+        // Leave committer resolution to Git in each checkout. It can
+        // determine the signing key, and a session-wide override would win
+        // even in checkouts the agent enters after launch.
+        self.explicit
+            .then(|| identity_env(AUTHOR_VARS, &self.identity))
+            .into_iter()
+            .flatten()
+    }
+}
+
+/// A bounds pin is the only author `check` takes; otherwise use [`author`].
+pub(super) fn run_author(policy: &Policy, commit: &config::Commit) -> Result<RunAuthor> {
+    let identity = match &policy.commit_author {
+        Some(pinned) => parse_author(pinned),
+        None => author(commit),
+    }?;
+    Ok(RunAuthor {
+        identity,
+        explicit: policy.commit_author.is_some() || commit.author.is_some(),
+    })
+}
+
+/// Assign a Git role without changing any Git configuration.
+fn identity_env([name, email]: [&str; 2], author: &(String, String)) -> [String; 2] {
+    [
+        format!("{name}={}", author.0),
+        format!("{email}={}", author.1),
+    ]
+}
+
 /// `Name <address>` as the name and the address.
 fn parse_author(author: &str) -> Result<(String, String)> {
     let parsed = author
@@ -1080,14 +1115,13 @@ struct Git<'a> {
 
 impl<'a> Git<'a> {
     fn new(runner: &'a dyn Runner, dir: &'a str, author: &(String, String)) -> Self {
-        let identity = IDENTITY_VARS
-            .iter()
-            .map(|(var, name)| format!("{var}={}", if *name { &author.0 } else { &author.1 }))
-            .collect();
         Self {
             runner,
             dir,
-            identity,
+            identity: identity_env(AUTHOR_VARS, author)
+                .into_iter()
+                .chain(identity_env(COMMITTER_VARS, author))
+                .collect(),
         }
     }
 }
@@ -1896,11 +1930,7 @@ fn collect_change(request: &Request<'_>) -> Result<Change> {
             "continuation checkout differs from admitted head"
         );
     }
-    // An author the bounds pin is the only one `check` takes.
-    let author = match &policy.commit_author {
-        Some(pinned) => parse_author(pinned)?,
-        None => author(request.commit)?,
-    };
+    let author = run_author(policy, request.commit)?.identity;
     let dir = clone::utf8(&checkout.dir)?;
     let git = Git::new(runner, dir, &author);
     let read_status = || {
