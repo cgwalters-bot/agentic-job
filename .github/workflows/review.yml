@@ -447,7 +447,8 @@ jobs:
     needs: [policy, carry, agent, check]
     if: >-
       ${{ !cancelled() && vars.AGENT_REAL_REVIEWS == 'true' && needs.policy.outputs.review-head != '' &&
-          needs.policy.outputs.binary-artifact-id != '' && (needs.carry.outputs.from != '' ||
+          needs.policy.outputs.binary-artifact-id != '' &&
+          ((needs.carry.outputs.from != '' && needs.policy.outputs.policy-artifact-id != '') ||
           (needs.check.result == 'success' && needs.check.outputs.artifact-id != '' &&
           contains(fromJSON('["APPROVE", "CHANGES"]'), needs.check.outputs.verdict))) }}
     runs-on: ubuntu-26.04
@@ -472,6 +473,12 @@ jobs:
         with:
           artifact-ids: ${{ needs.check.outputs.artifact-id }}
           path: ${{ runner.temp }}/checked
+      # Carry never ran check; use the original trusted policy from this run.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.carry.outputs.from != '' }}
+        with:
+          artifact-ids: ${{ needs.policy.outputs.policy-artifact-id }}
+          path: ${{ runner.temp }}/carried-policy
       - name: Submit the checked verdict as the review
         id: submit
         env:
@@ -489,7 +496,7 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/bin/agentic-job"
           accepted=(--accepted "$RUNNER_TEMP/checked/agent_output.json")
-          [ -z "$CARRIED_FROM" ] || accepted=()
+          [ -z "$CARRIED_FROM" ] || accepted=(--policy "$RUNNER_TEMP/carried-policy/policy.json")
           "$RUNNER_TEMP/bin/agentic-job" review submit "${accepted[@]}" --output "$GITHUB_OUTPUT"
 
   # The one comment on the pull request, unless the verdict was submitted as

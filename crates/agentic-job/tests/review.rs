@@ -336,10 +336,11 @@ fn a_dispatched_review_is_held_to_its_requested_head_and_known_pool() {
 fn an_opted_in_draft_review_binds_its_result_to_the_policy_snapshot() {
     const OPT_IN: (&str, &str) = ("REVIEW_DRAFT_CLASSIFIER", "true");
     // The verdict alone, as the classifier asks.
-    const POLICY: [(&str, &str); 3] = [
+    const POLICY: [(&str, &str); 4] = [
         OPT_IN,
         ("OUTPUTS", "add_comment,noop"),
         ("MAX_OUTPUTS", "1"),
+        ("GITHUB_RUN_ID", "42"),
     ];
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("pull.json");
@@ -360,13 +361,23 @@ fn an_opted_in_draft_review_binds_its_result_to_the_policy_snapshot() {
     assert_eq!(resolved.stdout, format!("{}\n", "a".repeat(40)).as_bytes());
 
     std::fs::write(dir.path().join("task.md"), "Trusted base task\n").unwrap();
+    let policy = dir.path().join("policy.json");
+    std::fs::write(&policy, json!({"repo":"o/r","clone_url":"https://github.com/o/r","base":"main","kind":"analysis","max_outputs":1,"max_patch_bytes":1024,"safe_outputs":{"add_comment":{"max":1},"noop":{"max":1}}}).to_string()).unwrap();
     let task = dispatched(
-        &["task", "task.md", "--pull-request", file.to_str().unwrap()],
+        &[
+            "task",
+            "task.md",
+            "--pull-request",
+            file.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+        ],
         dir.path(),
         &POLICY,
     );
     assert!(task.status.success(), "{task:?}");
     let task = String::from_utf8(task.stdout).unwrap();
+    assert!(task.contains("at or below 7168 bytes"));
     let result = task.find("## Draft classifier result").unwrap();
     assert!(result < task.find("Everything below this line").unwrap());
 
@@ -378,9 +389,13 @@ fn an_opted_in_draft_review_binds_its_result_to_the_policy_snapshot() {
             .arg(&collected)
             .arg("--report")
             .arg(&report)
+            .env("GITHUB_RUN_ID", "42")
             .envs(changes.iter().copied());
         if let Some(pull) = pull {
-            cli.arg("--pull-request").arg(pull);
+            cli.arg("--pull-request")
+                .arg(pull)
+                .arg("--policy")
+                .arg(&policy);
         }
         cli.output().unwrap()
     };
@@ -716,6 +731,7 @@ fn review_escalation_survives_check_fold_and_apply_without_retargeting() {
             .arg(&report)
             .env("REVIEW_REPO", "o/r")
             .env("REVIEW_LABEL_BOUND", bound.to_string())
+            .env("GITHUB_RUN_ID", "42")
             .env(
                 "REVIEW_DRAFT_CLASSIFIER",
                 if classifier { "true" } else { "false" },
@@ -726,7 +742,10 @@ fn review_escalation_survives_check_fold_and_apply_without_retargeting() {
             data["draft"] = json!(true);
             data["title"] = json!("Title");
             std::fs::write(&pull, data.to_string()).unwrap();
-            cli.arg("--pull-request").arg(pull);
+            cli.arg("--pull-request")
+                .arg(pull)
+                .arg("--policy")
+                .arg(&policy);
         }
         cli.output().unwrap()
     };

@@ -449,8 +449,8 @@ fn review_comment(lines: &HashMap<String, Sides>, item: &Value) -> Option<Commen
 /// the raw body still ends with this one. It links the agent job where its
 /// ID is known, else the run, and names the head the verdict is for, as the
 /// review's commit_id binds it.
-fn footer(env: &dyn Fn(&str) -> String, run_url: &str, run: &Run) -> String {
-    let link = match agent_job(env) {
+fn footer(env: &dyn Fn(&str) -> String, run_url: &str, run: &Run, job: Option<&str>) -> String {
+    let link = match job {
         Some(job) => format!("{run_url}/job/{job}"),
         None => run_url.to_owned(),
     };
@@ -479,6 +479,85 @@ fn footer(env: &dyn Fn(&str) -> String, run_url: &str, run: &Run) -> String {
 /// The agent job's ID the workflow passes, where it is a numeric job ID.
 fn agent_job(env: &dyn Fn(&str) -> String) -> Option<String> {
     Some(env("AGENT_JOB")).filter(|job| RUN_ID.is_match(job))
+}
+
+struct Trailer {
+    footer: String,
+    configured: bool,
+    job_marker: String,
+    run_marker: String,
+    run_id: String,
+    server: String,
+}
+
+impl Trailer {
+    fn read(
+        env: &dyn Fn(&str) -> String,
+        run: &Run,
+        provenance_footer: Option<&str>,
+        job: Option<&str>,
+    ) -> Result<Self> {
+        let run_id = env("GITHUB_RUN_ID");
+        ensure!(RUN_ID.is_match(&run_id), "Review requires this run's ID");
+        let server = match env("GITHUB_SERVER_URL") {
+            server if server.is_empty() => DEFAULT_SERVER.to_owned(),
+            server => server.trim_end_matches('/').to_owned(),
+        };
+        let run_url = format!("{server}/{}/actions/runs/{run_id}", run.repo);
+        // The board uses the run marker to tie the review to this run.
+        let run_marker = format!(
+            "<!-- gh-aw-agentic-workflow: review, id: {run_id}, workflow_id: agentic-job, run: {run_url} -->"
+        );
+        let (footer, job_marker) = match provenance_footer {
+            Some(template) => {
+                safe_outputs::contract::check_provenance_footer(template)?;
+                // The configured footer need not link the agent job, but
+                // the review still needs to distinguish separate executions.
+                let marker = job.map_or_else(String::new, |job| {
+                    format!("<!-- agentic-job-review-job: {job} -->\n\n")
+                });
+                (template.replace("{run_url}", &run_url), marker)
+            }
+            None => (footer(env, &run_url, run, job), String::new()),
+        };
+        Ok(Self {
+            footer,
+            configured: provenance_footer.is_some(),
+            job_marker,
+            run_marker,
+            run_id,
+            server,
+        })
+    }
+
+    fn suffix(&self, digest: &str) -> String {
+        format!(
+            "\n\n{}\n\n{}{digest}{}",
+            self.footer, self.job_marker, self.run_marker
+        )
+    }
+}
+
+// The agent job ID is not available at admission. Reserve the widest u64
+// decimal ID even when submit later has a shorter ID or none.
+const MAX_AGENT_JOB: &str = "18446744073709551615";
+
+pub(super) fn classifier_budget(
+    env: &dyn Fn(&str) -> String,
+    run: &Run,
+    provenance_footer: Option<&str>,
+) -> Result<usize> {
+    let trailer = Trailer::read(env, run, provenance_footer, Some(MAX_AGENT_JOB))?;
+    if trailer.configured {
+        classifier::check_footer(&trailer.footer)?;
+    }
+    // Classifier reviews have no inline findings, hence no comment digest.
+    let max = classifier::MAX_BODY_BYTES.saturating_sub(trailer.suffix("").len());
+    ensure!(
+        max > 0,
+        "The review trailer leaves no room for a draft classifier result"
+    );
+    Ok(max.min(classifier::MAX_COMMENT_BYTES))
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -517,6 +596,7 @@ fn posted_url(server: &str, data: &Value, fallback: impl FnOnce(u64) -> String) 
 pub fn submit(
     env: &dyn Fn(&str) -> String,
     output: Option<&Value>,
+    provenance_footer: Option<&str>,
     api: &dyn Api,
 ) -> Result<String> {
     if env("REAL_REVIEWS") != "true" {
@@ -525,6 +605,7 @@ pub fn submit(
     // Validated before any API call.
     let classifier = classifier::enabled(env)?;
     let run = Run::read(env)?;
+    let job = agent_job(env);
     let base = env("BASE");
     ensure!(
         !classifier || !base.is_empty(),
@@ -549,24 +630,26 @@ pub fn submit(
         }
         let output = output.context("Review submission requires check's accepted output")?;
         let labels = super::review_label_bound(env)?;
-        let verdict = verdict::check_scoped(
-            output,
-            &run.pull.to_string(),
-            classifier,
-            &run.repo,
-            &labels,
-        )?;
+        let budget = classifier
+            .then(|| {
+                ensure!(
+                    job.as_ref()
+                        .is_none_or(|job| job.len() <= MAX_AGENT_JOB.len()),
+                    "The draft classifier review's agent job ID is too long"
+                );
+                classifier_budget(env, &run, provenance_footer)
+            })
+            .transpose()?;
+        let verdict =
+            verdict::check_scoped(output, &run.pull.to_string(), budget, &run.repo, &labels)?;
         ensure!(
             Verdict::word(verdict) == checked,
             "Checked output does not match the checked verdict"
         );
         (verdict, output.clone())
     };
-    let run_id = env("GITHUB_RUN_ID");
-    ensure!(
-        RUN_ID.is_match(&run_id),
-        "Review submission requires this run's ID"
-    );
+    let trailer = Trailer::read(env, &run, provenance_footer, job.as_deref())?;
+    let run_id = trailer.run_id.as_str();
     let (repo, pull) = (&run.repo, run.pull);
     let current = api.get(&format!("repos/{repo}/pulls/{pull}"))?;
     if current["state"] != "open" || current["head"]["sha"] != run.head.as_str() {
@@ -592,36 +675,7 @@ pub fn submit(
             return Ok(String::new());
         }
     }
-    let server = match env("GITHUB_SERVER_URL") {
-        server if server.is_empty() => DEFAULT_SERVER.to_owned(),
-        server => server.trim_end_matches('/').to_owned(),
-    };
-    // The run marker gh-aw's handler ends a comment with (generate_footer.cjs).
-    // agent-board's poll (board-forge/src/poll.rs, cited_run) needs exactly
-    // one, with its run URL, to tie the review to this run.
-    let run_url = format!("{server}/{repo}/actions/runs/{run_id}");
-    let marker = format!(
-        "<!-- gh-aw-agentic-workflow: review, id: {run_id}, workflow_id: agentic-job, run: {run_url} -->"
-    );
-    // The policy's provenance footer, which `review submit` puts beside
-    // check's accepted output from the policy in check's upload, in place
-    // of this job's own; a carried approval has no output and keeps this
-    // job's. So does a draft classifier review: check and the classifier's
-    // prompt leave room only for this job's bounded trailer
-    // (`classifier::TRAILER_BYTES`), which a caller's footer could overrun.
-    let policy_footer = match output.get("provenance_footer") {
-        Some(footer) if !classifier => {
-            let footer = footer
-                .as_str()
-                .context("the provenance footer is not a string")?;
-            safe_outputs::contract::check_provenance_footer(footer)?;
-            Some(footer.replace("{run_url}", &run_url))
-        }
-        _ => None,
-    };
-    let footer = policy_footer
-        .clone()
-        .unwrap_or_else(|| footer(env, &run_url, &run));
+    let server = &trailer.server;
     // Inline findings go in the same review, as its comments, where their
     // lines are in the diff of the head just read, and the rest in its
     // body, so a bad anchor loses nothing and fails nothing. The files are
@@ -642,9 +696,9 @@ pub fn submit(
         inline.iter().map(|i| review_comment(&lines, i)).collect();
     // Each comment reads on its own in the diff: the policy's footer ends
     // it too.
-    if let Some(footer) = &policy_footer {
+    if trailer.configured {
         for comment in placed.iter_mut().flatten() {
-            comment.body = format!("{}\n\n{footer}", comment.body);
+            comment.body = format!("{}\n\n{}", comment.body, trailer.footer);
         }
     }
     let unplaced = inline
@@ -671,19 +725,12 @@ pub fn submit(
             sha256_hex(&comments)
         )
     };
-    // This job's footer links its agent job, which tells a re-run of all
-    // jobs from a retry of this one below; the policy's footer, which need
-    // not, keeps that identity here instead.
-    let job = match (&policy_footer, agent_job(env)) {
-        (Some(_), Some(job)) => format!("<!-- agentic-job-review-job: {job} -->\n\n"),
-        _ => String::new(),
-    };
     let body = format!(
-        "{text}{}\n\n{footer}\n\n{job}{digest}{marker}",
-        inline_section(unplaced)
+        "{text}{}{}",
+        inline_section(unplaced),
+        trailer.suffix(&digest),
     );
-    // The pass reads a larger body as no result; check left room for the
-    // footer and marker, which only this job knows.
+    // The pass reads a larger body as no result; enforce the exact cap too.
     ensure!(
         !classifier || body.len() <= classifier::MAX_BODY_BYTES,
         "A draft classifier review's body, with its footer and run marker, must be at most {} bytes",
@@ -706,7 +753,7 @@ pub fn submit(
             && c["body"]
                 .as_str()
                 .and_then(|body| APPLIED.captures_iter(body).last())
-                .is_some_and(|name| name[1] == run_id)
+                .is_some_and(|name| &name[1] == run_id)
     });
     if applied {
         annotate(
@@ -721,7 +768,7 @@ pub fn submit(
     // whose footer or job marker names its own agent job, and pollers take
     // it as the latest.
     let review_url = |data: &Value| {
-        posted_url(&server, data, |id| {
+        posted_url(server, data, |id| {
             format!("{server}/{repo}/pull/{pull}#pullrequestreview-{id}")
         })
     };
@@ -778,14 +825,16 @@ pub fn submit(
         _ => String::new(),
     };
     let comment = format!(
-        "{text}{}\n\nThe review could not be submitted: GitHub refused it with status 422{why}.\n\n{footer}\n\n{marker}",
-        inline_section(inline)
+        "{text}{}\n\nThe review could not be submitted: GitHub refused it with status 422{why}.\n\n{}\n\n{}",
+        inline_section(inline),
+        trailer.footer,
+        trailer.run_marker,
     );
     let data = api.post(
         &format!("repos/{repo}/issues/{pull}/comments"),
         &json!({"body": comment}),
     )?;
-    posted_url(&server, &data, |id| {
+    posted_url(server, &data, |id| {
         format!("{server}/{repo}/pull/{pull}#issuecomment-{id}")
     })
 }
@@ -915,6 +964,7 @@ mod tests {
         submit(
             &|key| env.get(key).cloned().unwrap_or_default(),
             Some(output),
+            output["provenance_footer"].as_str(),
             fake,
         )
     }
@@ -935,7 +985,7 @@ mod tests {
         let fake = Fake::default();
         let env = environment(&carried);
         let env = |key: &str| env.get(key).cloned().unwrap_or_default();
-        assert_eq!(submit(&env, None, &fake).unwrap(), REVIEW_URL);
+        assert_eq!(submit(&env, None, None, &fake).unwrap(), REVIEW_URL);
         let body = format!(
             "VERDICT: APPROVE\n\nNo new review ran: this head is the same changes rebased onto the base branch of {before}, which the review approved.\n\n> Generated by [review]({RUN}) for #12 at {HEAD}\n\n{MARKER}"
         );
@@ -943,20 +993,30 @@ mod tests {
             reviews(&fake),
             [json!({"commit_id": HEAD, "event": "APPROVE", "body": body})]
         );
+        let fake = Fake::default();
+        assert_eq!(
+            submit(&env, None, Some("> Example [run]({run_url})"), &fake).unwrap(),
+            REVIEW_URL
+        );
+        let configured = body.split_once("\n\n> Generated by").unwrap().0;
+        assert_eq!(
+            reviews(&fake)[0]["body"],
+            format!("{configured}\n\n> Example [run]({RUN})\n\n{MARKER}")
+        );
 
         let off = Fake::default();
         let env = environment(&[carried.as_slice(), &[("REAL_REVIEWS", "")]].concat());
         let env = |key: &str| env.get(key).cloned().unwrap_or_default();
-        assert_eq!(submit(&env, None, &off).unwrap(), "");
+        assert_eq!(submit(&env, None, None, &off).unwrap(), "");
         assert!(reviews(&off).is_empty());
 
         let bad = environment(&[carried.as_slice(), &[("CARRIED_WHY", "squash")]].concat());
         let bad = |key: &str| bad.get(key).cloned().unwrap_or_default();
-        assert!(submit(&bad, None, &Fake::default()).is_err());
+        assert!(submit(&bad, None, None, &Fake::default()).is_err());
         // Not carried, a review needs check's output.
         let env = environment(&[]);
         let env = |key: &str| env.get(key).cloned().unwrap_or_default();
-        assert!(submit(&env, None, &Fake::default()).is_err());
+        assert!(submit(&env, None, None, &Fake::default()).is_err());
     }
 
     fn reviews(fake: &Fake) -> Vec<Value> {
@@ -966,6 +1026,122 @@ mod tests {
             .filter(|(path, _)| path.ends_with("/reviews"))
             .map(|(_, body)| body.clone())
             .collect()
+    }
+
+    #[test]
+    fn submit_cli_uses_the_checked_or_carried_policy() {
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().unwrap();
+        let checked_dir = dir.path().join("checked");
+        std::fs::create_dir(&checked_dir).unwrap();
+        let accepted = checked_dir.join("agent_output.json");
+        let carried_policy = dir.path().join("carried-policy.json");
+        let step_output = dir.path().join("step-output");
+        let mut output = classified("APPROVE");
+        output["provenance_footer"] = json!("Do not take a footer from the output");
+        std::fs::write(&accepted, output.to_string()).unwrap();
+        for (path, label) in [
+            (checked_dir.join("policy.json"), "Checked policy"),
+            (carried_policy.clone(), "Carried policy"),
+            (dir.path().join("policy.json"), "Wrong policy"),
+        ] {
+            let mut policy = crate::policy::tests::policy();
+            policy.provenance_footer = Some(format!("> {label}: [run]({{run_url}})"));
+            std::fs::write(path, serde_json::to_vec(&policy).unwrap()).unwrap();
+        }
+
+        let before = "b".repeat(40);
+        let carried = [("CARRIED_FROM", before.as_str()), ("CARRIED_WHY", "rebase")];
+        let submit = |flag, path: &Path, changes: &[(&str, &str)], fixture: &Fake| {
+            let cli = crate::cli::Cli::try_parse_from([
+                "agentic-job",
+                "review",
+                "submit",
+                flag,
+                path.to_str().unwrap(),
+                "--output",
+                step_output.to_str().unwrap(),
+            ])
+            .unwrap();
+            let crate::cli::Command::Review(command) = cli.command else {
+                panic!("expected review command")
+            };
+            let env = environment(changes);
+            command.run_with_submit(
+                &|key| env.get(key).cloned().unwrap_or_default(),
+                Some(fixture),
+            )
+        };
+        for (flag, path, changes, label) in [
+            ("--accepted", &accepted, &CLASSIFIER[..], "Checked policy"),
+            ("--policy", &carried_policy, &carried[..], "Carried policy"),
+        ] {
+            std::fs::write(&step_output, "").unwrap();
+            let fixture = Fake::default();
+            submit(flag, path, changes, &fixture).unwrap();
+            let posted = reviews(&fixture);
+            let [review] = posted.as_slice() else {
+                panic!("expected one review: {posted:?}")
+            };
+            assert_eq!(review["event"], "APPROVE");
+            let body = review["body"].as_str().unwrap();
+            assert!(
+                body.contains(&format!("\n\n> {label}: [run]({RUN})\n\n")),
+                "{body}"
+            );
+            assert!(!body.contains("Do not take a footer from the output"));
+            assert!(!body.contains("Wrong policy"));
+            assert_eq!(
+                std::fs::read_to_string(&step_output).unwrap(),
+                format!("review-url={REVIEW_URL}\n")
+            );
+        }
+        let checked_policy = checked_dir.join("policy.json");
+        let mut policy = crate::policy::tests::policy();
+        let footer = format!("> {} [run]({{run_url}})", "界".repeat(450));
+        policy.provenance_footer = Some(footer.clone());
+        std::fs::write(&checked_policy, serde_json::to_vec(&policy).unwrap()).unwrap();
+        // Measure from a short review, then hand off bodies at and over the
+        // cap. Use the widest job ID so submit consumes the entire reserve.
+        let changes = [
+            CLASSIFIER.as_slice(),
+            &[("AGENT_JOB", "18446744073709551615")],
+        ]
+        .concat();
+        let fixture = Fake::default();
+        submit("--accepted", &accepted, &changes, &fixture).unwrap();
+        let text = output["items"][0]["body"].as_str().unwrap().to_owned();
+        let trailer = reviews(&fixture)[0]["body"].as_str().unwrap().len() - text.len();
+        for extra in [0, 1] {
+            output["items"][0]["body"] = json!(format!(
+                "{text}{}",
+                "x".repeat(classifier::MAX_BODY_BYTES - trailer - text.len() + extra)
+            ));
+            std::fs::write(&accepted, output.to_string()).unwrap();
+            let fixture = Fake::default();
+            let result = submit("--accepted", &accepted, &changes, &fixture);
+            if extra == 0 {
+                result.unwrap();
+                let posted = reviews(&fixture);
+                assert_eq!(
+                    posted[0]["body"].as_str().unwrap().len(),
+                    classifier::MAX_BODY_BYTES
+                );
+            } else {
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string().contains("comment must be at most"),
+                    "{err:#}"
+                );
+                assert!(reviews(&fixture).is_empty());
+            }
+        }
+        std::fs::remove_file(checked_policy).unwrap();
+        let fixture = Fake::default();
+        let err = submit("--accepted", &accepted, &CLASSIFIER, &fixture).unwrap_err();
+        assert!(format!("{err:#}").contains("policy.json"));
+        assert!(fixture.posted.borrow().is_empty());
     }
 
     #[test]
@@ -1529,25 +1705,42 @@ mod tests {
             assert!(reviews(&again).is_empty());
         }
 
-        // A result at check's bound still fits under a long policy footer,
-        // which a classifier review leaves for this job's own trailer.
+        // The result carries the caller's footer and still fits the reader's budget.
         let mut output = classified("APPROVE");
-        let max = classifier::MAX_BODY_BYTES - classifier::TRAILER_BYTES;
         let text = output["items"][0]["body"].as_str().unwrap().to_owned();
-        let text = format!("{text}{}", "x".repeat(max - text.len()));
-        output["items"][0]["body"] = json!(text);
-        let footer = format!(
-            "> Reviewed by Example Org: {}",
-            "[run]({run_url}) ".repeat(13)
-        );
+        let footer = "> Example [run]({run_url})";
         output["provenance_footer"] = json!(footer);
         let fake = Fake::default();
         let changes = [CLASSIFIER.as_slice(), &[("VERDICT", "APPROVE")]].concat();
         assert_eq!(run_submit(&fake, &changes, &output).unwrap(), REVIEW_URL);
-        assert_eq!(
-            reviews(&fake)[0]["body"],
-            format!("{text}\n\n{}", trailer())
+        let body = format!(
+            "{text}\n\n> Example [run]({RUN})\n\n<!-- agentic-job-review-job: 91 -->\n\n{MARKER}"
         );
+        assert_eq!(reviews(&fake)[0]["body"], body);
+        assert!(body.len() <= classifier::MAX_BODY_BYTES);
+
+        // A short footer leaves the existing comment cap unchanged. A
+        // larger trailer lowers that cap; a footer adding a block is invalid.
+        let max = classifier::MAX_COMMENT_BYTES;
+        output["items"][0]["body"] = json!(format!("{text}{}", "x".repeat(max - text.len())));
+        let fake = Fake::default();
+        assert_eq!(run_submit(&fake, &changes, &output).unwrap(), REVIEW_URL);
+        for (footer, why) in [
+            (
+                format!("> {}", "[run]({run_url}) ".repeat(28)),
+                "comment must be at most",
+            ),
+            (
+                "> Example\n```\nblock\n```".to_owned(),
+                "preserve the draft classifier result format",
+            ),
+        ] {
+            output["provenance_footer"] = json!(footer);
+            let fake = Fake::default();
+            let err = run_submit(&fake, &changes, &output).unwrap_err();
+            assert!(format!("{err:#}").contains(why), "{err:#}");
+            assert!(reviews(&fake).is_empty());
+        }
 
         let output = classified("APPROVE");
         let lost = Fake {
@@ -1677,7 +1870,7 @@ mod tests {
                 ]
                 .concat(),
                 long,
-                "at most 8192 bytes",
+                "comment must be at most",
             ),
         ] {
             let fake = Fake::default();

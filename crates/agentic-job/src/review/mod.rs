@@ -138,6 +138,9 @@ pub enum Command {
         /// A dispatch's pull request, as `resolve-dispatch` read it
         #[arg(long, value_name = "FILE")]
         pull_request: Option<PathBuf>,
+        /// The trusted policy, required for draft classifier reviews
+        #[arg(long, value_name = "FILE")]
+        policy: Option<PathBuf>,
     },
     /// Check the collected output is one verdict comment on the target, or
     /// a noop, and print the verdict: APPROVE, CHANGES or nothing
@@ -152,6 +155,9 @@ pub enum Command {
         /// read it, which its result must name
         #[arg(long, value_name = "FILE")]
         pull_request: Option<PathBuf>,
+        /// The trusted policy, required for draft classifier reviews
+        #[arg(long, value_name = "FILE")]
+        policy: Option<PathBuf>,
         /// Where a refusal is written as check's report, `{ok, errors}`
         #[arg(long, value_name = "FILE")]
         report: PathBuf,
@@ -185,6 +191,9 @@ pub enum Command {
         /// Check's accepted output; none for a carried approval
         #[arg(long, value_name = "FILE")]
         accepted: Option<PathBuf>,
+        /// The trusted policy for a carried approval, which has no check upload
+        #[arg(long, value_name = "FILE", conflicts_with = "accepted")]
+        policy: Option<PathBuf>,
         /// The step's $GITHUB_OUTPUT
         #[arg(long, value_name = "FILE")]
         output: PathBuf,
@@ -196,6 +205,14 @@ pub enum Command {
 
 impl Command {
     pub fn run(&self) -> Result<Exit> {
+        self.run_with_submit(&env, None)
+    }
+
+    fn run_with_submit(
+        &self,
+        command_env: &dyn Fn(&str) -> String,
+        submit_api: Option<&dyn submit::Api>,
+    ) -> Result<Exit> {
         match self {
             Self::DispatchTarget => {
                 let request = Dispatch::from_env()?;
@@ -218,6 +235,7 @@ impl Command {
                 file,
                 shared_task,
                 pull_request,
+                policy,
             } => {
                 // An event review's request, or review.yml's dispatch, which
                 // the dispatch step checks again the same way, with the pull
@@ -236,7 +254,11 @@ impl Command {
                     request.resolve(&pull)?;
                     let classifier = request
                         .classifier
-                        .then(|| classifier::Bound::of_pull(&pull).map(|b| classifier::task(&b)))
+                        .then(|| {
+                            let bound = classifier::Bound::of_pull(&pull)?;
+                            let budget = classifier_budget(&env, &bound, policy.as_deref())?;
+                            Ok::<_, anyhow::Error>(classifier::task(&bound, budget))
+                        })
                         .transpose()?;
                     Some((classifier, request.context(&pull)))
                 } else {
@@ -274,9 +296,10 @@ impl Command {
                 collected,
                 target,
                 pull_request,
+                policy,
                 report,
             } => {
-                let bound = match (classifier::enabled(&env)?, pull_request) {
+                let bound = match (classifier::enabled(command_env)?, pull_request) {
                     (true, Some(pull)) => Some(classifier::Bound::of_pull(&read_pull(pull)?)?),
                     (false, None) => None,
                     _ => bail!(
@@ -284,12 +307,16 @@ impl Command {
                     ),
                 };
                 let checked = read_output(collected).and_then(|output| {
-                    let labels = review_label_bound(&env)?;
+                    let labels = review_label_bound(command_env)?;
+                    let budget = bound
+                        .as_ref()
+                        .map(|bound| classifier_budget(command_env, bound, policy.as_deref()))
+                        .transpose()?;
                     let verdict = verdict::check_scoped(
                         &output,
                         target,
-                        bound.is_some(),
-                        &env("REVIEW_REPO"),
+                        budget,
+                        &command_env("REVIEW_REPO"),
                         &labels,
                     )?;
                     if let (Some(bound), Some(_)) = (&bound, verdict) {
@@ -326,13 +353,39 @@ impl Command {
             Self::History { output } => {
                 history::write(&env, &submit::Github::from_env(&env)?, output)?;
             }
-            Self::Submit { accepted, output } => {
-                let accepted = accepted
-                    .as_deref()
-                    .map(with_provenance_footer)
-                    .transpose()?;
-                let api = submit::Github::from_env(&env)?;
-                let url = submit::submit(&env, accepted.as_ref(), &api)?;
+            Self::Submit {
+                accepted,
+                policy,
+                output,
+            } => {
+                let (accepted, footer) = match (accepted, policy) {
+                    (Some(path), _) => {
+                        let policy = path.with_file_name(POLICY_FILE);
+                        let footer = if classifier::enabled(command_env)? || policy.try_exists()? {
+                            read_provenance_footer(&policy)?
+                        } else {
+                            None
+                        };
+                        (Some(read_output(path)?), footer)
+                    }
+                    (None, policy) => (
+                        None,
+                        policy
+                            .as_deref()
+                            .map(read_provenance_footer)
+                            .transpose()?
+                            .flatten(),
+                    ),
+                };
+                let github;
+                let api = match submit_api {
+                    Some(api) => api,
+                    None => {
+                        github = submit::Github::from_env(command_env)?;
+                        &github
+                    }
+                };
+                let url = submit::submit(command_env, accepted.as_ref(), footer.as_deref(), api)?;
                 submit::write_output(output, &url)?;
             }
             Self::Status => submit::report_status(&env, &submit::Github::from_env(&env)?)?,
@@ -362,19 +415,24 @@ fn read_output(path: &Path) -> Result<Value> {
 /// The policy check.yml copies into its upload beside the accepted output.
 const POLICY_FILE: &str = "policy.json";
 
-/// Check's accepted output at PATH, with the `[provenance] footer` of the
-/// policy check's upload holds beside it as its `provenance_footer`, for
-/// [`submit::submit`] to end the verdict with.
-fn with_provenance_footer(path: &Path) -> Result<Value> {
-    let mut output = read_output(path)?;
-    let policy = path.with_file_name(POLICY_FILE);
-    if policy.try_exists()? {
-        let policy = <crate::policy::Policy as crate::policy::Load>::load(&policy)?;
-        if let Some(footer) = policy.provenance_footer {
-            output["provenance_footer"] = Value::String(footer);
-        }
-    }
-    Ok(output)
+/// Read attribution from the trusted policy, not the accepted agent output.
+fn read_provenance_footer(path: &Path) -> Result<Option<String>> {
+    Ok(<crate::policy::Policy as crate::policy::Load>::load(path)?.provenance_footer)
+}
+
+fn classifier_budget(
+    env: &dyn Fn(&str) -> String,
+    bound: &classifier::Bound,
+    policy: Option<&Path>,
+) -> Result<usize> {
+    let footer =
+        read_provenance_footer(policy.context("A draft classifier review needs --policy")?)?;
+    let run = submit::Run {
+        repo: bound.repository.clone(),
+        pull: bound.pr,
+        head: bound.head.clone(),
+    };
+    submit::classifier_budget(env, &run, footer.as_deref())
 }
 
 /// The policy job's event step: the decision, narrowed where the run is a
@@ -736,31 +794,6 @@ impl Dispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `review submit` takes the footer from the policy check's upload
-    /// holds beside the accepted output, which check.yml rebuilds without
-    /// it; with no footer, or no policy, the output is as read.
-    #[test]
-    fn the_provenance_footer_is_read_from_check_s_upload() {
-        let dir = tempfile::tempdir().unwrap();
-        let accepted = dir.path().join("agent_output.json");
-        let output = json!({"items": [], "errors": []});
-        std::fs::write(&accepted, output.to_string()).unwrap();
-        assert_eq!(with_provenance_footer(&accepted).unwrap(), output);
-        let mut policy = crate::policy::tests::policy();
-        let write = |policy: &crate::policy::Policy| {
-            let text = serde_json::to_string(policy).unwrap();
-            std::fs::write(dir.path().join(POLICY_FILE), text).unwrap();
-        };
-        write(&policy);
-        assert_eq!(with_provenance_footer(&accepted).unwrap(), output);
-        policy.provenance_footer = Some("> Example footer, [run]({run_url})".into());
-        write(&policy);
-        assert_eq!(
-            with_provenance_footer(&accepted).unwrap()["provenance_footer"],
-            "> Example footer, [run]({run_url})"
-        );
-    }
 
     fn environment() -> Value {
         json!({"REVIEW":"true", "EVENT":"false", "KIND":"analysis",

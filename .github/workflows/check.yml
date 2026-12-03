@@ -270,7 +270,7 @@ jobs:
           snapshot=$JOB_DIR/dispatch-review.json
           if [ "$REVIEW_DRAFT_CLASSIFIER" = true ]; then
             [ "$REVIEW" = true ] || { echo '::error::draft classification requires a policy review'; exit 1; }
-            set -- --pull-request "$snapshot"
+            set -- --pull-request "$snapshot" --policy "$JOB_DIR/policy.json"
           elif [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
             echo '::error::unexpected draft classifier snapshot without policy opt-in'; exit 1
           fi

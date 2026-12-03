@@ -5329,6 +5329,48 @@ fn draft_classifier_uses_only_the_policy_dispatch_snapshot() {
     let task = root.join("task.md");
     let output = root.join("outputs");
     fs::write(&task, "Trusted base task\n").unwrap();
+    let footer = format!("> {} [run]({{run_url}})", "界".repeat(450));
+    let write_bounds = |footer: &str| {
+        fs::write(
+            root.join("bounds.toml"),
+            format!(
+                r#"
+hosts = ["github.com"]
+repos = ["{repo}"]
+bases = ["main"]
+max_outputs = 1
+max_patch_bytes = 1024
+max_patch_files = 1
+native_handlers = ["add_comment"]
+[provenance]
+footer = {footer:?}
+[github.outputs]
+add_comment = {{ max = 1 }}
+noop = {{ max = 1 }}
+"#
+            ),
+        )
+        .unwrap();
+    };
+    let request = || {
+        let got = run_step(
+            "policy.yml",
+            "Check the request against the caller's bounds",
+            root,
+            &[
+                ("JOB_DIR", path(&job)),
+                ("ALLOW", "bounds.toml"),
+                ("REPO", repo),
+                ("BASE", "main"),
+                ("KIND", "analysis"),
+                ("OUTPUTS", "add_comment,noop"),
+                ("MAX_OUTPUTS", "1"),
+                ("TARGET", "12"),
+                ("GITHUB_OUTPUT", path(&output)),
+            ],
+        );
+        assert!(got.status.success(), "{got:?}");
+    };
     let resolve = |mode, event| {
         fs::write(&output, "").unwrap();
         run_step(
@@ -5358,6 +5400,7 @@ fn draft_classifier_uses_only_the_policy_dispatch_snapshot() {
                 ("BASE", "main"),
                 ("APPLY_PARTIAL", "false"),
                 ("GITHUB_REPOSITORY", repo),
+                ("GITHUB_RUN_ID", "42"),
                 ("GITHUB_EVENT_NAME", event),
             ],
         )
@@ -5389,6 +5432,19 @@ fn draft_classifier_uses_only_the_policy_dispatch_snapshot() {
     );
 
     fs::write(&response, pr.to_string()).unwrap();
+    for invalid in ["```\n[run]({run_url})", "<!-- [run]({run_url})"] {
+        write_bounds(invalid);
+        request();
+        let got = resolve("true", "workflow_dispatch");
+        assert!(!got.status.success(), "{got:?}");
+        assert!(
+            String::from_utf8_lossy(&got.stderr)
+                .contains("preserve the draft classifier result format")
+        );
+        assert!(!snapshot.exists());
+    }
+    write_bounds(&footer);
+    request();
     let got = resolve("true", "workflow_dispatch");
     assert!(got.status.success(), "{got:?}");
     assert_eq!(fs::read(&snapshot).unwrap(), fs::read(&response).unwrap());
@@ -5397,11 +5453,18 @@ fn draft_classifier_uses_only_the_policy_dispatch_snapshot() {
         .lines()
         .map(|line| line.split_once('=').unwrap())
         .collect();
-    assert!(
-        fs::read_to_string(root.join("review-task.md"))
-            .unwrap()
-            .contains("## Draft classifier result")
-    );
+    let task = fs::read_to_string(root.join("review-task.md")).unwrap();
+    assert!(task.contains("## Draft classifier result"));
+    let budget: usize = task
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Keep the whole comment at or below ")?
+                .strip_suffix(" bytes.")?
+                .parse()
+                .ok()
+        })
+        .unwrap();
+    assert!(budget < 7168);
 
     let fields = json!({"schema":"agent-board/draft-review/v1", "repository":repo, "pr":12,
         "reviewed_head":head, "title":pr["title"], "description":pr["body"],
@@ -5453,11 +5516,15 @@ fn draft_classifier_uses_only_the_policy_dispatch_snapshot() {
             ("TARGET", "12"),
             ("REVIEW_HEAD", checked_head),
             ("BASE", "main"),
+            ("GITHUB_RUN_ID", "42"),
         ];
         env.extend_from_slice(overrides);
         run_step("check.yml", "Validate the review verdict", check_root, &env)
     };
-    let result = json!([comment(&fields)]);
+    let mut result = json!([comment(&fields)]);
+    let body = result[0]["body"].as_str().unwrap();
+    let body = format!("{body}{}", "x".repeat(budget - body.len()));
+    result[0]["body"] = json!(body);
     let noop = json!([{"type":"noop", "message":"No verdict"}]);
     let refuse = |got: Output| {
         assert!(!got.status.success(), "{got:?}");
@@ -5471,40 +5538,6 @@ fn draft_classifier_uses_only_the_policy_dispatch_snapshot() {
 
     // The binary sees a real verdict line from the untrusted upload, not
     // just a fixture pre-shaped to match the collector's output.
-    fs::write(
-        root.join("bounds.toml"),
-        format!(
-            r#"
-hosts = ["github.com"]
-repos = ["{repo}"]
-bases = ["main"]
-max_outputs = 1
-max_patch_bytes = 1024
-max_patch_files = 1
-[github.outputs]
-add_comment = {{ max = 1 }}
-noop = {{ max = 1 }}
-"#
-        ),
-    )
-    .unwrap();
-    let request = run_step(
-        "policy.yml",
-        "Check the request against the caller's bounds",
-        root,
-        &[
-            ("JOB_DIR", path(&job)),
-            ("ALLOW", "bounds.toml"),
-            ("REPO", repo),
-            ("BASE", "main"),
-            ("KIND", "analysis"),
-            ("OUTPUTS", "add_comment,noop"),
-            ("MAX_OUTPUTS", "1"),
-            ("TARGET", "12"),
-            ("GITHUB_OUTPUT", path(&output)),
-        ],
-    );
-    assert!(request.status.success(), "{request:?}");
     let captured = run_step(
         "policy.yml",
         "Capture opted-in public base secret evidence",
@@ -5549,6 +5582,11 @@ noop = {{ max = 1 }}
             .unwrap()
             .contains("has-patch=false")
     );
+    let mut over = result.clone();
+    over[0]["body"] = json!(format!("{body}x"));
+    let got = validate(Some(over), &[]);
+    assert!(String::from_utf8_lossy(&got.stderr).contains(&format!("at most {budget} bytes")));
+    refuse(got);
 
     let got = validate(Some(noop.clone()), &[]);
     assert!(got.status.success(), "{got:?}");
@@ -5586,6 +5624,7 @@ noop = {{ max = 1 }}
     fs::create_dir(root.join("bin")).unwrap();
     std::os::unix::fs::symlink(BIN, root.join("bin/agentic-job")).unwrap();
     fs::create_dir(root.join("checked")).unwrap();
+    fs::copy(job.join("policy.json"), root.join("checked/policy.json")).unwrap();
     fs::write(
         root.join("checked/agent_output.json"),
         json!({"items":[comment(&fields)],"errors":[]}).to_string(),
@@ -6127,8 +6166,9 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         &[
             r"HEAD_SHA: \$\{\{ needs.policy.outputs.review-head \}\}",
             "vars.AGENT_REAL_REVIEWS == 'true'",
-            r"binary-artifact-id != '' && \(needs.carry.outputs.from != '' \|\|\s+\(needs.check.result == 'success' && needs.check.outputs.artifact-id != ''",
-            r#"accepted=\(--accepted "\$RUNNER_TEMP/checked/agent_output.json"\)\n.*\n\s+"\$RUNNER_TEMP/bin/agentic-job" review submit "\$\{accepted\[@\]\}""#,
+            r"binary-artifact-id != '' &&\s+\(\(needs.carry.outputs.from != '' && needs.policy.outputs.policy-artifact-id != ''\) \|\|\s+\(needs.check.result == 'success' && needs.check.outputs.artifact-id != ''",
+            r"artifact-ids: \$\{\{ needs.policy.outputs.policy-artifact-id \}\}\n\s+path: \$\{\{ runner.temp \}\}/carried-policy",
+            r#"accepted=\(--accepted "\$RUNNER_TEMP/checked/agent_output.json"\)\n.*accepted=\(--policy "\$RUNNER_TEMP/carried-policy/policy.json"\)\n\s+"\$RUNNER_TEMP/bin/agentic-job" review submit "\$\{accepted\[@\]\}""#,
             r"VERDICT: \$\{\{ needs.check.outputs.verdict \}\}",
             r"AGENT_EXIT: \$\{\{ needs.agent.outputs.exit \}\}",
             r"AGENT_JOB: \$\{\{ needs.agent.outputs.job \}\}",
@@ -6834,7 +6874,7 @@ fn the_review_caller_keeps_token_separation() {
         assert!(pinned.is_match(&action[1]), "{}", &action[1]);
     }
     // The only uploads read: the policy job's binary of the pinned source,
-    // and check's accepted outputs.
+    // and either check's accepted outputs or the policy for a carried approval.
     const BINARY: &str = "${{ needs.policy.outputs.binary-artifact-id }}";
     let ids = Regex::new("artifact-ids: (.*)").unwrap();
     for (name, wanted) in [
@@ -6842,7 +6882,11 @@ fn the_review_caller_keeps_token_separation() {
         ("carry", &[BINARY]),
         (
             "submit",
-            &[BINARY, "${{ needs.check.outputs.artifact-id }}"],
+            &[
+                BINARY,
+                "${{ needs.check.outputs.artifact-id }}",
+                "${{ needs.policy.outputs.policy-artifact-id }}",
+            ],
         ),
     ] {
         let found: Vec<&str> = ids

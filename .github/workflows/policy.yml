@@ -818,58 +818,6 @@ jobs:
         run: |
           [ "$REVIEW" != true ] || set -- --base "$BASE"
           "$JOB_DIR/bin/agentic-job" review admit --decision "$JOB_DIR/event.json" --output "$GITHUB_OUTPUT" "$@" >> "$GITHUB_STEP_SUMMARY"
-      # Operator dispatch has no event admission; resolve the head here with
-      # read-only API access, never from agent text or the caller's task.
-      # The binary checks the request before the call and prints only a SHA.
-      # With `review-head` (review.yml's dispatch), the pull request must
-      # still be at that head. The task is the trusted checkout's review
-      # task (or the shared pin plus trusted additions), then the PR's
-      # number, head, and title and body fenced as untrusted text.
-      - name: Resolve a dispatched review
-        id: dispatch-review
-        if: ${{ inputs.review-item != '' || inputs.review-head != '' || inputs.review-draft-classifier }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REQUESTED_HEAD: ${{ inputs.review-head }}
-          REVIEW_TASK: ${{ inputs.review-task }}
-          SHARED: ${{ inputs.review-shared-task }}
-          AGENT: ${{ inputs.agent }}
-          MODEL: ${{ inputs.model }}
-          CONFIG_REPO: ${{ inputs.agent-config-repo }}
-          REVIEW: ${{ inputs.review }}
-          EVENT: ${{ inputs.event }}
-          KIND: ${{ inputs.kind }}
-          OUTPUTS: ${{ inputs.outputs }}
-          MAX_OUTPUTS: ${{ inputs.max-outputs }}
-          NOTIFY: ${{ inputs.notify }}
-          TARGET: ${{ inputs.comment-target }}
-          ITEM: ${{ inputs.review-item }}
-          REPO: ${{ inputs.repo }}
-          BASE: ${{ inputs.base }}
-          OUTPUT_REPO: ${{ inputs.output-repo }}
-          APPLY_PARTIAL: ${{ inputs.apply-partial }}
-          REVIEW_DRAFT_CLASSIFIER: ${{ inputs.review-draft-classifier }}
-          PUSH_ITEM: ${{ inputs.push-item }}
-        run: |
-          if [ "$REVIEW_DRAFT_CLASSIFIER" = true ]; then
-            [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ -z "$PUSH_ITEM" ] || { echo '::error::draft classification requires a review dispatch, not an event review or a push'; exit 1; }
-            export OUTPUT_REPO=${OUTPUT_REPO:-$GITHUB_REPOSITORY}
-          fi
-          target=$("$JOB_DIR/bin/agentic-job" review dispatch-target)
-          gh api "$(jq -r '"repos/\(.owner)/\(.repo)/pulls/\(.pull_number)"' <<< "$target")" > "$RUNNER_TEMP/dispatch-review.json"
-          head=$("$JOB_DIR/bin/agentic-job" review resolve-dispatch --pull-request "$RUNNER_TEMP/dispatch-review.json")
-          echo "review-head=$head" >> "$GITHUB_OUTPUT"
-          if [ -n "$REQUESTED_HEAD" ]; then
-            args=()
-            [ -z "$SHARED" ] || args+=(--shared-task "$RUNNER_TEMP/shared-review-task.md")
-            "$JOB_DIR/bin/agentic-job" review task --pull-request "$RUNNER_TEMP/dispatch-review.json" "${args[@]}" -- "$REVIEW_TASK" > "$RUNNER_TEMP/review-task.md"
-          fi
-          # Retain the very snapshot used to write the task. A producer must
-          # not be able to replace the title or body check holds its verdict to.
-          if [ "$REVIEW_DRAFT_CLASSIFIER" = true ]; then
-            cp "$RUNNER_TEMP/dispatch-review.json" "$JOB_DIR/dispatch-review.json"
-            echo 'review-draft-classifier=true' >> "$GITHUB_OUTPUT"
-          fi
       # A run that pushes to a pull request starts from its branch at the
       # head read here with the read-only token, never from agent text or
       # the caller's task; the binary checks the branch against the bounds
@@ -1009,6 +957,54 @@ jobs:
           echo "external-run-id=$(jq -r '.external.run_id // empty' "$JOB_DIR/policy.json")" >> "$GITHUB_OUTPUT"
           echo "continuation-context=$(jq -c '.continuation // empty' "$JOB_DIR/policy.json")" >> "$GITHUB_OUTPUT"
           echo "review-label-bound=$(jq -c '.safe_outputs.add_labels // null' "$JOB_DIR/policy.json")" >> "$GITHUB_OUTPUT"
+      # Resolve a dispatch with read-only API access, never from agent text.
+      # The classifier's task needs the effective policy to budget its footer.
+      - name: Resolve a dispatched review
+        id: dispatch-review
+        if: ${{ inputs.review-item != '' || inputs.review-head != '' || inputs.review-draft-classifier }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_HEAD: ${{ inputs.review-head }}
+          REVIEW_TASK: ${{ inputs.review-task }}
+          SHARED: ${{ inputs.review-shared-task }}
+          AGENT: ${{ inputs.agent }}
+          MODEL: ${{ inputs.model }}
+          CONFIG_REPO: ${{ inputs.agent-config-repo }}
+          REVIEW: ${{ inputs.review }}
+          EVENT: ${{ inputs.event }}
+          KIND: ${{ inputs.kind }}
+          OUTPUTS: ${{ inputs.outputs }}
+          MAX_OUTPUTS: ${{ inputs.max-outputs }}
+          NOTIFY: ${{ inputs.notify }}
+          TARGET: ${{ inputs.comment-target }}
+          ITEM: ${{ inputs.review-item }}
+          REPO: ${{ inputs.repo }}
+          BASE: ${{ inputs.base }}
+          OUTPUT_REPO: ${{ inputs.output-repo }}
+          APPLY_PARTIAL: ${{ inputs.apply-partial }}
+          REVIEW_DRAFT_CLASSIFIER: ${{ inputs.review-draft-classifier }}
+          PUSH_ITEM: ${{ inputs.push-item }}
+        run: |
+          if [ "$REVIEW_DRAFT_CLASSIFIER" = true ]; then
+            [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ -z "$PUSH_ITEM" ] || { echo '::error::draft classification requires a review dispatch, not an event review or a push'; exit 1; }
+            export OUTPUT_REPO=${OUTPUT_REPO:-$GITHUB_REPOSITORY}
+          fi
+          target=$("$JOB_DIR/bin/agentic-job" review dispatch-target)
+          gh api "$(jq -r '"repos/\(.owner)/\(.repo)/pulls/\(.pull_number)"' <<< "$target")" > "$RUNNER_TEMP/dispatch-review.json"
+          head=$("$JOB_DIR/bin/agentic-job" review resolve-dispatch --pull-request "$RUNNER_TEMP/dispatch-review.json")
+          echo "review-head=$head" >> "$GITHUB_OUTPUT"
+          if [ -n "$REQUESTED_HEAD" ]; then
+            args=()
+            [ -z "$SHARED" ] || args+=(--shared-task "$RUNNER_TEMP/shared-review-task.md")
+            [ "$REVIEW_DRAFT_CLASSIFIER" != true ] || args+=(--policy "$JOB_DIR/policy.json")
+            "$JOB_DIR/bin/agentic-job" review task --pull-request "$RUNNER_TEMP/dispatch-review.json" "${args[@]}" -- "$REVIEW_TASK" > "$RUNNER_TEMP/review-task.md"
+          fi
+          # Retain the very snapshot used to write the task. A producer must
+          # not be able to replace the title or body check holds its verdict to.
+          if [ "$REVIEW_DRAFT_CLASSIFIER" = true ]; then
+            cp "$RUNNER_TEMP/dispatch-review.json" "$JOB_DIR/dispatch-review.json"
+            echo 'review-draft-classifier=true' >> "$GITHUB_OUTPUT"
+          fi
       # Uploaded for a refused event too: review.yml's refusal job writes
       # its status comment with it.
       - id: binary
