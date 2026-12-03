@@ -1298,6 +1298,7 @@ impl Plan {
                 Some(handback::restatement(&runner, &sandbox.home, &task))
             }) as session::Restate
         });
+        let author = handback::run_author(&self.policy, &self.commit)?;
         let options = Options {
             name: self.kind.as_str().to_owned(),
             agent: spec,
@@ -1320,7 +1321,7 @@ impl Plan {
                 .as_ref()
                 .filter(|_| self.stop_long_retry_after)
                 .and_then(|_| run.and_then(|run| run.rate_limit())),
-            launch: self.sandbox.launch()?,
+            launch: self.sandbox.launch(handback::identity_env(&author))?,
             clients: Clients::none(),
             bridge,
             log: Box::new(log::Condensed::new(

@@ -185,13 +185,14 @@ impl Sandbox {
             .collect())
     }
 
-    /// How the session starts the agent, in the home.
-    pub fn launch(&self) -> Result<Launch> {
+    /// How the session starts the agent, in the home. Session assignments
+    /// come last so they take precedence over the host's environment entries.
+    pub fn launch(&self, session_env: impl IntoIterator<Item = String>) -> Result<Launch> {
         // The agent works where the session tells it to; the wrapper only
         // needs somewhere that exists.
-        Ok(Launch::Own {
-            wrapper: self.wrapper(&self.home)?,
-        })
+        let mut wrapper = self.wrapper(&self.home)?;
+        wrapper.extend(session_env);
+        Ok(Launch::Own { wrapper })
     }
 
     /// Runs ARGV as the agent in its home, with INPUT on its
@@ -343,7 +344,7 @@ mod tests {
         let config =
             Config::parse("[host]\nenv = { LANG = \"en_US.UTF-8\", X = \"1\" }\n").unwrap();
         let sandbox = Sandbox::own(&config, &home).unwrap();
-        assert!(matches!(sandbox.launch().unwrap(), Launch::Own { .. }));
+        assert!(matches!(sandbox.launch([]).unwrap(), Launch::Own { .. }));
         let home = home.canonicalize().unwrap();
         assert_eq!(sandbox.home, home);
         let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;

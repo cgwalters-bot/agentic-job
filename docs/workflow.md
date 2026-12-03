@@ -2417,6 +2417,11 @@ To stop an agent declaring another identity, bounds can set `commit_author`:
 differs from the pin ([patch.rs](../crates/safe-outputs/src/check/patch.rs),
 [bounds and replacement-series exception](safe-outputs.md#the-bounds-and-the-policy)).
 Without a pin, the agent's commit configuration supplies the declared author.
+`run` starts the agent with the same identity in Git's author and committer
+environment variables: the pin, else `[commit] author`, else
+`agent <agent@localhost>`. These take precedence over `[host.env]` entries
+for those variables and over Git's configured identity. `run` leaves the
+agent's Git configuration untouched.
 Neither configuration nor pinning is cryptographic proof of authorship: a
 machine that can upload a hand-back can write the pinned name and address too.
 Who opened the pull request is the token's owner, not proof of who wrote it.
