@@ -29,9 +29,8 @@ const SCHEMA: &str = "agent-board/draft-review/v1";
 /// as the pass bounds it (`MAX_RESULT_BYTES`): it reads a larger one as no
 /// result rather than cut it.
 pub(super) const MAX_BODY_BYTES: usize = 8192;
-/// Room check leaves in that for the footer and run marker, which only
-/// submit writes; submit holds the whole body to the bound again.
-pub(super) const TRAILER_BYTES: usize = 1024;
+/// The existing verdict comment cap, lowered when the trailer needs more room.
+pub(super) const MAX_COMMENT_BYTES: usize = 7168;
 /// Evidence, reason and each architecture finding (`MAX_REASON_BYTES`).
 const MAX_LINE_BYTES: usize = 1024;
 const MAX_WORD_BYTES: usize = 64;
@@ -228,6 +227,20 @@ pub(super) fn result(body: &str) -> Result<Classified> {
     Ok(result)
 }
 
+/// The submitted review has one result block and only the writer's markers.
+pub(super) fn check_footer(footer: &str) -> Result<()> {
+    ensure!(
+        !footer.contains(FENCE)
+            && !footer.contains("<!--")
+            && !footer.lines().any(|line| {
+                let line = line.trim_start();
+                line.starts_with("```") || line.starts_with("~~~")
+            }),
+        "The configured provenance footer must preserve the draft classifier result format"
+    );
+    Ok(())
+}
+
 /// The result in check's accepted OUTPUT, which must name BOUND.
 pub(super) fn bound_result(output: &Value, bound: &Bound) -> Result<Classified> {
     let body = output["items"]
@@ -259,7 +272,7 @@ pub(super) fn refuse(text: &str) -> Result<()> {
 
 /// What the reviewer is told after the merge policy, before the pull
 /// request's own text, which follows as untrusted data.
-pub(super) fn task(bound: &Bound) -> String {
+pub(super) fn task(bound: &Bound, budget: usize) -> String {
     format!(
         "\n## Draft classifier result\n\n\
          This pull request is a draft, and this review also classifies it. Review it as any \
@@ -282,12 +295,11 @@ pub(super) fn task(bound: &Bound) -> String {
          - \"evidence\" and \"reason\": what you inspected and why, each one line of at most \
          {MAX_LINE_BYTES} bytes\n\
          - \"architecture_findings\": optional, a list of one-line findings\n\n\
-         Keep the whole comment under {} bytes.\n",
+         Keep the whole comment at or below {budget} bytes.\n",
         bound.repository,
         bound.pr,
         bound.head,
         CATEGORIES.join(", "),
-        MAX_BODY_BYTES - TRAILER_BYTES,
     )
 }
 
@@ -485,13 +497,13 @@ pub(super) mod tests {
 
     #[test]
     fn the_task_names_the_bound_target_and_the_fields() {
-        let task = task(&Bound::of_pull(&draft("o/r", 147)).unwrap());
+        let task = task(&Bound::of_pull(&draft("o/r", 147)).unwrap(), 6400);
         for want in [
             "```agent-board-draft-review",
             "\"repository\": \"o/r\", \"pr\": 147",
             HEAD,
             "docs, dependencies, ci, mechanical, narrow_fix_with_test",
-            "under 7168 bytes",
+            "at or below 6400 bytes",
         ] {
             assert!(task.contains(want), "{want}: {task}");
         }

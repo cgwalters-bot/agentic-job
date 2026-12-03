@@ -178,8 +178,8 @@ block as the default line is. On GitHub it replaces gh-aw's line under what
 native handlers publish, without the triggering item and history link; it
 follows the body, trailers included, and gh-aw's hidden markers follow it.
 It also ends each inline review comment, a `document`'s summary comment and the
-review job's verdict, except an approval carried to a new head and a draft
-classifier review, which keep the job's own line. `check` refuses a request
+review job's verdict, including an approval carried to a new head and a draft
+classifier review. `check` refuses a request
 with a non-empty `body`,
 `summary`, `text` or `draft_body` that gh-aw's handlers would publish without the footer, so
 route every type that carries a body through `native_handlers`; an
@@ -187,7 +187,9 @@ route every type that carries a body through `native_handlers`; an
 `create_check_run` is refused. The footer must be at most 500 characters,
 without control characters other than newlines, a line starting with `/` or
 apply's applied marker. Two bounds files naming different footers are refused.
-Keep it short: check's size reserve is sized for gh-aw's line.
+Keep it short: check's size reserve is sized for gh-aw's line, and a draft
+classifier review whose 8,192 bytes cannot hold the expanded footer fails at
+submission.
 
 ### Caller-bound publisher roles
 

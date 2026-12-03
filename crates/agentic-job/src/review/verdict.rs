@@ -203,14 +203,15 @@ pub(super) fn inline_section<'a>(items: impl IntoIterator<Item = &'a Value>) -> 
 /// to check against the one it bound.
 #[cfg(test)]
 pub fn check_outputs(output: &Value, number: &str, classifier: bool) -> Result<Option<Verdict>> {
-    check_scoped(output, number, classifier, "", &Value::Null)
+    let budget = classifier.then_some(classifier::MAX_COMMENT_BYTES);
+    check_scoped(output, number, budget, "", &Value::Null)
 }
 
 /// The caller's existing add_labels bound, never agent-supplied configuration.
 pub(super) fn check_scoped(
     output: &Value,
     number: &str,
-    classifier: bool,
+    classifier_budget: Option<usize>,
     repo: &str,
     label_bound: &Value,
 ) -> Result<Option<Verdict>> {
@@ -224,7 +225,7 @@ pub(super) fn check_scoped(
     if let Some(label) = labels.first() {
         let allowed = label_bound["allowed"].as_array();
         ensure!(
-            !classifier
+            classifier_budget.is_none()
                 && label_bound["max"] == 1
                 && allowed.is_some_and(|a| a.len() == 1 && a[0].is_string())
                 && label_bound["blocked"].as_array().is_none_or(|blocked| {
@@ -302,13 +303,12 @@ pub(super) fn check_scoped(
         utf16_len(&folded) <= REVIEW_BODY_MAX,
         "Review comment and inline comments together must be at most {REVIEW_BODY_MAX} characters"
     );
-    if classifier {
+    if let Some(max) = classifier_budget {
         ensure!(
             inline.is_empty(),
             "A draft classifier review returns no inline comments"
         );
         classifier::result(body)?;
-        let max = classifier::MAX_BODY_BYTES - classifier::TRAILER_BYTES;
         ensure!(
             body.len() <= max,
             "A draft classifier review's comment must be at most {max} bytes"

@@ -241,8 +241,13 @@ Policy refuses a dispatch without the required settings
 Pin `policy.yml`, `check.yml` and the binary together, and pass
 `policy: ${{ toJSON(needs.policy.outputs) }}` to check. Submit only after the
 agent exits 0, check succeeds with a nonempty artifact ID, and the verdict is
-a checked APPROVE or CHANGES; take `agent_output.json` from that artifact in
-the same run, never a carried approval, and run
+a checked APPROVE or CHANGES. Download that artifact from the same run, keeping
+its `policy.json` beside `agent_output.json`: submission takes the provenance
+footer from it. Wrappers that previously downloaded only `agent_output.json`
+must keep both files, even without a configured footer. Policy and check use
+the same trailer budget for the prompt and verdict; the submitted review,
+including its footer and markers, must fit in 8,192 bytes. Use the accepted
+output, never a carried approval, and run
 `agentic-job review submit --accepted agent_output.json --output "$GITHUB_OUTPUT"`
 with the environment of `review.yml`'s
 [`submit` job](../.github/workflows/review.yml): `REAL_REVIEWS: 'true'`,
