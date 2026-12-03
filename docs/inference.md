@@ -96,41 +96,60 @@ normal network. Ordinary workspace checks leave the spike off.
 
 ## Contract for an externally managed service
 
-Start with a client contract, not a proxy implementation. This is a proposal,
-not a new configuration option:
+This draft specifies behavior, not a management API or a new configuration
+option. The inference service is externally managed and opt-in; `run` does not
+start or manage a proxy. The agent gets per-run provider base URLs and, where
+an SDK requires a key, a public placeholder. Model calls use the provider's
+normal routes and streaming. The placeholder grants no access.
 
-- The agent receives only configured, per-run provider base URLs and a public
-  placeholder where its SDK requires a key. Use the provider's normal model
-  routes and streaming. The service must not treat the placeholder as proof
-  of admission. No identity exchange, token refresh or control API is part of
-  the agent-facing contract.
-- A trusted owner off the agent machine provisions the endpoint and picks
-  the credential source: stored key, provider federation or external broker.
-  It limits admission to the assigned job and keeps the upstream route, control
-  plane and credentials outside the agent's reach. A loopback URL alone does
-  not do this; use a job-scoped transport or an isolated disposable job network
-  with no route to other runs' listeners.
-- The owner waits for usable credentials and the requested model path before
-  launch, failing closed if readiness is late or unknown. A bound listener or
-  health response is not proof of model access. AWF has health, validation
-  and discovery signals; the spike waited for model listing and verified a
-  stream, not a production readiness gate.
-- The owner enforces the run's request and spending limits on the service
-  path, obtains usage separately from agent output, and reports missing usage
-  explicitly rather than assuming zero. AWF has usage logs, rate limits and
-  credit-budget settings, but this check proves neither their accounting
-  semantics nor parity with `limits.max-requests`. Agent-side polling is not
-  a hard cap.
-- On success, failure or cancellation, the owner stops admission, reaps the
-  sidecar or revokes the run, and collects final usage before discarding its
-  state. Set an independent expiry so a lost owner cannot leave inference
-  open. Process exit in this check does not verify revocation or that expiry.
+A trusted owner off the agent machine provisions the run and holds the stored
+key, provider federation credentials or broker access outside the agent's
+reach. The service admits only the assigned job, so another job cannot consume
+its budget or use its endpoint. A loopback URL by itself is not isolation.
+Neither the upstream credentials nor the service's controls for provisioning,
+metering or ending runs are exposed to the agent. Read-only forge access is
+separate; it is not inference admission or a credential source.
 
-Keep AWF a candidate for the service's forwarding component, outside the
-runner. Recommend reuse only after the externally managed service demonstrates
-this contract and the required client/provider combinations. The mock result
-does not justify starting a credentialed sidecar from `run` or trading away a
-runner refusal or cap.
+### Readiness
+
+Before launch, the owner must verify that the assigned job can reach the
+configured provider route, that the service has usable upstream credentials
+for the requested model, and that the run's limits and expiry are in force.
+A listener or health response alone does not show model access. Wait only up
+to a caller-defined startup deadline; do not launch if any required check
+fails or remains unknown. If upstream credentials need renewal, the service
+handles it without involving the agent or falling back to a runner-side key.
+
+### Usage and caps
+
+The service is the source of truth for usage. It must give the trusted owner
+a run-correlated request count during the run and a final record after it
+ends, along with provider-reported token usage and spend in declared units
+where available. State which calls count toward the request limit and how
+retries, failures and interrupted streams affect counts and charges. Mark
+missing or partial data as such; unknown spend is not zero. Agent output is
+not evidence that a cap held.
+
+Apply configured request and spending limits before forwarding work that
+would exceed them, including concurrent requests and retries. If cost is
+known only after a response, bound the cost of in-flight work before admitting
+it; a service that cannot bound spend must not claim a hard spending cap.
+Stop admitting work if the service cannot determine that it is within the
+required limits. Report each effective limit and unit, the corresponding
+usage and whether enforcement denied work. Distinguish a cap denial from
+ordinary rate limiting, upstream failure or unavailable accounting, so that
+the owner does not treat a cap as a transient error. Polling by the runner
+is not a substitute for enforcement on the service path.
+
+### Teardown
+
+On success, failure or cancellation, the owner must explicitly end the run.
+Ending it stops new admissions, bounds settlement of in-flight requests and
+leaves final usage available to the owner. Ending an already closed run must
+not reopen it. The service enforces an expiry independent of the owner to
+bound access when the owner disappears. The owner checks closure and collects
+final usage within a deadline; if closure cannot be confirmed or usage is
+incomplete, report that separately rather than presenting a clean teardown.
 
 ### Praxis migration
 
@@ -139,13 +158,38 @@ keeps the [current deployment](inference-praxis.md)'s run control API separate
 from the provider URLs Claude Code, OpenCode and Vibe use. Existing configuration
 and workflow defaults, separate-job token handoff, request counting,
 end-before-handback, redaction, and legacy summary and audit fields are unchanged.
-Current Praxis callers should not switch to `external`: that mode neither
-counts requests nor ends a run.
+Praxis registration OIDC authenticates to the broker, not to the model
+provider. Keep the existing Praxis path and caller settings unchanged. The
+experimental `external` mode is not a drop-in replacement: it neither counts
+requests nor ends a run, refuses `limits.max-requests` (which Vibe requires),
+and is not supported through the reusable workflow.
 
-The external owner still needs to demonstrate isolation, readiness, metering,
-caps and teardown with disposable mocks, then verify real client behavior and
-close the Vibe and Entra gaps before proposing new caller settings. The
-standalone AWF spike did not deploy a service or establish that contract.
+### Evidence before changing defaults
+
+The [standalone AWF spike](#standalone-awf-compatibility-spike) is mock evidence
+for wire compatibility and mock Anthropic exchange and refresh. It does not
+establish service readiness, accounting, access isolation or revocation. AWF
+is a candidate for forwarding, not a selected service or a drop-in backend.
+
+- **Disposable verification.** For a pinned service version, provide
+  repeatable results for readiness success and timeout, usage reconciliation
+  (including partial streams and missing usage), cap denials under concurrent
+  work and retries, and closure on success, failure and cancellation. Show
+  that loss of the owner still ends admission by expiry and that a closed run
+  rejects new work. Include expected and observed counts and cap outcomes.
+- **Live opt-in verification.** With real clients and the intended provider
+  routes, verify model access and incremental streaming over the intended
+  transport, job-scoped admission with two concurrent jobs, and isolation of
+  credentials from the runner. Reconcile service usage and cap outcomes
+  against provider records, and confirm closure and expiry in that deployment.
+  Where federation is proposed, show real exchange and renewal for that
+  provider. Record versions, tested combinations and gaps without credentials.
+- **Compatibility and rollback.** Demonstrate every client and credential
+  source the proposed default would cover. Vibe and Entra remain unverified;
+  a passing OpenAI probe or mock Anthropic exchange does not cover them. Keep
+  unsupported combinations on their existing path, verify unchanged Praxis
+  behavior, and show how an opted-in caller returns to Praxis before proposing
+  any default change.
 
 ## What a broker provides
 
