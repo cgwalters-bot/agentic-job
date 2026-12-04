@@ -2,23 +2,10 @@
 
 > This text is LLM generated.
 
-The goal is for an agent to reach its model through a per-run provider base URL,
-with only a public placeholder if its SDK requires a key. A trusted owner off
-the agent machine holds the upstream credential and controls who can use the
-endpoint, how much they can spend, and when access ends. The agent uses ordinary
-model API routes; it does not exchange identity tokens or run the proxy.
-
-The owner can source credentials from a stored API key, provider OIDC federation
-(such as Anthropic Workload Identity Federation or Azure Entra), or an external
-broker. See [gh-aw authentication](https://github.github.com/gh-aw/reference/auth/)
-for the names gh-aw uses to configure federation in its AWF api-proxy. These
-are credential sources for the external service, not agentic-job settings.
-
-Today, [Praxis](inference-praxis.md) is the supported production deployment:
-the agent still gets a short-lived broker run token, not just a base URL. The
-credentialless client contract below is a proposal, not an available backend
-selector. The AWF spike verified Anthropic and OpenAI wire shapes and Anthropic
-federation with mocks only; Vibe and Entra were not tested.
+Use [Praxis](inference-praxis.md) to keep the provider key off the runner.
+Praxis still gives the agent a run token. The standalone CLI's experimental
+[`external` mode](#credentialless-runs) does not; it leaves admission,
+metering and cleanup to the external service and its operator.
 
 ## Credential boundary
 
@@ -30,41 +17,18 @@ configured MCP and known OIDC request environment variables; those checks do
 not inventory credentials on the machine. Check and apply run elsewhere and
 never execute agent-produced code.
 
-What the agent can still read:
-
-| Credential | Why it is there | How to limit it |
-| --- | --- | --- |
-| The broker's run token | The agent's model requests carry it | Broker caps, expiry and `run` ending the run at finish; none under [`external`](#credentialless-runs) |
-| A forge read token (GitHub workflow) | Lets the agent read issues, pull requests and logs | `github-reads: false` stops forwarding it |
-
-So broker inference is not credentialless inference
-([#2903](https://github.com/cgwalters-forge/agentic-job/issues/2903)). Do not
-add a second user or a local proxy to work around a
-[runner-mode refusal](interface.md#removed-keys-and-runner-mode-refusals).
-A disposable container job can take over host controls, not credentials; see
-[external host isolation](gitlab.md#explicit-external-host-isolation).
+Do not work around a [runner-mode refusal](interface.md#removed-keys-and-runner-mode-refusals).
+See [which tokens reach what](workflow.md#which-tokens-reach-what) for the
+GitHub workflow. A disposable container can take over
+[host isolation](gitlab.md#explicit-external-host-isolation), not credential
+handling.
 
 ## Standalone AWF compatibility spike
 
-**Go for the tested wire protocols; no-go as a drop-in inference backend.**
-The [AWF api-proxy at `ceeeaf9`](https://github.com/github/gh-aw-firewall/tree/ceeeaf9d3457472021c36d234070b37d4a910d82/containers/api-proxy)
-ran standalone from its unmodified source, without the AWF firewall or a
-runner configuration change. The spike ran with Node 24.22.3 and synthetic
-credentials in a rootless, loopback-only network namespace.
-
-| Surface | Observed result |
-| --- | --- |
-| Claude Code wire shape | `ANTHROPIC_BASE_URL` is the Anthropic listener origin, **without** `/v1`. `GET /v1/models` returned the mock model and `POST /v1/messages` streamed SSE. The mock saw AWF's stored Anthropic key, not the client's placeholder bearer. |
-| OpenCode wire shape | The OpenAI listener base ends in `/v1`; use it as OpenCode's provider `options.baseURL` (`OPENAI_BASE_URL` in the probe). `GET /v1/models` returned the mock model. Chat Completions and Responses both streamed SSE with AWF's stored OpenAI key upstream. |
-| Anthropic federation | AWF requested and exchanged a mock identity assertion with the configured audience. A short lifetime triggered a second mint and exchange, and a subsequent Messages stream used the refreshed bearer. |
-| Vibe | No dedicated Mistral adapter among this pin's standalone defaults. A Chat Completions pass is not Vibe compatibility: the current launcher expects `/mistral/v1`, and `external` cannot satisfy Vibe's request-cap requirement. Not tested. |
-| Azure Entra | AWF has an Entra flow, but this pin selects a Microsoft login host from the configured cloud rather than accepting a local exchange URL. A separate offline DNS/TLS fixture or a supported endpoint override is needed to test exchange and refresh. Not tested. |
-
-The stream fixture waits for the client to see the first event before sending
-the last one. This checks incremental delivery, not just SSE formatting after
-a buffered response. The probes use HTTP clients with the same base URL and
-auth shape, not Claude Code or OpenCode binaries. Full agent sessions, live
-federation, release images, and production TLS were not verified.
+The [mock test](../crates/agentic-job/tests/awf_spike.rs) exercises incremental
+Anthropic and OpenAI streaming and mock Anthropic identity exchange and renewal
+against a pinned AWF proxy. It uses HTTP clients, not agent binaries. It does
+not establish live compatibility or make AWF a supported backend.
 
 ### Reproduce the mock check
 
@@ -84,112 +48,23 @@ cargo fetch --locked
 just awf-spike "$AWF_CHECKOUT"
 ```
 
-The fresh network namespace prevents accidental calls to live upstreams. The
-check supplies only synthetic process credentials and a dynamically bound
-loopback mock; it kills and reaps the sidecar between cases and removes its
-scratch logs on normal exit. The four-minute deadline covers the build and the
-probe; a PID namespace also tears down processes on timeout. This is traffic
-containment for the fixture, not isolation
-between an agent and production secrets. If the namespace cannot be created,
-leave the capabilities unverified on that host; don't run the check on its
-normal network. Ordinary workspace checks leave the spike off.
+If the network namespace cannot be created, skip the check rather than run
+on the host network. Ordinary workspace checks leave the spike off.
 
 ## Contract for an externally managed service
 
-This draft specifies behavior, not a management API or a new configuration
-option. The inference service is externally managed and opt-in; `run` does not
-start or manage a proxy. The agent gets per-run provider base URLs and, where
-an SDK requires a key, a public placeholder. Model calls use the provider's
-normal routes and streaming. The placeholder grants no access.
+This is a deployment contract, not a management API implemented by `run`.
+A trusted operator off the runner provisions a run before launch. The service
+holds and renews upstream credentials, admits only the assigned job, and
+enforces request and spend limits before forwarding work, including retries
+and concurrent requests. It reports run-correlated usage and distinguishes
+denials from upstream failures and incomplete accounting.
 
-A trusted owner off the agent machine provisions the run and holds the stored
-key, provider federation credentials or broker access outside the agent's
-reach. The service admits only the assigned job, so another job cannot consume
-its budget or use its endpoint. A loopback URL by itself is not isolation.
-Neither the upstream credentials nor the service's controls for provisioning,
-metering or ending runs are exposed to the agent. Read-only forge access is
-separate; it is not inference admission or a credential source.
-
-### Readiness
-
-Before launch, the owner must verify that the assigned job can reach the
-configured provider route, that the service has usable upstream credentials
-for the requested model, and that the run's limits and expiry are in force.
-A listener or health response alone does not show model access. Wait only up
-to a caller-defined startup deadline; do not launch if any required check
-fails or remains unknown. If upstream credentials need renewal, the service
-handles it without involving the agent or falling back to a runner-side key.
-
-### Usage and caps
-
-The service is the source of truth for usage. It must give the trusted owner
-a run-correlated request count during the run and a final record after it
-ends, along with provider-reported token usage and spend in declared units
-where available. State which calls count toward the request limit and how
-retries, failures and interrupted streams affect counts and charges. Mark
-missing or partial data as such; unknown spend is not zero. Agent output is
-not evidence that a cap held.
-
-Apply configured request and spending limits before forwarding work that
-would exceed them, including concurrent requests and retries. If cost is
-known only after a response, bound the cost of in-flight work before admitting
-it; a service that cannot bound spend must not claim a hard spending cap.
-Stop admitting work if the service cannot determine that it is within the
-required limits. Report each effective limit and unit, the corresponding
-usage and whether enforcement denied work. Distinguish a cap denial from
-ordinary rate limiting, upstream failure or unavailable accounting, so that
-the owner does not treat a cap as a transient error. Polling by the runner
-is not a substitute for enforcement on the service path.
-
-### Teardown
-
-On success, failure or cancellation, the owner must explicitly end the run.
-Ending it stops new admissions, bounds settlement of in-flight requests and
-leaves final usage available to the owner. Ending an already closed run must
-not reopen it. The service enforces an expiry independent of the owner to
-bound access when the owner disappears. The owner checks closure and collects
-final usage within a deadline; if closure cannot be confirmed or usage is
-incomplete, report that separately rather than presenting a clean teardown.
-
-### Praxis migration
-
-The [internal Praxis adapter](../crates/agentic-job/src/run/inference/praxis.rs)
-keeps the [current deployment](inference-praxis.md)'s run control API separate
-from the provider URLs Claude Code, OpenCode and Vibe use. Existing configuration
-and workflow defaults, separate-job token handoff, request counting,
-end-before-handback, redaction, and legacy summary and audit fields are unchanged.
-Praxis registration OIDC authenticates to the broker, not to the model
-provider. Keep the existing Praxis path and caller settings unchanged. The
-experimental `external` mode is not a drop-in replacement: it neither counts
-requests nor ends a run, refuses `limits.max-requests` (which Vibe requires),
-and is not supported through the reusable workflow.
-
-### Evidence before changing defaults
-
-The [standalone AWF spike](#standalone-awf-compatibility-spike) is mock evidence
-for wire compatibility and mock Anthropic exchange and refresh. It does not
-establish service readiness, accounting, access isolation or revocation. AWF
-is a candidate for forwarding, not a selected service or a drop-in backend.
-
-- **Disposable verification.** For a pinned service version, provide
-  repeatable results for readiness success and timeout, usage reconciliation
-  (including partial streams and missing usage), cap denials under concurrent
-  work and retries, and closure on success, failure and cancellation. Show
-  that loss of the owner still ends admission by expiry and that a closed run
-  rejects new work. Include expected and observed counts and cap outcomes.
-- **Live opt-in verification.** With real clients and the intended provider
-  routes, verify model access and incremental streaming over the intended
-  transport, job-scoped admission with two concurrent jobs, and isolation of
-  credentials from the runner. Reconcile service usage and cap outcomes
-  against provider records, and confirm closure and expiry in that deployment.
-  Where federation is proposed, show real exchange and renewal for that
-  provider. Record versions, tested combinations and gaps without credentials.
-- **Compatibility and rollback.** Demonstrate every client and credential
-  source the proposed default would cover. Vibe and Entra remain unverified;
-  a passing OpenAI probe or mock Anthropic exchange does not cover them. Keep
-  unsupported combinations on their existing path, verify unchanged Praxis
-  behavior, and show how an opted-in caller returns to Praxis before proposing
-  any default change.
+Before launch, verify model access, streaming, job-scoped admission, limits
+and expiry. End the run on success, failure or cancellation, then reconcile
+usage. Expiry must stop admission even if the operator disappears. Verify
+those properties with the intended service and clients before replacing Praxis;
+the mock spike does not prove them.
 
 ## What a broker provides
 

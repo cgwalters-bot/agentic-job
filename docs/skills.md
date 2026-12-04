@@ -143,7 +143,3 @@ In Claude Code a target repository's own `.claude/agents/diff-reviewer.md`
 replaces the installed subagent of that name, as can a profile named like a
 worker. That can weaken a self-review but cannot change what the run may
 hand back. Workers add no permission or isolation boundary.
-
-Not yet: skills for fix, triage and research, and letting a caller's
-configuration override built-in procedures
-([#542](https://github.com/cgwalters-forge/agentic-job/issues/542)).

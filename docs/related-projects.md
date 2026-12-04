@@ -26,29 +26,8 @@ not an audit of each current release.
 
 ## GitHub Agentic Workflows (gh-aw)
 
-[gh-aw](https://github.com/github/gh-aw) compiles Markdown workflows into
-[GitHub Actions workflows](https://github.com/github/gh-aw/blob/v1.2.2/docs/src/content/docs/reference/compilation-process.md)
-and runs the agent in its
-[AWF runtime](https://github.com/github/gh-aw/blob/v1.2.2/docs/src/content/docs/reference/agent-runtimes.md),
-on Docker or preview VMs. It fits if you only use GitHub and want
-workflows compiled to Actions.
-
-agentic-job instead runs on a hardened host as an unprivileged user, with
-rootless Podman and `/dev/kvm` where provisioned, drives the agent over
-ACP, and publishes to GitHub, GitLab and Forgejo, though not with full
-GitHub parity on the others ([forge support](safe-outputs.md#neutral-profile)).
-The agent still gets a run token and normally a GitHub read token; credentialed MCP is
-refused ([inference boundary](inference.md#credential-boundary),
-[MCP status](mcp.md#current-status)).
-
-agentic-job borrows gh-aw's safe-output format, collector semantics,
-validation data and GitHub handlers, pinned at an older version than the
-one compared.
-[The comparison](background-ghaw.md) has the
-[feature table](background-ghaw.md#feature-comparison),
-[what remains borrowed](background-ghaw.md#what-remains-borrowed),
-[what could go upstream](background-ghaw.md#what-could-go-upstream) and
-[how cross-repository coordinators fit](background-ghaw.md#coordinators-across-repositories).
+See the [gh-aw comparison](background-ghaw.md) for the differences and the
+parts agentic-job uses.
 
 ## Paperclip
 
@@ -58,15 +37,11 @@ issue board. Agents [wake](https://docs.paperclip.ing/start/core-concepts)
 on a timer, an assignment or a mention, and run through adapters such as
 Claude Code, Codex or a webhook.
 
-Paperclip keeps its board in its own PostgreSQL database. A scheduler
-built on agentic-job can use the forge's own issues and pull requests
-instead, so state is backed up and permissioned with the code. For
-execution, Paperclip's
+Paperclip keeps its board in PostgreSQL. A scheduler built on agentic-job
+can use the forge's issues and pull requests instead. Paperclip's
 [runtime guide](https://github.com/paperclipai/paperclip/blob/master/docs/agents-runtime.md#9-security-and-risk-notes)
 notes that local CLI adapters run unsandboxed on the host, with remote
-sandboxes as optional plugins; with
-agentic-job the sandbox is not optional and a run's only effects are safe
-outputs.
+sandboxes as optional plugins.
 
 ## fullsend
 

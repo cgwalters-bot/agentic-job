@@ -2,12 +2,11 @@
 
 > This text is LLM generated.
 
-agentic-job runs coding agents in CI, separating them from credentials and checking
-their outputs before applying changes. It is for projects that want to run agents
-with the same security and operational care as other CI workloads.
+agentic-job runs coding agents in CI without giving them publishing credentials.
+It checks their outputs before a separate job applies changes.
 
 **[Read the documentation](https://cgwalters-forge.github.io/agentic-job/)**
-or browse the [documentation in this checkout](site/overview.md).
+or read [how it works](site/overview.md) in this checkout.
 
 Follow the [Quickstart](docs/quickstart.md) to run an agent on your GitHub
 repository or try the deterministic examples on GitLab and Forgejo.

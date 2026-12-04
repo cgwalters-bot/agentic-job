@@ -2,45 +2,19 @@
 
 > This text is LLM generated.
 
-This page compares agentic-job with
-[gh-aw v1.2.2](https://github.com/github/gh-aw/releases/tag/v1.2.2), as of
-2026-11-14 (commit `399a445fe2d8926c616b54b1b82a16b5b2be4445`). It compares
-sources and documentation. It is not a live security test or a cost
-benchmark. Links in the table point at that release's sources, not at gh-aw's
-documentation site, which changes. agentic-job's gh-aw compatibility pin
-is older, v0.91.12-7 ([what is borrowed](#what-remains-borrowed)).
+This is a source and documentation comparison with
+[gh-aw v1.2.2](https://github.com/github/gh-aw/releases/tag/v1.2.2), not a
+security test or cost benchmark. The version compared is not the
+[compatibility pin](safe-outputs.md#upstream-javascript-disposition).
 
 ## Where each fits
 
-Choose agentic-job when:
-
-- the agent needs rootless containers, `/dev/kvm` or user namespaces on a
-  [hardened disposable host](sandbox.md). Container builds that need the
-  network need host networking and the egress proxy's CA bundle;
-- you want one [ACP session protocol](harness.md) for several agents;
-- you want outputs [checked on a separate machine](safe-outputs.md) before
-  one apply job publishes them; apply never runs the agent's code.
-
-Choose gh-aw when its
+Use agentic-job when you want a reusable workflow and an agent running as an
+unprivileged user on a [hardened disposable host](sandbox.md). Choose gh-aw when its
 [workflow catalogue](https://github.github.com/gh-aw/gallery/), its
 [Markdown authoring and compilation](https://github.github.com/gh-aw/setup/creating-workflows/)
 or its wider set of outputs and triggers fit your project. Read agentic-job's
 [known limitations](limitations.md) before you deploy it.
-
-The agent in agentic-job has no provider key and no forge write token. It
-does hold a run token for the [inference broker](inference.md#credential-boundary) and,
-normally, the job's read-only forge token
-([token placement](workflow.md#which-tokens-reach-what)). Processes running
-as the same user can read both. Do not call it credentialless.
-[Credentialed MCP is refused](mcp.md#current-status).
-
-Neither sandbox model is stronger in general. agentic-job runs the agent as
-the runner's own user on a hardened host, so it shares the host kernel and
-relies on [host hardening](secure-host.md). gh-aw's default Docker runtime
-also shares the kernel. Its preview KVM microVM runtimes have their own
-provisioning and compatibility limits
-([runtime matrix][gh-runtime]). [Choose how to isolate the job](sandbox.md#choose-how-to-isolate-the-job)
-lists the options here.
 
 ## Feature comparison
 
@@ -59,17 +33,10 @@ lists the options here.
 | Catalogue | A gallery of example workflows. [Gallery][gh-gallery] | No catalogue, only example callers. [Dispatch](dispatch.md) |
 | Cost | CI minutes plus inference, cost estimates and caps on turns. [Cost management][gh-cost] | CI minutes plus inference, the inference broker to operate, and extra jobs for check and apply. A budget watcher and offline audit report usage. [Audit](workflow.md#auditing-downloaded-artifacts) |
 
-No one has compared cost, latency or maintenance on matched tasks.
-
 ## What remains borrowed
 
-agentic-job uses gh-aw's safe-output format, JSONL vocabulary and
-sanitization rules. Fixtures from the pinned upstream collector test its own
-collector. Its validation data is generated from gh-aw. On GitHub, apply
-still runs the pinned gh-aw handlers for outputs that the Rust handlers do
-not cover. [What is gh-aw's, and why](safe-outputs.md#what-is-gh-aws-and-why)
-and the [upstream JavaScript disposition](safe-outputs.md#upstream-javascript-disposition)
-give the details.
+See [what agentic-job uses from gh-aw](safe-outputs.md#what-is-gh-aws-and-why)
+for the format, validation data and handlers.
 
 ## What could go upstream
 

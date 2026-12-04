@@ -2,29 +2,13 @@
 
 > This text is LLM generated.
 
-agentic-job hardens a CI host so it can run untrusted steps, a coding agent among them,
-and checks what those steps produce on another machine before applying it.
-This page says what a change must respect and how to check it.
-Start with the [overview](../site/overview.md) for usage and the
-[project layout](layout.md) for where the code lives.
-
 ## Design principles
 
-agentic-job is a generic agentic-workflow tool that any repository on any
-supported forge can adopt, in the spirit of [gh-aw](https://github.github.com/gh-aw/).
-It knows nothing of a particular organization, repository, custom property,
-topic, label or account. Repository rules, such as which repositories are
-forks and how they are treated, come from the caller's configuration, never
-from code or defaults.
+Put repository-specific rules in caller configuration, not code or defaults.
+Use neutral fixture names such as `example-org/example`.
 
-Generic mechanisms are fine: a bounds rule may take an organization as a
-parameter. Test fixtures use neutral names such as `example-org/example`.
-
-Keep it simple: a change should pass the "secure" gut check without extra
-machinery, and before adding a control, name the threat it stops. Hardening
-is not specific to agents, so code and documentation must also read correctly
-for deterministic jobs. Watch what gh-aw does, and share ideas and code with
-it and other projects, citing sources.
+Before adding a control, name the threat it stops. Keep host hardening usable
+for deterministic jobs as well as agents.
 
 ## Build and checks
 
@@ -40,9 +24,7 @@ runs, with prerequisites and observed timings in its comments.
 | --- | --- |
 | Run the narrow test covering your change | `cargo test --locked -p <crate> <name>` |
 | Format | `just fmt` |
-| Required before every commit you hand back | `just check` |
-
-A change that fails `just check` isn't done.
+| Required before hand-back | `just check` |
 
 Passing the workspace suite does **not** prove the privileged paths: `run`
 and `probe` tests can pass without executing them, and `session` takes a
@@ -122,18 +104,9 @@ a descriptive title with an area prefix; do not edit `CHANGELOG.md` or add chang
 
 When a change touches workflows, action pins, permissions, token placement,
 caller bounds or check code, explain its security consequences. Preserve the
-[job and token separation](workflow.md) and the
-[safe-output contract](safe-outputs.md):
-
-| Job | What it may hold |
-| --- | --- |
-| `policy`, `check` | read-only repository access |
-| `agent` | read access and OIDC permission; the agent, the runner's user, gets at most a read-only forge token and never the OIDC request credential: `run` refuses to start if that credential is present |
-| `apply` | the only consumer of `SAFE_OUTPUTS_PAT`, passed explicitly; when empty it falls back to the job token, whether or not an apply environment is configured |
-| `activate`, `notify`, `conclude` | caller permissions for labels and status; none runs agent-produced code |
-
-Release, pin publishing and end-to-end cleanup jobs can also write; review
-their permissions on any change.
+[job and token separation](workflow.md#which-tokens-reach-what) and the
+[safe-output contract](safe-outputs.md). Review write permissions on changes
+to release, pin publishing and end-to-end cleanup jobs too.
 
 These paths are security boundaries. Keep their size, count, path and type
 limits, no-follow regular-file reads and fail-closed refusals intact.

@@ -2,12 +2,9 @@
 
 > This text is LLM generated.
 
-agentic-job runs untrusted steps in CI without giving them the credentials
-that publish changes. It applies the same separation to deterministic scripts
-and coding agents. Start with the [Quickstart](../docs/quickstart.md) to see
-what you can run on your forge.
-
 ## Core model
+
+The [GitHub workflow](../docs/workflow.md) separates these stages:
 
 1. **Policy** decides where the run may act and which outputs it may request.
 2. **Produce** runs the script or agent without publishing credentials. It leaves
@@ -16,13 +13,7 @@ what you can run on your forge.
 4. **Apply** publishes only admitted requests. It holds the publishing credential
    and does not execute agent-produced code.
 
-This [safe-output model](../docs/safe-outputs.md) is inspired by
-[GitHub Agentic Workflows](https://github.github.com/gh-aw/). See the
-[comparison](../docs/background-ghaw.md) for the differences.
-
-The supported harnesses are Claude Code, opencode and Vibe, using
-[ACP (Agent Client Protocol)](https://agentclientprotocol.com/get-started/introduction).
-See [agent harnesses](../docs/harness.md) for configuration.
+See [Safe outputs](../docs/safe-outputs.md) for what a hand-back may contain.
 
 ## Host Security vs Agent Security
 
@@ -37,10 +28,3 @@ the agent receives only a token for its own run.
 Use the [Quickstart](../docs/quickstart.md) to run a model-backed agent on
 your GitHub repository, try a fixed issue note on GitLab, or check a
 scripted patch on Forgejo.
-
-## Documentation
-
-- **Guides:** [GitHub workflows](../docs/workflow.md), [dispatch](../docs/dispatch.md) and [inference](../docs/inference.md).
-- **Reference:** [CLI](../docs/interface.md), [safe outputs](../docs/safe-outputs.md), [GitLab CI](../docs/gitlab.md) and [limitations](../docs/limitations.md).
-- **Design notes:** [trust model](../docs/requirements.md) and [host security](../docs/secure-host.md).
-- **Contributing:** [project guidelines](../docs/contributing.md) and [layout](../docs/layout.md).
