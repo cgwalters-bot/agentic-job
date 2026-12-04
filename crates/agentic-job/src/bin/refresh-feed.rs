@@ -54,7 +54,6 @@ fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("built-in patterns are valid")
 }
 
-// Names are ASCII `[\w.-]`, as JavaScript's `\w` spelled it.
 static DOMAIN: LazyLock<Regex> = LazyLock::new(|| regex(r"^(?:[a-z0-9_-]+\.)+[a-z0-9_-]+$"));
 static OWNER_REPO: LazyLock<Regex> = LazyLock::new(|| regex(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"));
 static FILE: LazyLock<Regex> = LazyLock::new(|| regex(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"));
@@ -135,7 +134,7 @@ fn download(url: &str, maximum: usize) -> Result<Vec<u8>> {
     let http: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(DOWNLOAD_TIMEOUT))
         .http_status_as_error(false)
-        // Direct, as Node's fetch went, not through a proxy the environment names.
+        // Ignore proxies configured in the environment.
         .proxy(None)
         .max_redirects(0)
         .build()
@@ -386,23 +385,28 @@ mod tests {
         let api = format!("{repos}/example/feed/commits?{query}");
         let raw = format!("{repository}/{commit}/lists/domains.txt");
         assert_eq!(calls, [(api, 256 * 1024), (raw, 16 * 1024 * 1024)]);
-        // An empty answer fails to parse: a case that downloads fails differently.
-        for (from, to, answer, want) in [
-            ("", "", r#"[{"sha":"main"}]"#, "invalid upstream commit"),
-            ("", "", r#"{"sha":"main"}"#, "invalid upstream commit"),
-            ("", "", "[]", "invalid upstream commit"),
-            ("raw.github", "evil.github", "", "unsupported"),
-            ("https://", "http://", "", "unsupported"),
-            ("/example/feed", "/example/..", "", "unsupported"),
-            ("/example/feed", "/example/feed/x", "", "unsupported"),
-            ("/example/feed", "/example/feed?x", "", "unsupported"),
-            ("lists/domains.txt", "../domains.txt", "", "feed path"),
-            ("lists/domains.txt", "/domains.txt", "", "feed path"),
-            ("lists/domains.txt", "lists//domains", "", "feed path"),
+        for answer in [r#"[{"sha":"main"}]"#, r#"{"sha":"main"}"#, "[]"] {
+            let mut downloads = Vec::new();
+            let result = propose(&configured, &mut |url, _| {
+                downloads.push(url.to_owned());
+                Ok(answer.as_bytes().to_vec())
+            });
+            assert!(result.is_err(), "accepted commit response {answer}");
+            assert_eq!(downloads, [calls[0].0.as_str()], "commit response {answer}");
+        }
+        for (from, to) in [
+            ("raw.github", "evil.github"),
+            ("https://", "http://"),
+            ("/example/feed", "/example/.."),
+            ("/example/feed", "/example/feed/x"),
+            ("/example/feed", "/example/feed?x"),
+            ("lists/domains.txt", "../domains.txt"),
+            ("lists/domains.txt", "/domains.txt"),
+            ("lists/domains.txt", "lists//domains"),
         ] {
             let text = configured.replacen(from, to, 1);
-            let result = propose(&text, &mut |_, _| Ok(answer.as_bytes().to_vec()));
-            assert_err(result, want, to);
+            let result = propose(&text, &mut |url, _| panic!("{to}: tried to fetch {url}"));
+            assert!(result.is_err(), "accepted {to}");
         }
     }
 

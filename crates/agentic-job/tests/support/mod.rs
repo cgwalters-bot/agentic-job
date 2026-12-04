@@ -58,6 +58,10 @@ impl Request {
         self.headers.get(name).map(String::as_str)
     }
 
+    fn path_without_query(&self) -> &str {
+        self.path.split('?').next().unwrap_or_default()
+    }
+
     fn bearer(&self) -> Option<&str> {
         self.header("authorization")?.strip_prefix("Bearer ")
     }
@@ -80,7 +84,6 @@ pub enum Fault {
     Slow(Duration),
 }
 
-#[derive(Debug, Clone)]
 struct Run {
     /// What registered it: an identity token, or a name.
     key: String,
@@ -114,7 +117,6 @@ struct State {
 }
 
 /// The proxy, listening on a port of the loopback address.
-#[derive(Clone)]
 pub struct Proxy {
     pub url: String,
     state: Arc<Mutex<State>>,
@@ -282,8 +284,7 @@ impl State {
     }
 
     fn handle(&mut self, request: &Request) -> (u16, String) {
-        let path = request.path.split('?').next().unwrap_or_default();
-        match (request.method.as_str(), path) {
+        match (request.method.as_str(), request.path_without_query()) {
             ("POST", path) if MODEL_ROUTES.contains(&path) => self.model(request),
             ("GET", OIDC | FORGEJO_OIDC) if request.bearer() == Some(REQUEST_BEARER) => {
                 let audience = request.path.split("audience=").nth(1).unwrap_or_default();
@@ -424,10 +425,7 @@ impl Proxy {
     pub fn seen(&self) -> Vec<String> {
         self.requests()
             .iter()
-            .map(|r| {
-                let path = r.path.split('?').next().unwrap_or_default();
-                format!("{} {path}", r.method)
-            })
+            .map(|r| format!("{} {}", r.method, r.path_without_query()))
             .collect()
     }
 
@@ -464,7 +462,6 @@ pub struct Seen {
 /// it and 401 without, echoing what it was given, as some providers
 /// quote part of a key they refuse; a model request answers with a
 /// stream, a cookie of the account's, and its request id.
-#[derive(Clone)]
 pub struct MockProvider {
     pub url: String,
     seen: Arc<Mutex<Vec<Seen>>>,
