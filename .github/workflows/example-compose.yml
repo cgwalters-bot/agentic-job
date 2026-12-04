@@ -112,6 +112,8 @@ jobs:
     needs: policy
     if: ${{ needs.policy.outputs.admitted == 'true' }}
     runs-on: ubuntu-26.04
+    # Pass it as the policy call's `job-timeout-minutes` for the run to get
+    # half of it; without, the run gets 60 minutes unless `timeout` sets it.
     timeout-minutes: 360
     # Read only, and yours to keep so: the agent may get this job's token
     # for GitHub reads, and `run` cannot see what it was granted. No

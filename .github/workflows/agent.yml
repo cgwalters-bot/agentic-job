@@ -55,6 +55,12 @@ on:
           `github-reads: false`
         type: boolean
         default: false
+      job-timeout-minutes:
+        description: >-
+          The job's `timeout-minutes`, 21 to 7200: the agent's step gets 20 fewer, kept for
+          uploading what the run left
+        type: number
+        default: 360
     # The agent is the runner's user, as every step after secure-host is,
     # and can read whatever the job holds: so the job holds nothing but
     # the run token, which is the agent's to use anyway, and the network
@@ -99,7 +105,7 @@ on:
 jobs:
   agent:
     runs-on: ${{ fromJSON(inputs.runner) }}
-    timeout-minutes: 360
+    timeout-minutes: ${{ inputs.job-timeout-minutes }}
     # The job token the agent gets for GitHub reads (`gh`, the API): read
     # only, so that one it leaks cannot write. A caller must grant at least
     # these to the call, or GitHub refuses the whole workflow. No
@@ -133,6 +139,16 @@ jobs:
     # The same steps a caller-owned agent job has, with no steps of the
     # caller's between prepare and secure-host or after run.
     steps:
+      # The agent's step stops 20 minutes before the job, so that `run`
+      # still uploads after a stop: GitHub's expressions cannot subtract.
+      - id: limit
+        name: The agent step's limit
+        env:
+          JOB_MINUTES: ${{ inputs.job-timeout-minutes }}
+        run: |
+          [[ "$JOB_MINUTES" =~ ^[0-9]{1,4}$ ]] && (( 10#$JOB_MINUTES > 20 && 10#$JOB_MINUTES <= 7200 )) ||
+            { echo "::error::job-timeout-minutes must be 21 to 7200, not $JOB_MINUTES"; exit 1; }
+          echo "minutes=$(( 10#$JOB_MINUTES - 20 ))" >> "$GITHUB_OUTPUT"
       # The calling repository at the policy job's commit, for the setup
       # script the configuration names.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -255,7 +271,7 @@ jobs:
       # The agent as the runner's user, in its own home; `run` uploads
       # before reporting a limit.
       - id: run
-        timeout-minutes: 340
+        timeout-minutes: ${{ fromJSON(steps.limit.outputs.minutes) }}
         uses: ./.agentic-job-source/run # zizmor: ignore[self-repository] Execute the policy-selected source checkout, not the caller repository.
         with:
           runner-home: ${{ format('{0}/agent-home', runner.temp) }}

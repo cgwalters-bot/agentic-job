@@ -79,7 +79,7 @@ with `workflow_call`. Each input's `description:` field and
 | The agent | `agent`, `model`, `agent-config-repo`, `agent-config-ref`, `agent-config-path`, `agent-skills`, `agent-user`, `github-reads`, `runner-gate`, `packages`, `npm`, `setup`, `egress-write-policy`, `session`, `idle-minutes` |
 | Runners and the binary | `runner`, `agent-runner`, `build-binary` |
 | Inference | `inference-url`, `inference-register` (`github-oidc`, `plain` or `token-file`), `inference-audience`, `inference-token-file` |
-| Limits | `timeout`, `max-requests`, `max-tasks`, `budget-usd` |
+| Limits | `timeout`, `job-timeout-minutes`, `max-requests`, `max-tasks`, `budget-usd` |
 | Applying | `output-repo`, `item-repo`, `apply-environment`, `apply-partial`, `apply-staged`, `require-safe-outputs-pat`, `comment-target`, `issue`, `notify`, `status-comment`, `status-comment-mode`, `title-prefix`, `branch-prefix`, `artifact-prefix`, `role-bindings` |
 
 `agent-user` accepts only `runner`; removed values are refused

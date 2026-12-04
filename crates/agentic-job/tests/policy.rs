@@ -981,6 +981,7 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
     assert_eq!(generic["setup"]["packages"], deployed["setup"]["packages"]);
     assert_eq!(generic.as_table().unwrap().len(), 2);
     assert_eq!(generic["setup"].as_table().unwrap().len(), 1);
+    assert_eq!(default("timeout"), "auto");
     let compose = |agent: &str, max_requests: &str, inference: &[&str]| {
         Command::new(BIN)
             .arg("config")
@@ -991,10 +992,14 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
             .args(["--integer", &format!("limits.max-requests={max_requests}")])
             .args(inference.iter().flat_map(|setting| ["--string", setting]))
             // The workflow's defaults for the inputs the caller leaves out;
-            // without `inference-url` it passes no registration.
+            // without `inference-url` it passes no registration, and for
+            // `timeout`'s `auto` policy passes half the job's limit.
             .args([
                 "--integer",
-                &format!("limits.timeout-minutes={}", default("timeout")),
+                &format!(
+                    "limits.timeout-minutes={}",
+                    default("job-timeout-minutes").parse::<u32>().unwrap() / 2
+                ),
             ])
             .args([
                 "--integer",
@@ -1058,6 +1063,11 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
         assert_eq!(
             composed["inference"]["register"].as_str(),
             Some("github-oidc")
+        );
+        // Half the agent job's default limit of 360 minutes.
+        assert_eq!(
+            composed["limits"]["timeout-minutes"].as_integer(),
+            Some(180)
         );
         composed["limits"]["max-requests"].as_integer().unwrap()
     };

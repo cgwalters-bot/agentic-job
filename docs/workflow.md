@@ -486,6 +486,8 @@ jobs:
     needs: policy
     if: ${{ needs.policy.outputs.admitted == 'true' }}
     runs-on: ubuntu-26.04
+    # Pass it as the policy call's `job-timeout-minutes` for the run to get
+    # half of it; without, the run gets 60 minutes unless `timeout` sets it.
     timeout-minutes: 360
     permissions:
       contents: read
@@ -541,6 +543,7 @@ jobs:
       - env:
           AGENT_HOME: ${{ runner.temp }}/agent-home
         run: python3 .agentic-job-source/workflow/runner-setup.py setup
+      # 20 minutes short of the job's, for `run` to upload after a stop.
       - id: run
         timeout-minutes: 340
         uses: ./.agentic-job-source/run

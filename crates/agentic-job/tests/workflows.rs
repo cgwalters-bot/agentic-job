@@ -2908,6 +2908,145 @@ fn capability_preflight_uses_the_policy_binary_after_host_setup() {
     }
 }
 
+/// The agent's step stops 20 minutes before its job, whatever the job's
+/// limit, and both follow the one input the wrapper passes on.
+#[test]
+fn the_agent_step_follows_the_job_limit() {
+    let doc = definition("agent.yml");
+    let job = &doc["jobs"]["agent"];
+    assert_eq!(
+        job["timeout-minutes"].as_str(),
+        Some("${{ inputs.job-timeout-minutes }}")
+    );
+    assert_eq!(
+        named_step(&doc, "The agent step's limit")["id"].as_str(),
+        Some("limit")
+    );
+    let run = job["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .find(|step| step["id"].as_str() == Some("run"))
+        .unwrap();
+    assert_eq!(
+        run["timeout-minutes"].as_str(),
+        Some("${{ fromJSON(steps.limit.outputs.minutes) }}")
+    );
+    assert_eq!(
+        doc["on"]["workflow_call"]["inputs"]["job-timeout-minutes"]["default"].as_i64(),
+        Some(360)
+    );
+    let wrapper = workflow("agentic-job.yml");
+    assert_eq!(
+        wrapper
+            .matches("job-timeout-minutes: ${{ inputs.job-timeout-minutes }}")
+            .count(),
+        2
+    );
+    for (job_minutes, wanted) in [
+        ("360", Some("340")),
+        ("1440", Some("1420")),
+        ("7200", Some("7180")),
+        ("21", Some("1")),
+        ("7201", None),
+        ("0360", Some("340")),
+        ("20", None),
+        ("", None),
+        ("6h", None),
+        ("1e3", None),
+        ("a[$(id)]", None),
+        ("123456", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("output");
+        let status = run_step(
+            "agent.yml",
+            "The agent step's limit",
+            dir.path(),
+            &[
+                ("JOB_MINUTES", job_minutes),
+                ("GITHUB_OUTPUT", path(&output)),
+            ],
+        )
+        .status;
+        assert_eq!(status.success(), wanted.is_some(), "{job_minutes:?}");
+        if let Some(wanted) = wanted {
+            assert_eq!(
+                std::fs::read_to_string(&output).unwrap(),
+                format!("minutes={wanted}\n")
+            );
+        }
+    }
+}
+
+/// The default `timeout`, `auto`, is half the job's limit over the
+/// configuration's, or the former 60 minutes for a job policy was not
+/// told of; an empty one keeps the configuration's, and a number goes over
+/// both. The step passes it as a plain `--integer`, the interface policy
+/// binaries from before `auto` take too.
+#[test]
+fn the_policy_timeout_input_keeps_an_empty_override() {
+    for file in ["agentic-job.yml", "policy.yml"] {
+        assert_eq!(
+            definition(file)["on"]["workflow_call"]["inputs"]["timeout"]["default"].as_str(),
+            Some("auto"),
+            "{file}"
+        );
+    }
+    let inputs =
+        |file| definition(file)["on"]["workflow_call"]["inputs"]["job-timeout-minutes"].clone();
+    assert_eq!(inputs("policy.yml")["default"].as_i64(), Some(0));
+    assert_eq!(inputs("agentic-job.yml")["default"].as_i64(), Some(360));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("bin")).unwrap();
+    std::fs::copy(BIN, dir.path().join("bin/agentic-job")).unwrap();
+    let config = dir.path().join("limits.toml");
+    std::fs::write(&config, "[limits]\ntimeout-minutes = 5\nuncapped = true\n").unwrap();
+    // (timeout, job limit, wanted)
+    for (timeout, job_minutes, wanted) in [
+        ("auto", "360", Some(180)),
+        ("auto", "21", Some(10)),
+        ("auto", "7200", Some(3600)),
+        ("auto", "0", Some(60)),
+        ("", "360", Some(5)),
+        ("", "0", Some(5)),
+        ("75", "360", Some(75)),
+        ("75", "0", Some(75)),
+        ("auto", "20", None),
+        ("auto", "7201", None),
+        ("auto", "", None),
+        ("auto", "6h", None),
+        ("auto", "a[$(id)]", None),
+    ] {
+        let result = run_step(
+            "policy.yml",
+            "Write the configuration",
+            dir.path(),
+            &[
+                ("JOB_DIR", path(dir.path())),
+                ("CONFIG", path(&config)),
+                ("AGENT", "fake"),
+                ("REPO", "example/repo"),
+                ("TIMEOUT", timeout),
+                ("JOB_MINUTES", job_minutes),
+            ],
+        );
+        let given = format!("{timeout:?} {job_minutes:?}");
+        assert_eq!(
+            result.status.success(),
+            wanted.is_some(),
+            "{given} {result:?}"
+        );
+        let Some(wanted) = wanted else { continue };
+        let table: toml::Table = toml::from_str(&String::from_utf8_lossy(&result.stdout)).unwrap();
+        assert_eq!(
+            table["limits"]["timeout-minutes"].as_integer(),
+            Some(wanted),
+            "{given}"
+        );
+    }
+}
+
 #[test]
 fn composed_agents_keep_policy_source_and_trusted_edges() {
     let pinned = Regex::new(r"^actions/(checkout|download-artifact)@[0-9a-f]{40}$").unwrap();
@@ -3476,6 +3615,7 @@ fn a_named_review_runner_cannot_enable_a_session_through_its_config() {
                 ("AGENT", &selected.agent),
                 ("REPO", "example/repo"),
                 ("TIMEOUT", "15"),
+                ("JOB_MINUTES", "360"),
                 ("BUDGET", "100"),
                 ("SESSION", session),
                 ("REVIEW", review),

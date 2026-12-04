@@ -58,7 +58,11 @@ For the GitHub reusable workflow, set `with.agent` to `opencode` and use
 `with.agent-config-repo` (`example-org/agent-config`), `with.agent-config-ref`
 and `with.agent-config-path`. Even when omitted, `with.agent`, `with.timeout`
 and `with.max-requests` override the corresponding settings in `with.config`
-with their defaults: `fake`, 60 minutes and 150 requests. Follow the
+with their defaults: `fake`, half of `with.job-timeout-minutes` (the agent
+job's GitHub limit, 360 by default) rounded down, and 150 requests. That
+timeout default is `auto`; an empty `with.timeout` keeps the configuration's.
+A job limit above 360 needs a self-hosted runner. A direct `policy.yml` call
+without `job-timeout-minutes` keeps the former 60 minutes. Follow the
 [real agent checklist](workflow.md#real-agent-checklist) for broker setup and limits.
 
 | `[agent] name` | Program and tested version | Inference | Live nudges and item updates |
@@ -121,7 +125,7 @@ provisioning a runner, or [interactive sessions](interactive.md) to join a run.
 
 | `[limits]` setting | What it controls |
 | --- | --- |
-| `timeout-minutes` | Required wall-clock limit, including retries and hand-back. |
+| `timeout-minutes` | Required wall-clock limit, including retries and hand-back. The reusable workflow defaults it to half the agent job's GitHub limit. |
 | `max-requests` | Model requests as counted by the inference broker. Refused if accounting is unavailable at startup (including `token-file` and `external` registration). If [accounting becomes unavailable](inference-praxis.md#what-you-can-rely-on) during the run, the run stops. |
 | `budget` | Spending in hundredths of a US dollar, based on cost reported by the agent after replies. It can't prevent the reply that takes the run over budget. |
 | `max-tasks` | Delegated tasks. With [named workers](skills.md#worker-subagents), their calls count separately under `max-worker-tasks`. |

@@ -201,9 +201,17 @@ on:
         type: string
         default: ""
       timeout:
-        description: Minutes the agent may run
+        description: >-
+          Minutes the agent may run: `auto` for half of `job-timeout-minutes`, rounded down,
+          or empty to keep the configuration's
         type: string
-        default: "60"
+        default: auto
+      job-timeout-minutes:
+        description: >-
+          The `timeout-minutes` of the agent's job, 21 to 7200; GitHub-hosted runners stop
+          a job at 360. The agent's step gets 20 fewer, kept for uploading what the run left
+        type: number
+        default: 360
       max-requests:
         description: The most model requests, as the proxy counts them (0 for no such cap)
         type: string
@@ -504,6 +512,7 @@ jobs:
       inference-audience: ${{ inputs.inference-audience }}
       inference-token-file: ${{ inputs.inference-token-file }}
       timeout: ${{ inputs.timeout }}
+      job-timeout-minutes: ${{ inputs.job-timeout-minutes }}
       max-requests: ${{ inputs.max-requests }}
       max-tasks: ${{ inputs.max-tasks }}
       budget-usd: ${{ inputs.budget-usd }}
@@ -609,6 +618,7 @@ jobs:
       secure-host-image-artifact-id: ${{ inputs.secure-host-image-artifact-id }}
       agent-user: ${{ inputs.agent-user }}
       runner-gate: ${{ inputs.runner-gate }}
+      job-timeout-minutes: ${{ inputs.job-timeout-minutes }}
 
   check:
     needs: [policy, agent]

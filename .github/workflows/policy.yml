@@ -196,9 +196,17 @@ on:
         type: string
         default: ""
       timeout:
-        description: Minutes the agent may run
+        description: >-
+          Minutes the agent may run: `auto` for half of `job-timeout-minutes`, rounded down,
+          or 60 without it; empty keeps the configuration's
         type: string
-        default: "60"
+        default: auto
+      job-timeout-minutes:
+        description: >-
+          The `timeout-minutes` of the agent's job, 21 to 7200, or 0 for a job this call
+          does not know, such as a caller's own
+        type: number
+        default: 0
       max-requests:
         description: The most model requests, as the proxy counts them (0 for no such cap)
         type: string
@@ -1035,6 +1043,7 @@ jobs:
           TOKEN_FILE: ${{ inputs.inference-token-file }}
           PROVIDER: ${{ inputs.inference-provider }}
           TIMEOUT: ${{ inputs.timeout }}
+          JOB_MINUTES: ${{ inputs.job-timeout-minutes }}
           MAX_REQUESTS: ${{ inputs.max-requests }}
           MAX_TASKS: ${{ inputs.max-tasks }}
           # An unchanged caller's `budget`, its default or an empty one that
@@ -1060,6 +1069,14 @@ jobs:
         run: |
           review=()
           if [ "$REVIEW" = true ]; then review=(--no-session); fi
+          # `auto` is half the agent job's limit, or the former 60 minutes for a
+          # job the caller did not name, over the file's; empty keeps the file's.
+          # A plain `--integer`, so that an older policy binary still takes it.
+          if [ "$TIMEOUT" = auto ]; then
+            [[ "$JOB_MINUTES" =~ ^[0-9]{1,4}$ ]] && (( 10#$JOB_MINUTES == 0 || (10#$JOB_MINUTES > 20 && 10#$JOB_MINUTES <= 7200) )) ||
+              { echo "::error::job-timeout-minutes must be 0 or 21 to 7200, not $JOB_MINUTES"; exit 1; }
+            TIMEOUT=$(( 10#$JOB_MINUTES == 0 ? 60 : 10#$JOB_MINUTES / 2 ))
+          fi
           "$JOB_DIR/bin/agentic-job" config "${review[@]}" ${CONFIG:+--from "$CONFIG"} --repo "$REPO" \
             --string agent.name="$AGENT" --string agent.model="$MODEL" --string agent.config-repo="$CONFIG_REPO" \
             --string agent.config-ref="$CONFIG_REF" --string agent.config-path="$CONFIG_PATH" \
