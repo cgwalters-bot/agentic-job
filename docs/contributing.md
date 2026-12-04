@@ -63,6 +63,15 @@ Never run destructive host setup, the ignored sandbox tests or secure-host
 examples inside an existing sandbox, and do not broaden network access from
 one to make a check run.
 
+The default confinement probe tests do not require a locked or unlocked host.
+To check the live unlocked case, use only a disposable Linux runner prepared
+with general-purpose passwordless `sudo` and no `runner-sandbox` user. Run as
+the runner before confinement:
+
+```sh
+cargo test --locked -p agentic-job --test confine_probe -- --ignored --exact an_unlocked_host_records_failure
+```
+
 Reading forge data with the token a run was given is allowed: the item, its
 comments and review threads, check results, job logs and artifacts. Every
 forge write (comments, pushes, API mutations) goes through

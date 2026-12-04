@@ -551,13 +551,26 @@ pub fn run(args: &Args) -> Result<bool> {
         Mode::Control | Mode::Confined => runner_results(mode, &temp, label, &pattern)?,
         Mode::NoUser => user_results()?,
     };
-    let problems = failures(mode, &results);
     let tokens: Results = TOKENS.iter().map(|&var| (var, is_set(var))).collect();
+    write_record(args, &out, &results, &groups(), &tokens, &pattern)
+}
+
+/// Write the observed evidence and return whether the probe passed.
+fn write_record(
+    args: &Args,
+    out: &Path,
+    results: &Results,
+    groups: &[String],
+    tokens: &Results,
+    pattern: &str,
+) -> Result<bool> {
+    let Args { mode, label } = args;
+    let problems = failures(*mode, results);
     let record = json!({
         "label": label,
         "mode": mode,
         "results": results,
-        "groups": groups(),
+        "groups": groups,
         "tokens": tokens,
         "core_pattern": pattern.trim_end(),
         "problems": problems,
@@ -588,6 +601,56 @@ mod tests {
 
     fn results(pairs: &[(&'static str, bool)]) -> Results {
         pairs.iter().copied().collect()
+    }
+
+    #[test]
+    fn records_locked_and_unlocked_observations() {
+        let out = tempfile::tempdir().unwrap();
+        for (label, locked, problems) in [
+            (
+                "unlocked",
+                false,
+                &[
+                    "sudo: succeeded, must fail",
+                    "sudo-true-listed: succeeded, must fail",
+                    "sudo-rules: failed, must succeed",
+                    "helper: failed, must succeed",
+                ][..],
+            ),
+            ("locked", true, &[][..]),
+        ] {
+            let args = Args {
+                mode: Mode::NoUser,
+                label: label.to_owned(),
+            };
+            let observations = results(&[
+                ("user", false),
+                ("sudo", !locked),
+                ("sudo-true-listed", !locked),
+                ("sudo-rules", locked),
+                ("helper", locked),
+            ]);
+            let groups = ["example-group".to_owned()];
+            let tokens = results(&[(TOKENS[0], true), (TOKENS[1], false)]);
+            let passed =
+                write_record(&args, out.path(), &observations, &groups, &tokens, "core\n").unwrap();
+            assert_eq!(passed, locked, "{label}");
+            let path = out.path().join(format!("{label}.json"));
+            let record: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                record,
+                json!({
+                    "label": label,
+                    "mode": "no-user",
+                    "results": observations,
+                    "groups": groups,
+                    "tokens": tokens,
+                    "core_pattern": "core",
+                    "problems": problems,
+                })
+            );
+        }
     }
 
     #[test]

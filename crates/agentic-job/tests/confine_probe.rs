@@ -3,8 +3,6 @@
 use std::fs;
 use std::process::Command;
 
-use secure_host::host::User;
-
 const BIN: &str = env!("CARGO_BIN_EXE_agentic-job");
 const FIXTURE: &str = "/var/tmp/agentic-job-confine-root-file";
 
@@ -75,14 +73,11 @@ fn missing_fixture_never_records_success() {
     }
 }
 
-/// On a host setup never locked, the runner's sudo is no helper rule: the
-/// record says so, and that no second user was found where none was made.
+/// Run explicitly as the runner on a fresh disposable host before confinement,
+/// with the removed sandbox user absent and general-purpose sudo available.
 #[test]
+#[ignore = "requires a prepared disposable unlocked host"]
 fn an_unlocked_host_records_failure() {
-    if User::lookup("runner-sandbox").unwrap().is_some() {
-        eprintln!("skipping: this host has the removed sandbox user");
-        return;
-    }
     let temp = tempfile::tempdir().unwrap();
     let output = Command::new(BIN)
         .args(["sandbox", "probe", "no-user", "unlocked"])
@@ -103,11 +98,18 @@ fn an_unlocked_host_records_failure() {
             .iter()
             .any(|problem| problem.as_str() == Some("sudo-rules: failed, must succeed"))
     );
-    // The removed mode is refused, not taken for another.
+}
+
+#[test]
+fn removed_mode_is_rejected() {
+    let temp = tempfile::tempdir().unwrap();
     let removed = Command::new(BIN)
         .args(["sandbox", "probe", "sandbox-user", "removed"])
         .env("RUNNER_TEMP", temp.path())
         .output()
         .unwrap();
     assert!(!removed.status.success(), "{removed:?}");
+    let stderr = String::from_utf8_lossy(&removed.stderr);
+    assert!(stderr.contains("invalid value 'sandbox-user'"), "{stderr}");
+    assert!(!temp.path().join("confine").exists());
 }
