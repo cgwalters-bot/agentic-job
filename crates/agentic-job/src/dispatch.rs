@@ -294,7 +294,8 @@ pub fn target(
     // The item may be an issue of another repository, for a target with
     // issues turned off: its status comment, and a triage or research
     // comment, go there; a pull request to the target. Policy holds that
-    // repository to the bounds' `repos`.
+    // repository to the bounds' `repos`, or to their `item_sources`, which
+    // admit it for the status comment alone.
     let item_repo = match env("ITEM_REPO") {
         item_repo if item_repo.is_empty() => repo.clone(),
         item_repo => item_repo,

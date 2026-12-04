@@ -74,6 +74,11 @@ const OWN_PULL_REQUEST_OUTPUTS: &[&str] = &[
     MISSING_DATA,
 ];
 
+/// What a run may ask for when the bounds admit its item's repository only
+/// by `item_sources`: a pull request, which goes to the output repository,
+/// and the outputs that write nothing to the forge.
+const ITEM_SOURCE_OUTPUTS: &[&str] = &[CREATE_PULL_REQUEST, NOOP, "missing_tool", MISSING_DATA];
+
 /// The one comment a fix run admitted by `own_author` may make, to
 /// dispute a review finding. Check holds it to the pull request the push
 /// goes to, and agentic-job publish posts it only once that push is made.
@@ -194,7 +199,7 @@ pub struct Args {
     pub output_repo: Option<String>,
     /// The repository the run's item (its issue and status comment) is
     /// in, where that is not the output repository; it must be within
-    /// `repos`, as `--repo` must
+    /// `repos`, as `--repo` must, or the bounds' `item_sources`
     #[arg(long, value_name = "REPO", allow_hyphen_values = true)]
     pub item_repo: Option<String>,
     /// The repository could not be confirmed public: refused unless every
@@ -479,23 +484,33 @@ impl Admit for Bounds {
         }
         // Its issue's text joins the task and its status comment is posted
         // with the apply credential: a repository the bounds let runs work
-        // on, not any one a caller names.
-        if let Some(item_repo) = item_repo
-            && (!self.forge().is_repo(item_repo)
-                || dotted(item_repo)
-                || !admits_repo(&self.repos, item_repo, read).unwrap_or_else(|error| {
-                    errors.push(error.to_string());
-                    false
-                }))
-        {
-            errors.push(format!(
-                "item repo {item_repo:?} is not within the bounds ({})",
-                self.repos
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+        // on, or one `item_sources` admits for that alone, not any one a
+        // caller names.
+        let mut source_only = false;
+        if let Some(item_repo) = item_repo {
+            let named = self.forge().is_repo(item_repo) && !dotted(item_repo);
+            let mut problems = Vec::new();
+            let mut admits = |rules: &[RepoRule]| {
+                !rules.is_empty()
+                    && admits_repo(rules, item_repo, read).unwrap_or_else(|error| {
+                        problems.push(error.to_string());
+                        false
+                    })
+            };
+            let listed = named && admits(&self.repos);
+            source_only = named && !listed && admits(&self.item_sources);
+            if !listed && !source_only {
+                errors.extend(problems);
+                errors.push(format!(
+                    "item repo {item_repo:?} is not within the bounds ({})",
+                    self.repos
+                        .iter()
+                        .chain(&self.item_sources)
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
         }
         // A private repository's content is only as private as where the
         // run leaves it: outputs applied in, or a status comment on, another
@@ -562,6 +577,30 @@ impl Admit for Bounds {
         }
         if types.is_empty() {
             errors.push("outputs lists no output type".to_owned());
+        }
+        // Comments and threads go to the item's repository: one admitted
+        // only as a source gets the status comment and nothing else, and
+        // the pull request goes to the checkout `repos` admitted.
+        if source_only {
+            if !output_repo.is_some_and(|output_repo| output_repo.eq_ignore_ascii_case(repo)) {
+                errors.push(format!(
+                    "a run whose item repo the bounds' item_sources admit applies to {repo:?}, \
+                     the repository it works on, not to {}",
+                    output_repo.map_or_else(|| "an unnamed one".to_owned(), |o| format!("{o:?}"))
+                ));
+            }
+            errors.extend(
+                types
+                    .iter()
+                    .filter(|output| !ITEM_SOURCE_OUTPUTS.contains(output))
+                    .map(|output| {
+                        format!(
+                            "output type {output:?} is not for item repo {:?}, which the bounds' \
+                             item_sources admit only as the run's issue source",
+                            item_repo.unwrap_or_default()
+                        )
+                    }),
+            );
         }
         // The operator's rule that the bot may always work on a pull
         // request it opened (#3162): a push to one by the login the bounds
@@ -1663,6 +1702,168 @@ missing_data = { max = 3 }
                 .compile_with(&request, &mut |_| Ok(live.clone()))
                 .is_err()
         );
+    }
+
+    /// An issues-off fork's item staged in a non-fork the bounds admit
+    /// only by `item_sources` metadata: the run checks out and proposes to
+    /// the fork, and asks for nothing that writes to the source.
+    #[test]
+    fn item_sources_admit_only_the_issue_source() {
+        use serde_json::json;
+
+        const FORK: &str = "example-org/fork";
+        const TRACKER: &str = "example-org/tracker";
+        const OUTPUTS: &str = "create_pull_request,noop,missing_tool,missing_data";
+        let fork_rule = r#"{org = "example-org", forks = true, properties = { origin = "fork" }, topics = ["midstream"]}"#;
+        let source_rule = r#"{org = "example-org", forks = false, topics = ["issue-source"]}"#;
+        let with = |item_sources: &str| {
+            let bounds: Bounds = toml::from_str(&BOUNDS.replace(
+                r#"repos = ["example-org/*", "example-project/*", "example-bot/*", "example-forge/*"]"#,
+                &format!("repos = [{fork_rule}]\nitem_sources = [{item_sources}]"),
+            ))
+            .unwrap();
+            bounds.validate().map(|()| bounds)
+        };
+        let live = |repo: &str| {
+            let (fork, topics) = match repo {
+                FORK => (true, json!(["midstream"])),
+                TRACKER => (false, json!(["issue-source"])),
+                _ => (false, json!([])),
+            };
+            json!({"full_name": repo, "owner": {"login": "example-org", "type": "Organization"},
+                "fork": fork, "archived": false, "parent": {"full_name": "upstream/fork"},
+                "topics": topics})
+        };
+        let read = |path: &str| -> Result<serde_json::Value> {
+            Ok(match path.strip_suffix("/properties/values") {
+                Some(_) => json!([{"property_name": "origin", "value": "fork"}]),
+                None => live(path.strip_prefix("repos/").unwrap()),
+            })
+        };
+        let ok = Request {
+            repo: FORK,
+            clone_url: "https://github.com/example-org/fork",
+            output_repo: Some(FORK),
+            item_repo: Some(TRACKER),
+            outputs: OUTPUTS,
+            max_outputs: "max",
+            ..request()
+        };
+        let sourced = with(source_rule).unwrap();
+        let policy = sourced.compile_with(&ok, &mut { read }).unwrap();
+        let pull = policy.safe_outputs.create_pull_request.as_ref().unwrap();
+        assert!(pull.draft && !pull.ready_when_complete);
+        assert_eq!(policy.repo, FORK);
+        assert!(!policy.safe_outputs.others.contains_key("add_comment"));
+
+        let unrelated = "example-org/unrelated";
+        for (name, bounds, request, want) in [
+            (
+                "no item_sources keeps the refusal",
+                with("").unwrap(),
+                ok,
+                "item repo \"example-org/tracker\" is not within the bounds",
+            ),
+            (
+                "an unrelated source",
+                sourced.clone(),
+                Request {
+                    item_repo: Some(unrelated),
+                    ..ok
+                },
+                "item repo \"example-org/unrelated\" is not within the bounds",
+            ),
+            (
+                "a source of another organization",
+                sourced.clone(),
+                Request {
+                    item_repo: Some("other-org/tracker"),
+                    ..ok
+                },
+                "item repo \"other-org/tracker\" is not within the bounds",
+            ),
+            (
+                "the source as the checkout",
+                sourced.clone(),
+                Request {
+                    repo: TRACKER,
+                    clone_url: "https://github.com/example-org/tracker",
+                    output_repo: Some(TRACKER),
+                    ..ok
+                },
+                "repo \"example-org/tracker\" is not within the bounds",
+            ),
+            (
+                "the source as the pull request's target",
+                sourced.clone(),
+                Request {
+                    output_repo: Some(TRACKER),
+                    ..ok
+                },
+                "applies to \"example-org/fork\"",
+            ),
+            (
+                "an unnamed output repository",
+                sourced.clone(),
+                Request {
+                    output_repo: None,
+                    ..ok
+                },
+                "not to an unnamed one",
+            ),
+            (
+                "a comment to the source",
+                sourced.clone(),
+                Request {
+                    outputs: "create_pull_request,add_comment",
+                    ..ok
+                },
+                "output type \"add_comment\" is not for item repo \"example-org/tracker\"",
+            ),
+            (
+                "every output",
+                sourced.clone(),
+                Request {
+                    outputs: "all",
+                    ..ok
+                },
+                "output type \"add_comment\" is not for item repo",
+            ),
+            (
+                "an unadmitted target",
+                sourced.clone(),
+                Request {
+                    repo: unrelated,
+                    clone_url: "https://github.com/example-org/unrelated",
+                    output_repo: Some(unrelated),
+                    ..ok
+                },
+                "repo \"example-org/unrelated\" is not within the bounds",
+            ),
+        ] {
+            let errors = bounds.compile_with(&request, &mut { read }).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains(want)),
+                "{name}: {errors:?}"
+            );
+        }
+        // A source the checkout's own `repos` admits keeps every output.
+        let policy = sourced
+            .compile_with(
+                &Request {
+                    item_repo: Some(FORK),
+                    outputs: "create_pull_request,add_comment",
+                    ..ok
+                },
+                &mut { read },
+            )
+            .unwrap();
+        assert!(policy.safe_outputs.others.contains_key("add_comment"));
+        // A name pattern would take items from any repository created
+        // under a matching name.
+        let error = with(r#""example-org/*""#).unwrap_err().to_string();
+        assert!(error.contains("item_sources requires exact"), "{error}");
+        with(r#""example-org/tracker""#).unwrap();
     }
 
     #[test]

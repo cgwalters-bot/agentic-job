@@ -46,6 +46,14 @@ pub struct Bounds<Trigger = toml::Table> {
     pub allow_http: Vec<String>,
     /// Globs of OWNER/NAME or opt-in live organization rules.
     pub repos: Vec<RepoRule>,
+    /// Exact OWNER/NAMEs or organization rules for a run's item
+    /// (`--item-repo`) outside `repos`: an issue staged for a target whose
+    /// own issues are off. Empty by default. Such a source is never a
+    /// checkout or a pull request's target, and a run with one asks only
+    /// for outputs that write nothing there, so its issue's text reaches
+    /// the agent and the status comment is all it gets.
+    #[serde(default)]
+    pub item_sources: Vec<RepoRule>,
     /// Globs of base branches.
     pub bases: Vec<String>,
     /// The most outputs a run may hand back in all.
@@ -588,16 +596,20 @@ impl<Trigger> Bounds<Trigger> {
             outputs.contains_key(output)
         })?;
         check_comment_on_duplicate(outputs.get("create_issue"), &self.native_handlers)?;
-        // Never a name pattern: a glob would exempt any repository someone
-        // creates or transfers under a matching name.
-        for rule in &self.unprotected_files.repos {
-            match rule {
-                RepoRule::Pattern(repo) => ensure!(
-                    forge.is_repo(repo) && !dotted(repo),
-                    "unprotected_files.repos requires exact repository names or organization \
-                     rules: {repo:?}"
-                ),
-                RepoRule::Organization(rule) => rule.validate(forge, &self.hosts)?,
+        // Never a name pattern: a glob would exempt, or take items from,
+        // any repository someone creates or transfers under a matching name.
+        for (key, rules) in [
+            ("unprotected_files.repos", &self.unprotected_files.repos),
+            ("item_sources", &self.item_sources),
+        ] {
+            for rule in rules {
+                match rule {
+                    RepoRule::Pattern(repo) => ensure!(
+                        forge.is_repo(repo) && !dotted(repo),
+                        "{key} requires exact repository names or organization rules: {repo:?}"
+                    ),
+                    RepoRule::Organization(rule) => rule.validate(forge, &self.hosts)?,
+                }
             }
         }
         validate_dot_folders(

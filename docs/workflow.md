@@ -1975,6 +1975,13 @@ refuses an `item-repo` that is not public or not within the bounds'
 `repos`, since its issue text reaches the agent and the status comment
 is posted with the apply credential, and refuses it with `event`, `review`,
 `review-item` or `push-item`, whose items are the target's or the caller's.
+Bounds may also admit an item repository by `item_sources`, exact names or
+organization rules as in `repos` and empty by default, for an issue staged
+outside the target, such as a tracker for a fork with issues off. That
+admits it as the issue source alone: never as the checkout or a pull
+request's target, and only for a run that applies to its checkout and asks
+for nothing but `create_pull_request`, `noop`, `missing_tool` and
+`missing_data`, so the status comment is all that goes there.
 Cross-repository writes still require an apply token with access to that
 repository; no permissions or action pins are broadened.
 

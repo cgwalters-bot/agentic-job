@@ -345,6 +345,105 @@ fn analysis_comments_use_the_callers_destination_without_a_checkout() {
     }
 }
 
+/// An issues-off fork's run whose item is staged in a repository the
+/// bounds admit only by `item_sources`: refused without that key, and with
+/// it a hand-back may not comment there, which leaves the status comment.
+#[test]
+fn an_item_source_admits_no_hand_back_writes_to_it() {
+    const TRACKER: &str = "example-org/tracker";
+    let dir = tempfile::tempdir().unwrap();
+    let bounds = dir.path().join("bounds.toml");
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let policy_path = dir.path().join("policy.json");
+    for (sources, code) in [("", 1), ("item_sources = ['example-org/tracker']\n", 0)] {
+        std::fs::write(
+            &bounds,
+            format!(
+                "hosts = ['github.com']\nrepos = ['example-org/fork']\n{sources}\
+                 bases = ['main']\nmax_outputs = 2\nmax_patch_bytes = 65536\nmax_patch_files = 10\n\
+                 [github.outputs]\ncreate_pull_request = {{ max = 1 }}\nadd_comment = {{ max = 1 }}\n\
+                 noop = {{ max = 1 }}\n"
+            ),
+        )
+        .unwrap();
+        let made = Command::new(BIN)
+            .args(["policy", "--allow"])
+            .arg(&bounds)
+            .args([
+                "--repo",
+                "example-org/fork",
+                "--output-repo",
+                "example-org/fork",
+            ])
+            .args(["--clone-url", "https://github.com/example-org/fork"])
+            .args(["--base", "main", "--kind", "branch", "--item-repo", TRACKER])
+            .args([
+                "--outputs",
+                "create_pull_request,noop",
+                "--max-outputs",
+                "2",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&made.stderr);
+        assert_eq!(made.status.code(), Some(code), "{sources}: {stderr}");
+        if code != 0 {
+            assert!(made.stdout.is_empty());
+            assert!(stderr.contains("item repo \"example-org/tracker\" is not within"));
+            continue;
+        }
+        let policy: Value = serde_json::from_slice(&made.stdout).unwrap();
+        assert!(
+            policy["safe_outputs"].get("add_comment").is_none(),
+            "{policy}"
+        );
+        std::fs::write(&policy_path, &made.stdout).unwrap();
+    }
+    for (item, code) in [
+        (
+            serde_json::json!({"type": "noop", "message": "No change"}),
+            0,
+        ),
+        (
+            serde_json::json!({"type": "add_comment", "body": "Done.", "repo": TRACKER, "item_number": 33}),
+            1,
+        ),
+    ] {
+        std::fs::write(
+            out.join("outputs.jsonl"),
+            serde_json::to_vec(&item).unwrap(),
+        )
+        .unwrap();
+        let collected = dir.path().join("collected.json");
+        std::fs::write(
+            &collected,
+            serde_json::to_vec(&serde_json::json!({"items": [item], "errors": []})).unwrap(),
+        )
+        .unwrap();
+        let result = Command::new(BIN)
+            .arg("check")
+            .arg("--policy")
+            .arg(&policy_path)
+            .arg("--outputs")
+            .arg(&out)
+            .arg("--collected")
+            .arg(&collected)
+            .arg("--report")
+            .arg(dir.path().join("report.json"))
+            .args(["--comment-repo", TRACKER, "--comment-target", "33"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(code), "{item}: {stderr}");
+        assert_eq!(
+            code != 0,
+            stderr.contains("\"add_comment\", which the policy does not allow"),
+            "{stderr}"
+        );
+    }
+}
+
 /// Port of the legacy corpus's count ceilings, through the real collector.
 /// Per-type limits and the total limit must both survive policy serialization.
 #[test]

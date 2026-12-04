@@ -165,7 +165,7 @@ All three files are TOML.
 | Secure-host configuration | the secure-host action's `config` input; `agentic-job config --host` | `[host]`, `[egress]` and `[setup]` of the runner configuration, nothing else ([secure-host](secure-host.md)) |
 
 The bounds file has these top-level keys: `hosts`, `allow_http`, `repos`,
-`bases`, `private`, `max_outputs`, `max_patch_bytes`, `max_patch_files`,
+`item_sources`, `bases`, `private`, `max_outputs`, `max_patch_bytes`, `max_patch_files`,
 `protected`, `commit_author`, `native_handlers` and `dedupe`, the tables
 `[unprotected_files]` and
 [`[provenance]`](safe-outputs.md#provenance-footer), and exactly one forge section: `[github]`, `[gitlab]`

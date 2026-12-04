@@ -262,7 +262,7 @@ on:
           The repository `comment-target` and `issue` are numbers of, OWNER/NAME, when that is not
           the output repository (one with issues turned off): comments and the status comment go
           there, a pull request or a new issue still to the output repository. It must be public and
-          within the bounds' `repos`. Empty for the output repository; not with `event`, `review-item` or `push-item`
+          within the bounds' `repos`, or their `item_sources`, which admit it for the status comment alone. Empty for the output repository; not with `event`, `review-item` or `push-item`
         type: string
         default: ""
       apply-environment:
