@@ -125,10 +125,11 @@ class RepositoryLinksTest(unittest.TestCase):
 
     def test_quickstart_forge_choices(self):
         page = (ROOT / "site/dist/docs/quickstart/index.html").read_text()
-        headings = re.findall(r'<h2 id="(github|gitlab|forgejo)">', page)
-        self.assertEqual(headings, ["github", "gitlab", "forgejo"])
-        for forge in headings:
-            self.assertIn(f'<td><a href="#{forge}">', page)
+        headings = re.findall(r'<h2 id="([^"]+)">', page)
+        self.assertEqual(headings[:3], ["github", "gitlab", "forgejo"])
+        self.assertNotIn('id="check-a-local-hand-back"', page)
+        contributing = (ROOT / "site/dist/docs/contributing/index.html").read_text()
+        self.assertIn('id="check-a-local-hand-back"', contributing)
 
     def test_legacy_inference_bookmarks(self):
         docs = ROOT / "site/dist/docs"

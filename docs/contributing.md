@@ -79,6 +79,20 @@ forge write (comments, pushes, API mutations) goes through
 pull request and the log of the failing required check before changing
 anything; a task that says "measure from a real CI log" means fetch one.
 
+### Check a local hand-back
+
+From the root of your agentic-job checkout on Linux, build the CLI and run
+the [local example](examples/local.sh) without inference or forge credentials:
+
+```sh
+cargo build --locked -p agentic-job --bin agentic-job
+PATH="$PWD/target/debug:$PATH" sh docs/examples/local.sh
+```
+
+Expect exit 0 and an accepted `noop` in the JSON report at the path the
+script prints. You can delete its temporary directory afterward. This checks
+output admission, not host isolation or publication.
+
 ## Code conventions
 
 - New logic goes in Rust. CI's `javascript` job lets JavaScript outside

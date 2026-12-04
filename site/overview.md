@@ -34,9 +34,9 @@ the agent receives only a token for its own run.
 
 ## Try it
 
-Use the [Quickstart](../docs/quickstart.md) to check a local hand-back, then
-try a scripted agent on GitHub, a fixed issue note on GitLab, or a scripted
-trial on Forgejo. Only GitHub has a supported model-backed workflow here.
+Use the [Quickstart](../docs/quickstart.md) to run a model-backed agent on
+your GitHub repository, try a fixed issue note on GitLab, or check a
+scripted patch on Forgejo.
 
 ## Documentation
 

@@ -187,8 +187,9 @@ Validation is not proof a test ran, and missing evidence does not block a draft.
 Use the [scripted Forgejo trial](quickstart.md#forgejo) with a dispatch repository
 distinct from both the public target and publisher's fork. Do not put a
 publishing token on any runner available to the dispatch repository: the
-automatic job token already has write access to that repository. To publish,
-use an [authorized integration](#forgejo-trial-publisher) instead.
+automatic job token already has write access to that repository even with
+`permissions: {}`. The trial uses no remote actions; do not add any. To
+publish, use an [authorized integration](#forgejo-trial-publisher) instead.
 
 ### Scripted Forgejo trial
 
@@ -196,7 +197,7 @@ use an [authorized integration](#forgejo-trial-publisher) instead.
 | --- | --- |
 | `TRIAL_SCRIPTED` | `true`; accepts only `implement` on the default branch. |
 | `TRIAL_RUNNER` | JSON labels for a trusted, isolated runner with the [trial job image prerequisites](#forgejo-trial-job-image). |
-| `TRIAL_FORGEJO_URL` | Forgejo instance URL. |
+| `TRIAL_FORGEJO_URL` | Forgejo instance URL for [anonymous clones](#forgejo-trial-bounds). |
 | `AGENT_BOUNDS` | Absolute path to the [runner-owned bounds file](#forgejo-trial-bounds), not writable by jobs. The runner may also [pin its digest](#bounds-the-runner-pins). |
 | `TRIAL_PUBLISH_AUDIENCE` | Optional: the audience of the bot's [authorized integration](#forgejo-trial-publisher). Unset, the trial ends at check. |
 | `TRIAL_PUBLISHER` | With `TRIAL_PUBLISH_AUDIENCE`: JSON labels for the [publisher's own runner](#forgejo-trial-publisher). |
@@ -243,6 +244,12 @@ push_repo = "bot/target"
 [forgejo.outputs]
 create_pull_request = { max = 1 }
 ```
+
+Use HTTPS for clones unless the runner can only reach a Forgejo HTTP service
+on a trusted internal network. In that case set `TRIAL_FORGEJO_URL` to the
+service URL and put its host and port (no scheme) in both `hosts` and
+`allow_http` in the bounds. Anyone on that network path can alter the clone.
+This does not change the [publisher's URL](#forgejo-trial-publisher).
 
 #### Forgejo trial job image
 

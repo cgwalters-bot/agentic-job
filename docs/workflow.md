@@ -1176,7 +1176,7 @@ second-user workaround ([inference.md](inference.md#a-provider-api-key)).
 Opencode also needs
 its `model`, which has no default.
 
-For the task-only dispatch, use [Connect a real agent](quickstart.md#connect-a-real-agent)
+For a first hosted run, use the [GitHub Quickstart](quickstart.md#github)
 instead of copying the custom caller above. The broker must implement the
 [registration and lifecycle API](inference.md#what-a-broker-provides).
 

@@ -178,7 +178,9 @@ Move the tag and digest together in a reviewed change. This follows
 ## Bounds
 
 Save this as `.gitlab/agentic-job/bounds.toml`, changing the host and
-project to yours. Bounds are the caller's ceiling, never producer input.
+project to yours. If the project's default branch is not `main`, replace
+`main` in `bases` with that branch: the pipeline passes `CI_DEFAULT_BRANCH`
+to policy. Bounds are the caller's ceiling, never producer input.
 `[gitlab]` selects GitLab rather than `[github]`. `push_repo` names a bot's
 fork of the target project, outside the target's own group; apply verifies
 that relationship before pushing a merge request. This comment-only
@@ -206,6 +208,10 @@ add_comment = { max = 1 }
 Save this as `.gitlab-ci.yml`. Replace `SOURCE_OWNER/SOURCE_REPO` in the
 download URL with the same repository used for verification. For an existing
 pipeline, merge these stages and rules deliberately.
+
+Use fresh isolated Linux x86-64 runners tagged `agentic-job-producer` and
+`agentic-job-trusted`, with a POSIX shell, Git, curl, jq and sha256sum. The
+example needs publicly trusted HTTPS to the GitLab API.
 
 Every trusted job fetches its own bounds and builds its own policy
 outside the artifact workspace. Only check accepts the producer's
@@ -302,6 +308,10 @@ patch next to the report in the GitLab job artifact, without copying it
 from the producer's workspace after check.
 
 ## Publisher secrets and lifecycle
+
+For the comment-only pipeline above, give a dedicated bot an `api` token
+with only enough project access to comment. Set `GITLAB_TOKEN` as a masked,
+protected variable scoped only to `agentic-job-apply`.
 
 With GitLab Premium, protect the publisher environment as well as the branch.
 Never put the token in YAML, arguments, artifacts or logs; leave shell
