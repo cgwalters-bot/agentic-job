@@ -4098,7 +4098,9 @@ fn a_run_whose_token_the_proxy_forgot_mid_run_does_not_succeed() {
     ];
     for (case, script, want, result) in cases {
         let proxy = Proxy::start();
-        proxy.admit_unproven().restart_after_polls(1);
+        proxy
+            .admit_unproven()
+            .fail_endings([Fault::Status(401, "forgotten")]);
         let job = Job::new(case);
         job.own_repository();
         if let Some(script) = &script {
@@ -4181,6 +4183,94 @@ fn a_run_whose_token_the_proxy_forgot_mid_run_does_not_succeed() {
             "{verdict:#}"
         );
     }
+}
+
+#[test]
+fn request_count_recovers_after_a_poll_refusal() {
+    let proxy = Proxy::start();
+    proxy.admit_unproven().fail_polls([None, Some(401)]);
+    let job = Job::new("count-recovery");
+    job.own_repository();
+    job.allow(json!({"noop": {"max": 1}}));
+    job.script(&json!([
+        canary(), {"sleep": 16},
+        {"write": {"title": "Hand back", "path": "{home}/out/safe-outputs.jsonl",
+            "content": "{\"type\":\"noop\",\"message\":\"done\"}\n"}},
+        {"say": "Done."}
+    ]));
+    let got = job.own_run(&own_config(&plain(&proxy)));
+    assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
+    assert_request_count_polls(&proxy, 3);
+    assert_eq!(proxy.run_states(), ["finished"]);
+}
+
+fn assert_request_count_polls(proxy: &Proxy, minimum: usize) {
+    let seen = proxy.seen();
+    let before_end = seen.iter().take_while(|r| *r != "DELETE /v1/runs/self");
+    assert!(
+        before_end.filter(|r| *r == "GET /v1/runs/self").count() >= minimum,
+        "{seen:?}"
+    );
+}
+
+fn assert_request_count_loss(case: &str, proxy: &Proxy, kind: &str) {
+    let job = Job::new(case);
+    job.own_repository();
+    job.script(&json!([canary(), {"sleep": 120}]));
+    let got = job.own_run(&own_config(&plain(proxy)));
+    assert_eq!(got.code, Some(EXIT_LIMIT), "{}", got.all());
+    assert_request_count_polls(proxy, 7); // A count, then six consecutive misses.
+    let harness = job.json("out/work/harness/harness.json");
+    assert_eq!(harness["result"], "budget", "{harness:#}");
+    assert!(
+        harness["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("model request count is unavailable")),
+        "{harness:#}"
+    );
+    let summary = job.json("out/run/summary.json");
+    let kinds: Vec<_> = summary["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, [kind], "{summary:#}");
+    if kind == "inference_unreachable" {
+        assert_eq!(summary["provider_error"], "unreachable", "{summary:#}");
+    }
+}
+
+#[test]
+fn request_count_loss_after_a_poll_refusal_is_unreachable() {
+    let proxy = Proxy::start();
+    proxy.admit_unproven().fail_polls(
+        [None, Some(401)]
+            .into_iter()
+            .chain(std::iter::repeat_n(Some(503), 24)),
+    );
+    assert_request_count_loss("poll-refusals", &proxy, "inference_unreachable");
+    assert_eq!(proxy.run_states(), ["finished"]);
+}
+
+#[test]
+fn request_count_loss_with_teardown_refusal_is_unreachable() {
+    let proxy = Proxy::start();
+    proxy
+        .admit_unproven()
+        .fail_polls([None].into_iter().chain(std::iter::repeat_n(Some(503), 24)))
+        .fail_endings([Fault::Status(401, "forgotten")]);
+    assert_request_count_loss("end-refusal", &proxy, "inference_unreachable");
+}
+
+#[test]
+fn request_count_loss_without_refusal_is_budget() {
+    let proxy = Proxy::start();
+    proxy
+        .admit_unproven()
+        .fail_polls([None].into_iter().chain(std::iter::repeat_n(Some(503), 24)));
+    assert_request_count_loss("no-refusal", &proxy, "budget");
+    assert_eq!(proxy.run_states(), ["finished"]);
 }
 
 /// A cap on model requests binds only if the proxy counts them. A proxy

@@ -325,7 +325,7 @@ assert all(p.api_base.endswith("/mistral/v1") and not p.api_key_env_var for p in
         String::from_utf8_lossy(&effective.stderr)
     );
     let target = work.join("result.txt");
-    let (count, requests_count) = tokio::sync::watch::channel(Some(0));
+    let (count, requests_count) = tokio::sync::watch::channel(Some(0).into());
     let server = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let mut requests = Vec::new();
@@ -376,7 +376,7 @@ assert all(p.api_base.endswith("/mistral/v1") and not p.api_key_env_var for p in
             if handback && requests.len() == 1 {
                 // Cancel a live model request, then accept the harness's
                 // hand-back prompt through the same ACP session.
-                count.send_replace(Some(91));
+                count.send_replace(Some(91).into());
                 std::thread::sleep(Duration::from_secs(2));
                 requests.push(body);
                 continue;

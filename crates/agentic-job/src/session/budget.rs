@@ -179,16 +179,53 @@ pub const TURN_LABELS: [&str; 5] = [
 pub enum Stop {
     Timeout,
     NoRequests,
+    CountLost(CountLoss),
     /// With what was used up, as the run's result says it.
     Budget(String),
+}
+
+/// Why a trustworthy count is unavailable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CountLoss {
+    #[default]
+    Unavailable,
+    /// The outage included a refusal of the run's token.
+    Refused,
+}
+
+/// The last trustworthy count, or the cause published when it goes stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestCount {
+    Known(u64),
+    Lost(CountLoss),
+}
+
+impl Default for RequestCount {
+    fn default() -> Self {
+        Self::Lost(CountLoss::Unavailable)
+    }
+}
+
+impl From<Option<u64>> for RequestCount {
+    fn from(count: Option<u64>) -> Self {
+        count.map_or_else(Self::default, Self::Known)
+    }
+}
+
+impl RequestCount {
+    fn known(self) -> Option<u64> {
+        match self {
+            Self::Known(n) => Some(n),
+            Self::Lost(_) => None,
+        }
+    }
 }
 
 /// What a run has used so far.
 #[derive(Debug, Clone, Default)]
 pub struct Usage {
     pub elapsed: Duration,
-    /// None when nothing counts them.
-    pub requests: Option<u64>,
+    pub requests: RequestCount,
     pub tasks: usize,
     pub worker_tasks: usize,
     pub repeats: Repeats,
@@ -275,15 +312,19 @@ impl Budget {
     /// How much of each limit is used, for those that have a share: the
     /// model requests if something counts them, then the time.
     fn shares(&self, u: &Usage) -> Vec<Share> {
-        let requests = self.limits.max_requests.zip(u.requests).map(|(max, n)| {
-            let used = format!("{n} of {max} model requests");
-            Share {
-                percent: n.saturating_mul(100) / max.max(1),
-                hand_back: n.saturating_add(HAND_BACK_REQUESTS.min(max / 4)) >= max,
-                stop: Stop::Budget(format!("used {used}")),
-                used,
-            }
-        });
+        let requests = self
+            .limits
+            .max_requests
+            .zip(u.requests.known())
+            .map(|(max, n)| {
+                let used = format!("{n} of {max} model requests");
+                Share {
+                    percent: n.saturating_mul(100) / max.max(1),
+                    hand_back: n.saturating_add(HAND_BACK_REQUESTS.min(max / 4)) >= max,
+                    stop: Stop::Budget(format!("used {used}")),
+                    used,
+                }
+            });
         let timeout = self.timeout();
         let percent = (u.elapsed.as_millis() * 100 / timeout.as_millis().max(1)) as u64;
         let time = Share {
@@ -300,10 +341,10 @@ impl Budget {
     pub fn check(&mut self, u: &Usage) -> Option<Signal> {
         // A missing count must not turn an explicitly requested spending
         // bound into an uncapped run. The producer tolerates short outages.
-        if self.limits.max_requests.is_some() && u.requests.is_none() {
-            return Some(Signal::Stop(Stop::Budget(
-                "model request count is unavailable".to_owned(),
-            )));
+        if self.limits.max_requests.is_some()
+            && let RequestCount::Lost(cause) = u.requests
+        {
+            return Some(Signal::Stop(Stop::CountLost(cause)));
         }
         let shares = self.shares(u);
         // The most used one; the time, if they are level.
@@ -629,7 +670,7 @@ mod tests {
     fn usage(secs: u64, requests: Option<u64>, tasks: usize) -> Usage {
         Usage {
             elapsed: Duration::from_secs(secs),
-            requests,
+            requests: requests.into(),
             tasks,
             worker_tasks: 0,
             repeats: Repeats::default(),
@@ -720,10 +761,7 @@ mod tests {
             Case {
                 name: "a request cap fails closed when accounting is unavailable",
                 limits: limits(Some(100), None),
-                steps: vec![(
-                    usage(10, None, 0),
-                    "stop: Budget(\"model request count is unavailable\")",
-                )],
+                steps: vec![(usage(10, None, 0), "stop: CountLost(Unavailable)")],
             },
             Case {
                 name: "without a request cap accounting is optional",

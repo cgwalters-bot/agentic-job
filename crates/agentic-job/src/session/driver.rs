@@ -95,9 +95,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::agents::AgentSpec;
 use super::bridge::{Bridge, FromClient};
 use super::budget::{
-    self as budget, Budget, LABEL_COMPACTION, LABEL_HAND_BACK, LABEL_PROVIDER_ERROR,
-    LABEL_RATE_LIMITED, LABEL_REMINDER, LABEL_STALLED, Limits, Signal, Stop, Timed, Usage,
-    hand_back_text,
+    self as budget, Budget, CountLoss, LABEL_COMPACTION, LABEL_HAND_BACK, LABEL_PROVIDER_ERROR,
+    LABEL_RATE_LIMITED, LABEL_REMINDER, LABEL_STALLED, Limits, RequestCount, Signal, Stop, Timed,
+    Usage, hand_back_text,
 };
 use super::clients::Clients;
 use super::digest::{self, Dir};
@@ -258,6 +258,9 @@ pub struct RunResult {
     pub command: Vec<String>,
     pub result: Outcome,
     pub stop_reason: Option<String>,
+    /// If lost accounting stopped the session, carry its cause to run teardown.
+    #[serde(skip)]
+    pub(crate) count_loss: Option<CountLoss>,
     pub message: Option<String>,
     pub started_at: String,
     pub finished_at: String,
@@ -319,6 +322,7 @@ impl RunResult {
             command: Vec::new(),
             result: Outcome::Failure,
             stop_reason: None,
+            count_loss: None,
             message: Some(digest::cut(&format!("internal error: {error:#}"))),
             started_at: rfc3339(started),
             finished_at: rfc3339(finished),
@@ -435,11 +439,9 @@ pub struct Options {
     pub limits: Limits,
     /// The run's count of model requests, kept current by whoever serves
     /// the inference (ACP doesn't report them, and it has subagents'
-    /// too); `None` means accounting is unavailable and stops a session
-    /// with a request cap. Initialize it with a known count for capped runs.
-    /// `Limits::max_requests`
-    /// needs one: a cap with nothing to count is refused.
-    pub requests: Option<watch::Receiver<Option<u64>>>,
+    /// too). Lost accounting stops a session with a request cap. Initialize
+    /// it with a known count for capped runs.
+    pub requests: Option<watch::Receiver<RequestCount>>,
     /// Opt-in observation of the run's own upstream model responses.
     pub rate_limit: Option<watch::Receiver<Option<provider::LongRateLimit>>>,
     pub launch: Launch,
@@ -476,7 +478,7 @@ pub struct Options {
 async fn watch_budget(
     limits: Limits,
     timed: Vec<Timed>,
-    requests: Option<watch::Receiver<Option<u64>>>,
+    requests: Option<watch::Receiver<RequestCount>>,
     tap: Arc<Tap>,
     stop: watch::Sender<Option<Stop>>,
     nudges: mpsc::UnboundedSender<Nudge>,
@@ -492,7 +494,9 @@ async fn watch_budget(
         let (tasks, worker_tasks) = tap.task_counts(&worker_subagents);
         let usage = Usage {
             elapsed: started.elapsed(),
-            requests: requests.as_ref().and_then(|count| *count.borrow()),
+            requests: requests
+                .as_ref()
+                .map_or_else(RequestCount::default, |count| *count.borrow()),
             tasks,
             worker_tasks,
             repeats: tap.repeats(),
@@ -500,7 +504,7 @@ async fn watch_budget(
         if first_request_deadline
             .get()
             .is_some_and(|deadline| tokio::time::Instant::now() >= *deadline)
-            && usage.requests == Some(0)
+            && usage.requests == RequestCount::Known(0)
         {
             return set_stop(&stop, Stop::NoRequests);
         }
@@ -748,6 +752,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
     let Ended {
         mut outcome,
         mut stop_reason,
+        count_loss,
         mut message,
         handed_back,
         reminded,
@@ -783,6 +788,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         command: argv,
         result: outcome,
         stop_reason,
+        count_loss: count_loss.filter(|_| outcome == Outcome::Budget),
         message: message.map(|m| digest::cut(&m)),
         started_at: rfc3339(started),
         finished_at: rfc3339(finished),
@@ -987,6 +993,7 @@ fn meta(value: Value) -> Map<String, Value> {
 struct Ended {
     outcome: Outcome,
     stop_reason: Option<String>,
+    count_loss: Option<CountLoss>,
     message: Option<String>,
     handed_back: bool,
     /// The agent answered its turn with an error, or said the provider
@@ -1004,6 +1011,7 @@ impl Ended {
         Ended {
             outcome: Outcome::Failure,
             stop_reason: None,
+            count_loss: None,
             message: Some(message),
             handed_back: false,
             errored: false,
@@ -1077,6 +1085,7 @@ impl Ended {
         Ended {
             outcome: Outcome::Success,
             stop_reason: None,
+            count_loss: None,
             message: Some(message),
             handed_back: false,
             errored: false,
@@ -1096,6 +1105,10 @@ impl Ended {
         Ended {
             outcome,
             stop_reason: None,
+            count_loss: match why {
+                Stop::CountLost(cause) => Some(*cause),
+                _ => None,
+            },
             message: Some(format!("{msg}; {how}")),
             handed_back,
             errored: false,
@@ -1173,6 +1186,10 @@ fn stopped(why: &Stop) -> (Outcome, String) {
             "the agent made no model request within the first five minutes".to_owned(),
         ),
         Stop::Budget(m) => (Outcome::Budget, m.clone()),
+        Stop::CountLost(_) => (
+            Outcome::Budget,
+            "model request count is unavailable".to_owned(),
+        ),
     }
 }
 
@@ -2489,6 +2506,7 @@ fn prompt_result(r: Result<PromptResponse, agent_client_protocol::Error>, tap: &
             let ended = Ended {
                 outcome,
                 stop_reason: reason,
+                count_loss: None,
                 message,
                 handed_back: false,
                 errored: false,

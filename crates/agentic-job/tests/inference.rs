@@ -743,7 +743,8 @@ fn the_request_count_follows_the_proxy() {
     let proxy = Proxy::start();
     let run = Arc::new(register(&proxy, oidc_mode()).unwrap());
     let (count, counter) = run.count(Duration::from_millis(20)).unwrap();
-    let wait_for = |want: Option<u64>| {
+    use agentic_job::session::budget::{CountLoss, RequestCount};
+    let wait_for = |want: RequestCount| {
         let deadline = Instant::now() + Duration::from_secs(10);
         while *count.borrow() != want {
             assert!(
@@ -754,14 +755,23 @@ fn the_request_count_follows_the_proxy() {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    wait_for(Some(0));
+    wait_for(RequestCount::Known(0));
     proxy.serve_requests(2);
-    wait_for(Some(2));
+    wait_for(RequestCount::Known(2));
     proxy.serve_requests(40);
-    wait_for(Some(42));
+    wait_for(RequestCount::Known(42));
+    // A valid count clears refusal evidence before a later outage.
+    // Keep returning 503 long enough to observe the loss before recovery.
+    proxy.fail_polls(
+        [Some(401), None]
+            .into_iter()
+            .chain(std::iter::repeat_n(Some(503), 50)),
+    );
+    wait_for(RequestCount::Lost(CountLoss::Unavailable));
+    wait_for(RequestCount::Known(42));
     // A proxy that forgot the run must not leave a trusted count forever.
     proxy.restart();
-    wait_for(None);
+    wait_for(RequestCount::Lost(CountLoss::Refused));
     drop(counter);
     std::thread::sleep(Duration::from_millis(100));
     let polls = proxy.seen().len();
@@ -840,14 +850,14 @@ fn a_run_without_a_readable_count() {
     assert_eq!(run.counted_at_registration(), None);
     let (count, _counter) = run.count(Duration::from_millis(10)).unwrap();
     std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(*count.borrow(), None);
+    assert_eq!(*count.borrow(), None.into());
 
     let proxy = Proxy::start();
     let run = Arc::new(register(&proxy, oidc_mode()).unwrap());
     assert_eq!(run.counted_at_registration(), Some(0));
     // The channel has the count from the start, before the first poll.
     let (count, _counter) = run.count(Duration::from_secs(3600)).unwrap();
-    assert_eq!(*count.borrow(), Some(0));
+    assert_eq!(*count.borrow(), Some(0).into());
 }
 
 /// Told to stop, a registration that is being retried gives up: it does
@@ -1086,7 +1096,7 @@ fn a_fronted_run_is_capped_counted_and_closed() {
     let (count, _counter) = run.count(Duration::from_millis(10)).unwrap();
     let wait_for = |want: u64| {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while *count.borrow() != Some(want) {
+        while *count.borrow() != Some(want).into() {
             assert!(
                 Instant::now() < deadline,
                 "the count stayed {:?}",

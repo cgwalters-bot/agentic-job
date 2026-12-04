@@ -2251,6 +2251,7 @@ mod tests {
             command: Vec::new(),
             result,
             stop_reason: None,
+            count_loss: None,
             message: message.map(str::to_owned),
             started_at: String::new(),
             finished_at: String::new(),

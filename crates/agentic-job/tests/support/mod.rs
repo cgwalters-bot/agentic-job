@@ -105,15 +105,14 @@ struct State {
     no_run_api: bool,
     /// Faults for the next `DELETE`s.
     end_faults: VecDeque<Fault>,
+    /// Status overrides for successive usage GETs; `None` answers normally.
+    poll_failures: VecDeque<Option<u16>>,
     /// A proxy that will not let go of a run.
     keeps_runs_active: bool,
     run_secs: Option<u64>,
     /// A proxy whose usage records are of a schema the client does not
     /// know.
     odd_records: bool,
-    /// How many more `GET`s of a run's record the proxy answers before
-    /// it forgets every run, as when it restarts mid-run.
-    polls_before_restart: Option<u32>,
 }
 
 /// The proxy, listening on a port of the loopback address.
@@ -247,6 +246,9 @@ impl State {
     /// `GET` and `DELETE /v1/runs/self`.
     fn own(&mut self, request: &Request) -> (u16, String) {
         let ending = request.method == "DELETE";
+        if !ending && let Some(Some(status)) = self.poll_failures.pop_front() {
+            return (status, "usage unavailable\n".into());
+        }
         let keep = self.keeps_runs_active;
         let Some(run) = request
             .bearer()
@@ -257,14 +259,7 @@ impl State {
         if ending && !keep {
             run.state = "finished";
         }
-        let answer = (200, Self::record(run).to_string());
-        if !ending && let Some(left) = &mut self.polls_before_restart {
-            *left = left.saturating_sub(1);
-            if *left == 0 {
-                self.runs.clear();
-            }
-        }
-        answer
+        (200, Self::record(run).to_string())
     }
 
     /// A model request on one of the broker's routes: answered with a
@@ -385,6 +380,11 @@ impl Proxy {
         self
     }
 
+    pub fn fail_polls(&self, statuses: impl IntoIterator<Item = Option<u16>>) -> &Self {
+        self.state().poll_failures.extend(statuses);
+        self
+    }
+
     pub fn odd_records(&self) -> &Self {
         self.state().odd_records = true;
         self
@@ -398,14 +398,6 @@ impl Proxy {
     /// Forgets every run, as the broker does when it restarts.
     pub fn restart(&self) {
         self.state().runs.clear();
-    }
-
-    /// Restarts after answering N `GET`s of a run's record: from then on
-    /// the run's token gets 401, its model requests and its ending
-    /// included.
-    pub fn restart_after_polls(&self, n: u32) -> &Self {
-        self.state().polls_before_restart = Some(n);
-        self
     }
 
     /// Counts N more model requests for every active run.

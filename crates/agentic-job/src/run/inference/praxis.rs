@@ -108,6 +108,13 @@ impl Record {
     }
 }
 
+/// One poll of the run's usage.
+pub(super) enum Polled {
+    Record(Record),
+    Unavailable,
+    Refused,
+}
+
 pub(super) enum Registration<'a> {
     GithubOidc {
         audience: &'a str,
@@ -241,13 +248,20 @@ impl Broker {
         )
     }
 
-    /// Poll the run API once. An unavailable or unreadable record is not a count.
-    pub(super) fn usage(&self, token: &Token) -> Option<Record> {
-        let answer = self.own(Method::Get, token).ok()?;
+    /// Poll the run API once. An unavailable or unreadable record is not a
+    /// count. A token refusal (HTTP 401) may clear on a later poll.
+    pub(super) fn usage(&self, token: &Token) -> Polled {
+        let Ok(answer) = self.own(Method::Get, token) else {
+            return Polled::Unavailable;
+        };
+        if answer.status == 401 {
+            return Polled::Refused;
+        }
         (answer.status == 200)
             .then(|| answer.json())
             .flatten()
             .and_then(Record::parse)
+            .map_or(Polled::Unavailable, Polled::Record)
     }
 
     pub(super) fn end(&self, token: &Token, retry: Retry) -> Result<Ended> {

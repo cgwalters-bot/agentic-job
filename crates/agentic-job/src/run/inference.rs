@@ -22,8 +22,7 @@ mod praxis;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -34,8 +33,10 @@ use super::api_key::{self, ApiKey, Local, Upstream};
 use super::mcp;
 use crate::config::{self, Provider, Register};
 use crate::sandbox::network;
+use crate::session::budget::{CountLoss, RequestCount};
 
 // The public report and the local proxy retain the legacy usage format.
+use praxis::Polled;
 pub use praxis::{RECORD_SCHEMA, Record};
 
 /// The variables GitHub gives a job with `id-token: write`: all the
@@ -992,48 +993,70 @@ impl Run {
     /// The run's usage so far, or `None` when the proxy has none to give
     /// right now: the count is advisory, so nothing here is an error.
     pub fn usage(&self) -> Option<Record> {
+        match self.poll() {
+            Polled::Record(record) => Some(record),
+            Polled::Unavailable | Polled::Refused => None,
+        }
+    }
+
+    /// As [`Self::usage`], distinguishing refusals from other misses.
+    fn poll(&self) -> Polled {
         if !self.has_run_api() {
-            return None;
+            return Polled::Unavailable;
         }
         if let Some(local) = self.local.as_ref().filter(|_| !self.fronted()) {
-            return Record::parse(local.record(RECORD_SCHEMA));
+            return Record::parse(local.record(RECORD_SCHEMA))
+                .map_or(Polled::Unavailable, Polled::Record);
         }
-        self.broker.as_ref()?.usage(&self.token)
+        match &self.broker {
+            Some(broker) => broker.usage(&self.token),
+            None => Polled::Unavailable,
+        }
     }
 
     pub(super) fn watch_requests(
         self: &Arc<Self>,
-    ) -> Option<(watch::Receiver<Option<u64>>, Counter)> {
+    ) -> Option<(watch::Receiver<RequestCount>, Counter)> {
         self.count(COUNT_INTERVAL)
     }
 
     /// Keeps a channel at the number of model requests the proxy has
     /// answered for the run, subagents' included: what the session's cap
     /// on them reads, since ACP reports none. A count that cannot be
-    /// fetched leaves the last one for five polls, then publishes `None`
-    /// so a configured request cap stops the session. No cap, no stop.
+    /// fetched leaves the last one for five polls, then publishes the loss
+    /// and whether the outage included a token refusal. A configured
+    /// request cap stops the session on that loss. No cap, no stop.
     /// Under `inference.front` it is the higher of the broker's count and
     /// the one of the proxy this process serves: neither alone can be
     /// trusted to see every request.
     pub fn count(
         self: &Arc<Self>,
         every: Duration,
-    ) -> Option<(watch::Receiver<Option<u64>>, Counter)> {
+    ) -> Option<(watch::Receiver<RequestCount>, Counter)> {
         if !self.has_run_api() {
             return None;
         }
-        let (count, requests) = watch::channel(self.counted_at_registration());
+        let (count, requests) = watch::channel(self.counted_at_registration().into());
         let (stop, stopped) = mpsc::channel::<()>();
         let run = Arc::clone(self);
         // A thread, not a task: the request blocks.
         std::thread::spawn(move || {
             let mut missed = 0u32;
+            let mut cause = CountLoss::Unavailable;
             loop {
-                let counted = run.usage().and_then(|record| record.model_requests());
+                let counted = match run.poll() {
+                    Polled::Record(record) => record.model_requests(),
+                    Polled::Unavailable => None,
+                    Polled::Refused => {
+                        cause = CountLoss::Refused;
+                        None
+                    }
+                };
                 match counted.map(|n| n.max(run.local.as_ref().map_or(0, Local::requests))) {
                     Some(n) => {
-                        count.send_replace(Some(n));
+                        count.send_replace(RequestCount::Known(n));
                         missed = 0;
+                        cause = CountLoss::Unavailable;
                     }
                     None => missed = missed.saturating_add(1),
                 }
@@ -1044,7 +1067,7 @@ impl Run {
                         "warning: the inference proxy has given no count of this run's model \
                          requests {missed} times in a row: a request-capped session must stop"
                     );
-                    count.send_replace(None);
+                    count.send_replace(RequestCount::Lost(cause));
                 }
                 if !matches!(
                     stopped.recv_timeout(every),

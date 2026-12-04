@@ -616,14 +616,17 @@ impl Run {
 
 /// Keeps the count in FILE current for the session, as `run` does from
 /// the inference proxy's.
-async fn count_requests(file: PathBuf, count: watch::Sender<Option<u64>>) {
+async fn count_requests(
+    file: PathBuf,
+    count: watch::Sender<agentic_job::session::budget::RequestCount>,
+) {
     loop {
         let read = std::fs::read_to_string(&file)
             .ok()
             .and_then(|text| text.trim().parse().ok());
         // The fake agent creates the file after startup; until then the
         // registered count remains zero, as during a short broker outage.
-        if read.is_some() && count.send(read).is_err() {
+        if read.is_some() && count.send(read.into()).is_err() {
             return;
         }
         tokio::time::sleep(REQUESTS_POLL).await;
@@ -664,7 +667,7 @@ fn run(mode: &[&str], setup: Setup) -> Run {
     }
     let log = Captured::default();
     // As in run's registration, accounting starts at a known count.
-    let (count, requests) = watch::channel((!setup.unavailable_count).then_some(0));
+    let (count, requests) = watch::channel((!setup.unavailable_count).then_some(0).into());
     let (rate_tx, rate_rx) = watch::channel(None);
     let rate_responses = setup.rate_responses.map(|responses| {
         responses

@@ -1381,12 +1381,26 @@ impl Plan {
             .then(|| session.result.stopped_by_provider())
             .flatten()
             .or_else(|| token_lost.clone());
+        // A request cap that stopped on lost accounting, not spending, is an
+        // inference interruption if the proxy refused the token during that
+        // outage or at teardown.
+        let count_lost = session
+            .result
+            .count_loss
+            .filter(|cause| settled.forgotten || *cause == session::budget::CountLoss::Refused)
+            .map(|_| RunResult {
+                message: Some(COUNT_LOST.to_owned()),
+                provider_error: Some(session::provider::Class::Unreachable),
+                handed_back: false,
+                ..session.result.as_ref().clone()
+            });
         // Its message becomes the outcome's `stopped_early`, and with it
         // the pull request's body and the patch, which are not redacted
         // but refused when they hold a secret: it may quote an error that
         // names the gateway.
         let mut harness = stopped_short
             .clone()
+            .or_else(|| count_lost.clone())
             .unwrap_or_else(|| session.result.as_ref().clone());
         harness.message = harness.message.map(|message| {
             session
@@ -1463,10 +1477,11 @@ impl Plan {
         // so that the summary says why it failed, or how its provider
         // stopped it. Redacted below with the rest: the error may quote
         // what the agent wrote.
-        let rewritten = match (&stopped_short, &token_failed) {
-            (Some(result), _) | (None, Some(result)) => Some(result),
-            (None, None) => session.internal_error.then_some(session.result.as_ref()),
-        };
+        let rewritten = stopped_short
+            .as_ref()
+            .or(token_failed.as_ref())
+            .or(count_lost.as_ref())
+            .or_else(|| session.internal_error.then_some(session.result.as_ref()));
         if let Some(result) = rewritten {
             let path = transcript.join(session::RESULT_FILE);
             std::fs::write(&path, serde_json::to_string_pretty(result)? + "\n")
@@ -1695,6 +1710,11 @@ impl Settled {
 /// an agent that ends its turn on that leaves an empty result (#2058).
 const TOKEN_LOST: &str = "inference token revoked mid-run (broker restart?): the inference \
                           proxy no longer knew this run's token when it was ended";
+
+/// A refusal during a count outage or at teardown makes a count-loss stop
+/// retryable, without implying that one refused poll was permanent.
+const COUNT_LOST: &str = "model request count was lost and the inference proxy refused this run's \
+                          token (HTTP 401; did it restart?)";
 
 /// What a run the timeout stopped says when it hands back nothing: a
 /// review then has no verdict, and its caller must see a failure (#2149).
