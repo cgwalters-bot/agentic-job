@@ -1,6 +1,9 @@
 //! `agentic-job policy` as a caller runs it: the exit states, and what
 //! reaches standard output.
 
+#[path = "support/probe.rs"]
+mod probe;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -495,12 +498,11 @@ fn job_writable_bounds_under_protected_ancestors() {
         command.args(["--ro-bind", "/", "/", "--proc", "/proc"]);
         command
     };
-    match sandbox().args(["--", "/usr/bin/true"]).output() {
-        Ok(probe) if probe.status.success() => {}
-        probe => {
-            eprintln!("skipping private mount namespace test: {probe:?}");
-            return;
-        }
+    if !probe::available(
+        sandbox().args(["--", "/usr/bin/true"]),
+        "need bubblewrap (bwrap) and permission to create a private mount namespace",
+    ) {
+        return;
     }
 
     let temp = tempfile::tempdir().unwrap();
@@ -529,6 +531,7 @@ fn job_writable_bounds_under_protected_ancestors() {
             assert!(stderr.contains("is writable by this uid"), "{stderr}");
         }
     }
+    eprintln!("executed guarded bounds mount assertions");
 }
 
 #[test]

@@ -15,6 +15,8 @@
 // which here are most of the file.
 #![allow(clippy::unwrap_used)]
 
+#[path = "support/probe.rs"]
+mod probe;
 mod support;
 
 use std::ffi::OsStr;
@@ -388,12 +390,11 @@ fn config_write_access_check_refuses_eperm() {
         ]);
         command
     };
-    match trace().arg("/usr/bin/true").output() {
-        Ok(probe) if probe.status.success() => {}
-        probe => {
-            eprintln!("skipping syscall injection test: {probe:?}");
-            return;
-        }
+    if !probe::available(
+        trace().arg("/usr/bin/true"),
+        "need strace with faccessat2 fault injection and permission to trace a child process",
+    ) {
+        return;
     }
 
     let temp = tempfile::tempdir().unwrap();
@@ -432,6 +433,7 @@ fn config_write_access_check_refuses_eperm() {
             .contains("checking configuration write access"),
         "{refused:?}"
     );
+    eprintln!("executed configuration write-access fault assertions");
 }
 
 /// A configuration for a run whose agent is this user: the fake agent
