@@ -1,24 +1,33 @@
-# Why there is no workflow compiler
+# Hand-written workflows, not a compiler
 
 > This text is LLM generated.
 
-GitHub callers write YAML and call a [reusable workflow](workflow.md) by
-reviewed commit. A caller cannot insert steps into the called jobs, but it
-still chooses the runner and provides inputs. In particular, `packages` and
-`npm` are trusted setup inputs, not values to forward from untrusted dispatch
-data.
+Workflows that call agentic-job are written by hand. Nothing generates them,
+and no workflow compiler or generator is a supported way to write them. A
+caller writes ordinary CI YAML that calls the [reusable workflow](workflow.md)
+pinned to a reviewed commit.
 
-## What a compiler can enforce
+## What the reusable workflow fixes
 
-A compiler can control the entire generated workflow and reject edits to the
-generated file. A reusable workflow controls only its own jobs. Check the YAML
-around the call with [`agentic-job workflows check`](workflows-check.md), and
-use [workflow ingress](workflow-ingress.md) to check changes before merging.
+A caller that calls `agentic-job.yml` whole cannot add steps to its jobs, so
+the agent job's steps and the split between proposing, checking and applying a
+change stay as reviewed. A caller that
+[writes its own agent job](workflow.md#the-pieces-and-an-agent-job-of-your-own)
+owns those steps and that split. Either way the caller chooses the runner and
+the inputs it is [trusted with](requirements.md#actors-and-trust).
 
-## The options that were not chosen
+## What stands in for compiler guarantees
 
-The [workflow-compiler prototype](https://github.com/cgwalters-forge/workflow-compiler)
-and a [gh-aw host-user fork](https://github.com/cgwalters-forge/gh-aw) explored
-generating GitHub Actions YAML. They are not supported authoring paths.
-See the [gh-aw comparison](background-ghaw.md) for the difference between
-compiled workflows and the reusable workflow used here.
+A compiler can own a whole generated workflow and reject hand edits to it. Here
+the YAML around the call is yours, and these checks cover it:
+
+- [`agentic-job workflows check`](workflows-check.md) requires each job not [exempted](workflows-check.md#exemptions) to
+  follow one of the [supported layouts](workflows-check.md#choose-a-job-layout)
+  and checks action pins and expressions in executable fields.
+- A [required caller check](workflows-check.md#installing-a-caller-check), run
+  from a trusted revision as [workflow ingress](workflow-ingress.md) describes,
+  keeps a pull request from changing the rules that vet it.
+
+These checks catch known unsafe patterns; they do not replace review of
+workflow changes. The [gh-aw comparison](background-ghaw.md) explains how
+compiled gh-aw workflows differ.

@@ -29,7 +29,7 @@ or its wider set of outputs and triggers fit your project. Read agentic-job's
 | Agents and sessions | Native drivers for each engine. Durable sessions are experimental. [Engines][gh-engines] | One ACP client drives every supported agent. You can join a session interactively, but nothing you send authorizes a write. [Harness](harness.md), [interactive sessions](interactive.md) |
 | Forges | GitHub. GitHub Enterprise Server compatibility is not an end-to-end support commitment. GitLab and Forgejo execution was not verified. [Enterprise][gh-enterprise] | The full workflow runs on GitHub. GitLab and Forgejo publish a subset of the outputs with native publishers. GitLab cannot run agent inference yet, and its guide is not verified live. [Forge matrix](safe-outputs.md#neutral-profile), [GitLab](gitlab.md) |
 | Private repositories | Documented as supported with explicit authentication; runtime repository lists allow only public targets by default. Not verified live. [Private repositories][gh-private] | Refused: only public targets are supported. [Private repositories](private-repositories.md) |
-| Authoring | Markdown with YAML frontmatter, compiled to a `.lock.yml` workflow. [Compilation][gh-compile], [imports][gh-imports] | Ordinary CI YAML that calls a pinned reusable workflow, with a task and TOML bounds. [Why no compiler](compiler.md), [workflow checker](workflows-check.md) |
+| Authoring | Markdown with YAML frontmatter, compiled to a `.lock.yml` workflow. [Compilation][gh-compile], [imports][gh-imports] | Ordinary CI YAML that calls a pinned reusable workflow, with a task and TOML bounds. [Hand-written workflows](compiler.md), [workflow checker](workflows-check.md) |
 | Catalogue | A gallery of example workflows. [Gallery][gh-gallery] | No catalogue, only example callers. [Dispatch](dispatch.md) |
 | Cost | CI minutes plus inference, cost estimates and caps on turns. [Cost management][gh-cost] | CI minutes plus inference, the inference broker to operate, and extra jobs for check and apply. A budget watcher and offline audit report usage. [Audit](workflow.md#auditing-downloaded-artifacts) |
 
@@ -44,8 +44,7 @@ These are proposals, not plans that gh-aw has announced:
 
 - **A host-user runtime** for workloads that need rootless Podman or KVM,
   with the same egress and credential boundaries. Compare it with gh-aw's
-  [runtime contracts][gh-runtime] first; the earlier fork is
-  [not production work](compiler.md#the-options-that-were-not-chosen).
+  [runtime contracts][gh-runtime] first.
 - **An ACP engine adapter**, as an alternative to a driver for each
   [engine][gh-engines].
 - **Deterministic output checks and publishers that work on any forge**,
