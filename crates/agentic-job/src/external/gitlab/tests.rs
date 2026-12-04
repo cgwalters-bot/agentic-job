@@ -242,7 +242,12 @@ fn http_transport_reads_the_v4_api_with_the_read_token() {
             }
         }
     });
-    let mut api = api(&server, "read-only-fixture".into(), record.deadline);
+    let mut api = api(
+        &server,
+        "read-only-fixture".into(),
+        record.deadline,
+        ureq::tls::RootCerts::WebPki,
+    );
     let fetched = fetch(&mut api, &record).unwrap();
     assert_eq!(fetched.receipt.agent_job_id, AGENT_JOB_ID);
     assert_eq!(fetched.archive, bytes);

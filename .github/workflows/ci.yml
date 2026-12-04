@@ -470,8 +470,17 @@ jobs:
           --publish 127.0.0.1:8929:8929 --shm-size 256m
           --env GITLAB_ROOT_PASSWORD --env GITLAB_OMNIBUS_CONFIG
           gitlab/gitlab-ce@sha256:6db4caefb0597c966065f4c3307b60aa00d13559bbe9b0c3b17bc32f0d239ab1
+      # The caller fetch test's shell runner, registered on the throwaway
+      # GitLab alone; v18.5.0 matches the image's minor release.
+      - working-directory: ${{ runner.temp }}
+        run: |
+          curl -fL --retry 3 https://gitlab-runner-downloads.s3.amazonaws.com/v18.5.0/binaries/gitlab-runner-linux-amd64 -o gitlab-runner
+          echo '4f84c2995cff1aaff89ce8639426bf1219cb3770d9360ce8783e9b5fde628762  gitlab-runner' | sha256sum -c -
+          chmod +x gitlab-runner
       - run: cargo build --locked -p safe-outputs --bin safe-outputs
       - run: cargo test --locked --test gitlab -- --ignored --nocapture
+        env:
+          AGENTIC_JOB_TEST_GITLAB_RUNNER: ${{ runner.temp }}/gitlab-runner
       # Memory reads 0B once the container has stopped.
       - name: GitLab state and memory
         if: ${{ always() }}

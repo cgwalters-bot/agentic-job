@@ -236,6 +236,7 @@ fn actions_http_transport_fetches_raw_by_id() {
         deadline: record.deadline,
         storage: STORAGE.into(),
         accept: GITHUB_ACCEPT,
+        roots: ureq::tls::RootCerts::WebPki,
     };
     let fetched = fetch(&mut api, &record).unwrap();
     assert_eq!(fetched.receipt.raw.id, 11);
@@ -822,6 +823,7 @@ fn storage_redirect_is_followed_once_without_the_credential() {
         deadline: record.deadline,
         storage,
         accept: GITHUB_ACCEPT,
+        roots: ureq::tls::RootCerts::WebPki,
     };
     for (name, refused) in [
         ("ok", None),

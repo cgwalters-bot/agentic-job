@@ -786,6 +786,7 @@ struct Api {
     /// fixture's loopback address.
     storage: String,
     accept: &'static str,
+    roots: ureq::tls::RootCerts,
 }
 
 const GITHUB_ACCEPT: &str = "application/vnd.github+json";
@@ -804,6 +805,11 @@ impl Api {
             .timeout_global(Some(remaining.min(Duration::from_secs(15))))
             .max_redirects(0)
             .http_status_as_error(false)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(self.roots.clone())
+                    .build(),
+            )
             .build();
         let agent = ureq::Agent::new_with_config(config);
         let mut request = agent
@@ -888,6 +894,7 @@ pub fn run(args: &Args) -> Result<Exit> {
         deadline: record.deadline,
         storage: STORAGE.to_owned(),
         accept: GITHUB_ACCEPT,
+        roots: ureq::tls::RootCerts::WebPki,
     };
     run_with(args, &record, &mut api)
 }

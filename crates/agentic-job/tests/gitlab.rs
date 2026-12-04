@@ -1,5 +1,6 @@
-//! Real GitLab API and fork push coverage. CI's `gitlab` job supplies a fresh
-//! container; ordinary cargo test skips this test. No gitlab.com access.
+//! Real GitLab API, fork push and caller fetch coverage. CI's `gitlab` job
+//! supplies a fresh container and a pinned gitlab-runner; ordinary cargo
+//! test skips these tests. No gitlab.com access.
 #![allow(clippy::unwrap_used)]
 
 use std::io::Write;
@@ -26,6 +27,8 @@ const RUN_URL: &str = "https://ci.example/runs/1";
 /// `api` includes git-over-HTTP read/write as well as note/MR writes.
 /// `write_repository` alone cannot publish notes or merge requests.
 const SCOPES: &[&str] = &["api"];
+/// The caller fetch reads pipelines, jobs and the archive, and writes nothing.
+const READ_SCOPES: &[&str] = &["read_api"];
 
 struct GitLab {
     server: String,
@@ -47,6 +50,17 @@ impl GitLab {
                 .header("authorization", &format!("Bearer {token}"))
                 .header("content-type", "application/json")
                 .send(body.to_string().as_bytes()),
+            ("PUT", Some(body)) => self
+                .http
+                .put(&url)
+                .header("authorization", &format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .send(body.to_string().as_bytes()),
+            ("DELETE", None) => self
+                .http
+                .delete(&url)
+                .header("authorization", &format!("Bearer {token}"))
+                .call(),
             _ => panic!("unsupported fixture request"),
         };
         // Never print API bodies or transport errors: they could echo a token.
@@ -57,7 +71,12 @@ impl GitLab {
             "{method} {path}: {}",
             response.status()
         );
-        serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap()
+        let body = response.body_mut().read_to_string().unwrap();
+        // A deletion answers 204 with no body.
+        if body.is_empty() {
+            return Value::Null;
+        }
+        serde_json::from_str(&body).unwrap()
     }
 
     fn get(&self, token: &str, path: &str) -> Value {
@@ -67,12 +86,30 @@ impl GitLab {
     fn post(&self, token: &str, path: &str, body: Value) -> Value {
         self.call(token, "POST", path, Some(&body))
     }
+
+    fn put(&self, token: &str, path: &str, body: Value) -> Value {
+        self.call(token, "PUT", path, Some(&body))
+    }
+
+    fn delete(&self, token: &str, path: &str) {
+        self.call(token, "DELETE", path, None);
+    }
 }
 
-fn bootstrap() -> (GitLab, String, String) {
+/// The disposable instance's credentials, made once for every test.
+struct Tokens {
+    /// root's `api` token.
+    admin: String,
+    /// fixture-bot's `api` token: apply's publisher.
+    bot: String,
+    /// root's `read_api` token: the caller fetch's `GITLAB_READ_TOKEN`.
+    reader: String,
+}
+
+static TOKENS: std::sync::OnceLock<Tokens> = std::sync::OnceLock::new();
+
+fn bootstrap() -> (GitLab, &'static Tokens) {
     let server = std::env::var("AGENTIC_JOB_TEST_GITLAB").expect("set AGENTIC_JOB_TEST_GITLAB");
-    let container = std::env::var("AGENTIC_JOB_TEST_GITLAB_CONTAINER")
-        .expect("set AGENTIC_JOB_TEST_GITLAB_CONTAINER");
     let forge = GitLab {
         server,
         http: ureq::Agent::config_builder()
@@ -82,6 +119,13 @@ fn bootstrap() -> (GitLab, String, String) {
             .build()
             .into(),
     };
+    let tokens = TOKENS.get_or_init(|| seed(&forge));
+    (forge, tokens)
+}
+
+fn seed(forge: &GitLab) -> Tokens {
+    let container = std::env::var("AGENTIC_JOB_TEST_GITLAB_CONTAINER")
+        .expect("set AGENTIC_JOB_TEST_GITLAB_CONTAINER");
     // The port is published unchanged, so the server URL also reaches nginx
     // from inside the container.
     let readiness = format!("{}/-/readiness?all=1", forge.server.trim_end_matches('/'));
@@ -146,8 +190,9 @@ bot = User.new(username: 'fixture-bot', name: 'Fixture Bot', email: 'bot@example
 bot.skip_confirmation!
 bot.assign_personal_namespace(Organizations::Organization.default_organization)
 bot.save!
-tokens = [User.find_by_username!('root'), bot].map do |user|
-  token = user.personal_access_tokens.create!(name: 'apply-fixture', scopes: {scopes}, expires_at: Date.today + 1)
+root = User.find_by_username!('root')
+tokens = [[root, {scopes}], [bot, {scopes}], [root, {read}]].map do |user, scopes|
+  token = user.personal_access_tokens.create!(name: 'apply-fixture', scopes: scopes, expires_at: Date.today + 1)
   raw = SecureRandom.hex(24)
   token.set_token(raw)
   token.save!
@@ -155,7 +200,8 @@ tokens = [User.find_by_username!('root'), bot].map do |user|
 end
 puts JSON.generate(tokens)
 "#,
-        scopes = serde_json::to_string(SCOPES).unwrap()
+        scopes = serde_json::to_string(SCOPES).unwrap(),
+        read = serde_json::to_string(READ_SCOPES).unwrap()
     );
     let mut child = Command::new("docker")
         .args(["exec", "-i", &container, "gitlab-rails", "runner", "-"])
@@ -175,9 +221,9 @@ puts JSON.generate(tokens)
         output.status.success(),
         "GitLab Rails bootstrap failed (output withheld to protect fixture tokens)"
     );
-    let tokens: Vec<String> =
+    let [admin, bot, reader]: [String; 3] =
         serde_json::from_slice(&output.stdout).expect("Rails must return tokens as JSON");
-    (forge, tokens[0].clone(), tokens[1].clone())
+    Tokens { admin, bot, reader }
 }
 
 fn policy(forge: &GitLab, dir: &Path, name: &str, outputs: &str) -> PathBuf {
@@ -273,6 +319,16 @@ fn apply(
 }
 
 fn wait_for(forge: &GitLab, token: &str, path: &str, ready: impl Fn(&Value) -> bool) -> Value {
+    wait_within(forge, token, path, READY, ready)
+}
+
+fn wait_within(
+    forge: &GitLab,
+    token: &str,
+    path: &str,
+    bound: Duration,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
     let start = Instant::now();
     loop {
         let value = forge.get(token, path);
@@ -280,7 +336,7 @@ fn wait_for(forge: &GitLab, token: &str, path: &str, ready: impl Fn(&Value) -> b
             return value;
         }
         assert!(
-            start.elapsed() < READY,
+            start.elapsed() < bound,
             "GitLab fixture did not settle: {path}"
         );
         std::thread::sleep(Duration::from_secs(1));
@@ -477,7 +533,8 @@ fn assert_protected_refusal(output: &Output, token: &str) {
 #[test]
 #[ignore = "needs a GitLab CE container; CI's gitlab job runs it"]
 fn apply_publishes_to_gitlab() {
-    let (forge, admin, token) = bootstrap();
+    let (forge, tokens) = bootstrap();
+    let (admin, token) = (tokens.admin.clone(), tokens.bot.clone());
     let target = forge.post(&admin, "/projects", json!({"name": "target", "visibility": "public", "initialize_with_readme": true, "default_branch": "main"}));
     let id = target["id"].as_u64().unwrap();
     let project = format!("/projects/{id}");
@@ -813,4 +870,389 @@ fn apply_publishes_to_gitlab() {
             "opened"
         );
     }
+}
+
+/// The tag of the runner the caller test registers: it takes only the
+/// jobs of that test's projects.
+const RUNNER_TAG: &str = "agentic-job-fixture";
+/// The runner's pickup and three shell jobs.
+const PIPELINE: Duration = Duration::from_secs(300);
+const CALLER: &str = "root/caller";
+const PRODUCER: &str = "root/producer";
+const TERMINAL: &[&str] = &["success", "failed", "canceled", "skipped"];
+/// The deterministic producer's patch, on the commit its job substitutes.
+const PRODUCER_PATCH: &str = "From 2222222222222222222222222222222222222222 Mon Sep 17 00:00:00 2001\n\
+     X-GH-AW-Base-Commit: BASE_COMMIT\n\
+     From: agent <agent@localhost>\n\
+     Date: Tue, 6 Oct 2026 21:02:35 -0400\n\
+     Subject: [PATCH] Change things\n\
+     \n\
+     ---\n \
+     src/x | 1 +\n\
+     \n\
+     diff --git a/src/x b/src/x\nnew file mode 100644\nindex 0000000..587be6b\n\
+     --- /dev/null\n+++ b/src/x\n@@ -0,0 +1 @@\n+x\n";
+
+/// A shell runner registered on the disposable instance alone, stopped
+/// with the test. Its configuration, builds and home are in the test's
+/// temporary directory, and its jobs get no variable of the test's
+/// environment but PATH.
+struct Runner(std::process::Child);
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn runner(forge: &GitLab, admin: &str, dir: &Path) -> Runner {
+    let binary = PathBuf::from(
+        std::env::var("AGENTIC_JOB_TEST_GITLAB_RUNNER")
+            .expect("set AGENTIC_JOB_TEST_GITLAB_RUNNER"),
+    );
+    let created = forge.post(
+        admin,
+        "/user/runners",
+        json!({"runner_type": "instance_type", "tag_list": [RUNNER_TAG], "run_untagged": false}),
+    );
+    let token = created["token"].as_str().unwrap();
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    // Shell jobs upload their artifacts with the runner's own binary.
+    let path = std::env::join_paths(std::iter::once(binary.parent().unwrap().to_owned()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    let command = |subcommand: &str| {
+        let mut command = Command::new(&binary);
+        command
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", &home)
+            .current_dir(dir)
+            .args([subcommand, "--config"])
+            .arg(dir.join("config.toml"));
+        command
+    };
+    let output = command("register")
+        .args([
+            "--non-interactive",
+            "--url",
+            &forge.server,
+            "--token",
+            token,
+            "--executor",
+            "shell",
+            "--name",
+            "fixture",
+        ])
+        .arg("--builds-dir")
+        .arg(dir.join("builds"))
+        .arg("--cache-dir")
+        .arg(dir.join("cache"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "gitlab-runner register: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).replace(token, "[REDACTED]")
+    );
+    let child = command("run")
+        .arg("--working-directory")
+        .arg(dir)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    Runner(child)
+}
+
+/// An HTTPS front on loopback for the plain-HTTP disposable instance, as a
+/// caller's record names an HTTPS server, and the path of its authority's
+/// certificate, the caller's `AGENTIC_JOB_GITLAB_CA_FILE`.
+fn tls_front(server: &str, dir: &Path) -> (String, PathBuf) {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use tokio_rustls::rustls::{ServerConnection, StreamOwned};
+
+    std::fs::create_dir(dir).unwrap();
+    let authority = secure_host::proxy::tls::Authority::load_or_create(dir).unwrap();
+    let config = authority.server_config("127.0.0.1").unwrap();
+    let upstream = server.strip_prefix("http://").unwrap().to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let front = format!("https://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let (config, upstream) = (config.clone(), upstream.clone());
+            std::thread::spawn(move || {
+                let mut client = StreamOwned::new(ServerConnection::new(config).unwrap(), client);
+                // One request a connection, without a body: fetch only reads.
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if !matches!(client.read(&mut byte), Ok(1)) {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let mut request: String = String::from_utf8_lossy(&head)
+                    .lines()
+                    .filter(|line| {
+                        !line.is_empty() && !line.to_ascii_lowercase().starts_with("connection:")
+                    })
+                    .map(|line| format!("{line}\r\n"))
+                    .collect();
+                request.push_str("Connection: close\r\n\r\n");
+                let mut response = Vec::new();
+                let Ok(mut backend) = TcpStream::connect(&upstream) else {
+                    return;
+                };
+                if backend
+                    .write_all(request.as_bytes())
+                    .and_then(|()| backend.read_to_end(&mut response))
+                    .is_ok()
+                {
+                    let _ = client.write_all(&response);
+                    client.conn.send_close_notify();
+                    let _ = client.flush();
+                }
+            });
+        }
+    });
+    (front, dir.join(secure_host::proxy::tls::CA_CERT))
+}
+
+/// A new project NAME of root's with CI and FILES on main, committed
+/// without a pipeline. Its maintainers may set pipeline variables, as the
+/// caller's dispatch credential must.
+fn project(forge: &GitLab, admin: &str, name: &str, ci: &Value, files: &[(&str, &str)]) -> u64 {
+    let created = forge.post(
+        admin,
+        "/projects",
+        json!({"name": name, "initialize_with_readme": true, "default_branch": "main"}),
+    );
+    let id = created["id"].as_u64().unwrap();
+    forge.put(
+        admin,
+        &format!("/projects/{id}"),
+        json!({"ci_pipeline_variables_minimum_override_role": "maintainer"}),
+    );
+    let ci = ci.to_string();
+    let actions: Vec<_> = std::iter::once((".gitlab-ci.yml", ci.as_str()))
+        .chain(files.iter().copied())
+        .map(|(path, content)| json!({"action": "create", "file_path": path, "content": content}))
+        .collect();
+    forge.post(
+        admin,
+        &format!("/projects/{id}/repository/commits"),
+        json!({"branch": "main", "commit_message": "Add fixture CI [ci skip]", "actions": actions}),
+    );
+    id
+}
+
+/// The documented caller path on a real pipeline: a deterministic producer
+/// job's archive, fetched by `external-fetch --forge gitlab` with a
+/// read-only token and checked under the receipt's policy; then refused
+/// once that archive is gone. No detection, release or publication.
+#[test]
+#[ignore = "needs a GitLab CE container and gitlab-runner; CI's gitlab job runs it"]
+fn caller_fetches_and_checks_a_producer_artifact() {
+    let (forge, tokens) = bootstrap();
+    let admin = tokens.admin.as_str();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    std::fs::create_dir(dir.join("runner")).unwrap();
+    let _runner = runner(&forge, admin, &dir.join("runner"));
+    let (front, ca) = tls_front(&forge.server, &dir.join("authority"));
+    let job = |script: &[&str], needs: &[&str]| json!({"tags": [RUNNER_TAG], "needs": needs, "script": script});
+    let caller = project(
+        &forge,
+        admin,
+        "caller",
+        &json!({"dispatch": job(&["true"], &[])}),
+        &[],
+    );
+    // The guide's deterministic producer: its branch and patch are named
+    // for its own pipeline, and its archive holds flat hand-back files.
+    let mut agent = job(
+        &[
+            r#"sed "s/BASE_COMMIT/$CI_COMMIT_SHA/" fixture.patch > "aw-agent-run-$CI_PIPELINE_ID.patch""#,
+            r#"printf '{"type":"create_pull_request","title":"Change","body":"Why.","branch":"agent-run-%s"}\n' "$CI_PIPELINE_ID" > outputs.jsonl"#,
+            r#"printf '{"repo":"%s","ref":"%s","commit":"%s"}\n' "$CI_PROJECT_PATH" "$CI_COMMIT_REF_NAME" "$CI_COMMIT_SHA" > base.json"#,
+        ],
+        &[],
+    );
+    agent["artifacts"] = json!({"paths": ["outputs.jsonl", "base.json", "aw-agent-run-*.patch"]});
+    let producer = project(
+        &forge,
+        admin,
+        "producer",
+        &json!({"agent": agent, "check": job(&["true"], &["agent"]), "detect": job(&["true"], &["check"])}),
+        &[("fixture.patch", PRODUCER_PATCH)],
+    );
+    let user = forge.get(admin, "/user")["id"].as_u64().unwrap();
+
+    // The caller pipeline's dispatch job, whose record the test writes.
+    let created = forge.post(
+        admin,
+        &format!("/projects/{caller}/pipeline"),
+        json!({"ref": "main"}),
+    );
+    let caller_pipeline = created["id"].as_u64().unwrap();
+    let jobs = wait_for(
+        &forge,
+        admin,
+        &format!("/projects/{caller}/pipelines/{caller_pipeline}/jobs"),
+        |jobs| !jobs.as_array().unwrap().is_empty(),
+    );
+    let dispatch = jobs[0]["id"].as_u64().unwrap();
+    // The producer runs no agentic-job; the pins are the record's alone.
+    let variables = json!({"AGENTIC_JOB_RELEASE": "v0.6.13", "AGENTIC_JOB_SHA256": "4".repeat(64)});
+    let dispatched_at = chrono::Utc::now();
+    let created = forge.post(
+        admin,
+        &format!("/projects/{producer}/pipeline"),
+        json!({"ref": "main", "variables": variables.as_object().unwrap().iter()
+            .map(|(key, value)| json!({"key": key, "value": value})).collect::<Vec<_>>()}),
+    );
+    let pipeline = created["id"].as_u64().unwrap();
+    let commit = created["sha"].as_str().unwrap().to_owned();
+    let path = format!("/projects/{producer}/pipelines/{pipeline}");
+    let done = wait_within(&forge, admin, &path, PIPELINE, |pipeline| {
+        TERMINAL.contains(&pipeline["status"].as_str().unwrap())
+    });
+    assert_eq!(done["status"], "success", "producer pipeline {pipeline}");
+    let record = json!({
+        "forge": "gitlab", "server": front,
+        "caller_project": CALLER, "caller_project_id": caller,
+        "caller_pipeline_id": caller_pipeline, "caller_job_id": dispatch,
+        "profile_commit": "1".repeat(40), "kind": "implement", "target_repository": PRODUCER,
+        "target_branch": "main", "base_commit": commit, "item": 1,
+        "project": PRODUCER, "project_id": producer, "reference": "main", "commit": commit,
+        "ci_config_path": "", "pipeline_id": pipeline, "user_id": user, "variables": variables,
+        "agentic_job": "5".repeat(40), "agent_job": "agent", "check_job": "check", "detect_job": "detect",
+        "dispatched_at": dispatched_at, "deadline": dispatched_at + chrono::Duration::minutes(30)
+    });
+    std::fs::write(dir.join("record.json"), record.to_string()).unwrap();
+
+    // A later job of the caller pipeline, on its own instance's HTTPS.
+    let in_caller = || {
+        let mut command = Command::new(BIN);
+        for name in PROXY_VARS {
+            command.env_remove(name);
+        }
+        command
+            .current_dir(dir)
+            .env_remove("GITHUB_REPOSITORY")
+            .env_remove("GITHUB_RUN_ID")
+            .env_remove("GITHUB_RUN_ATTEMPT")
+            .env_remove("GITLAB_TOKEN")
+            .env_remove("GITLAB_READ_TOKEN")
+            .env("CI_SERVER_URL", &front)
+            .env("CI_PROJECT_ID", caller.to_string())
+            .env("CI_PIPELINE_ID", caller_pipeline.to_string())
+            .env("AGENTIC_JOB_GITLAB_CA_FILE", &ca);
+        command
+    };
+    let fetch = |name: &str| {
+        in_caller()
+            .env("GITLAB_READ_TOKEN", &tokens.reader)
+            .args([
+                "external-fetch",
+                "--forge",
+                "gitlab",
+                "--record",
+                "record.json",
+            ])
+            .args(["--archive", &format!("{name}.zip"), "--outputs", name])
+            .args(["--receipt", &format!("{name}.json")])
+            .output()
+            .unwrap()
+    };
+    let output = fetch("raw");
+    assert_success("external-fetch", &output);
+    let receipt: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("raw.json")).unwrap()).unwrap();
+    let jobs = forge.get(admin, &format!("{path}/jobs"));
+    let agent = jobs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["name"] == "agent")
+        .unwrap();
+    let agent_id = agent["id"].as_u64().unwrap();
+    assert_eq!(receipt["agent_job_id"], agent_id);
+    assert_eq!(receipt["raw"]["size"], agent["artifacts_file"]["size"]);
+    let patch = format!("aw-agent-run-{pipeline}.patch");
+    let files: Vec<_> = receipt["files"].as_object().unwrap().keys().collect();
+    assert_eq!(files, [&patch, "base.json", "outputs.jsonl"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("raw").join(&patch)).unwrap(),
+        PRODUCER_PATCH.replace("BASE_COMMIT", &commit)
+    );
+
+    // Check what was fetched under the receipt's policy, as the guide's
+    // check job does.
+    let authority = front.strip_prefix("https://").unwrap();
+    std::fs::write(
+        dir.join("bounds.toml"),
+        format!(
+            "hosts = [\"{authority}\"]\nrepos = [\"{PRODUCER}\"]\nbases = [\"main\"]\n\
+             max_outputs = 1\nmax_patch_bytes = 65536\nmax_patch_files = 10\n\
+             [gitlab]\npush_repo = \"fixture-bot/producer\"\n\
+             [gitlab.outputs]\ncreate_pull_request = {{ max = 1 }}\n"
+        ),
+    )
+    .unwrap();
+    let output = in_caller()
+        .args(["policy", "--allow", "bounds.toml", "--repo", PRODUCER])
+        .args(["--clone-url", &format!("{front}/{PRODUCER}")])
+        .args(["--base", "main", "--kind", "branch"])
+        .args(["--outputs", "create_pull_request", "--max-outputs", "1"])
+        .args(["--external-receipt", "raw.json", "--output-repo", PRODUCER])
+        .output()
+        .unwrap();
+    assert_success("policy", &output);
+    std::fs::write(dir.join("policy.json"), &output.stdout).unwrap();
+    let output = in_caller()
+        .args(["collect", "--policy", "policy.json", "--outputs", "raw"])
+        .args(["--collected", "collected.json"])
+        .output()
+        .unwrap();
+    assert_success("collect", &output);
+    std::fs::create_dir(dir.join("checked")).unwrap();
+    let output = in_caller()
+        .args(["check", "--policy", "policy.json", "--outputs", "raw"])
+        .args([
+            "--collected",
+            "collected.json",
+            "--report",
+            "checked/report.json",
+        ])
+        .args(["--stage", "checked"])
+        .output()
+        .unwrap();
+    assert_success("check", &output);
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("checked/report.json")).unwrap()).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(
+        report["items"][0]["branch"],
+        format!("agent-run-{pipeline}")
+    );
+    assert_eq!(
+        std::fs::read(dir.join("checked").join(&patch)).unwrap(),
+        std::fs::read(dir.join("raw").join(&patch)).unwrap()
+    );
+
+    // Once the archive is gone, fetch refuses and writes no receipt.
+    let job = format!("/projects/{producer}/jobs/{agent_id}");
+    forge.delete(admin, &format!("{job}/artifacts"));
+    wait_for(&forge, admin, &job, |job| job["artifacts_file"].is_null());
+    let output = fetch("gone");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("agent job has no archive"), "{stderr}");
+    assert!(!dir.join("gone.json").exists());
 }

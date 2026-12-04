@@ -507,6 +507,7 @@ fn gitlab_caller_command(dir: &Path, pipeline: &str) -> Command {
         .env("CI_PROJECT_ID", "11")
         .env("CI_PIPELINE_ID", pipeline)
         .env_remove("GITLAB_READ_TOKEN")
+        .env_remove("AGENTIC_JOB_GITLAB_CA_FILE")
         .env_remove("GITLAB_TOKEN")
         .env_remove("APPLY_ROLE_BINDINGS");
     command
@@ -552,6 +553,22 @@ fn gitlab_fetch_refuses_another_caller_pipeline_and_a_missing_token_before_any_r
         assert!(stderr.contains(reason), "{stderr}");
         assert!(!dir.join("receipt.json").exists());
     }
+    // A named authority file must hold one; an empty one is no fallback
+    // to the built-in roots.
+    std::fs::write(dir.join("empty.pem"), "").unwrap();
+    let output = gitlab_caller_command(dir, "5001")
+        .args(fetch)
+        .env("GITLAB_READ_TOKEN", "read-only-fixture")
+        .env("AGENTIC_JOB_GITLAB_CA_FILE", "empty.pem")
+        .output()
+        .unwrap();
+    status(&output, 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("AGENTIC_JOB_GITLAB_CA_FILE holds no certificate"),
+        "{stderr}"
+    );
+    assert!(!dir.join("receipt.json").exists());
     // The GitHub default refuses a GitLab record.
     let github = [&fetch[..1], &fetch[3..]].concat();
     let output = command(dir, &github);

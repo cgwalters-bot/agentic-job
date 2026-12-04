@@ -19,8 +19,8 @@ check or apply. The CI operator owns runner isolation, artifact provenance
 and token issuance. Fetching a producer pipeline's hand-back across
 pipelines is specified in [the GitLab caller spec](../specs/gitlab-caller.md).
 Its fetch, `external-fetch --forge gitlab` with a read-only
-`GITLAB_READ_TOKEN`, and its policy and check are built and tested
-offline only. Its release gate and apply require the caller's
+`GITLAB_READ_TOKEN`, and its policy and check are tested offline and,
+with a deterministic producer, against a disposable GitLab in CI. Its release gate and apply require the caller's
 [detection result](../specs/gitlab-caller.md#detection-result), which no
 GitLab detect job can produce yet without broker registration, so it
 cannot publish yet.
@@ -345,6 +345,8 @@ broker API client use the Mozilla roots embedded in the binary, not the
 system store or `SSL_CERT_FILE`. Publishing to an internal-CA-only GitLab
 API is therefore unsupported; use an API endpoint with a publicly trusted
 certificate. Installing the CA for curl alone does not fix apply.
+`external-fetch --forge gitlab` alone trusts the regular PEM file named
+by `AGENTIC_JOB_GITLAB_CA_FILE` in place of those roots when it is set.
 
 ## Diagnostics and summary publication
 

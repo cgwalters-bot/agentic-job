@@ -33,6 +33,11 @@ const TOKEN: &str = "GITLAB_READ_TOKEN";
 const SERVER_ENV: &str = "CI_SERVER_URL";
 const PROJECT_ENV: &str = "CI_PROJECT_ID";
 pub(crate) const PIPELINE_ENV: &str = "CI_PIPELINE_ID";
+/// Optional regular PEM file of authorities. Not `SSL_CERT_FILE`: an
+/// image's ambient bundle must not change whom fetch trusts.
+const CA_FILE_ENV: &str = "AGENTIC_JOB_GITLAB_CA_FILE";
+/// Room for a system bundle of public roots.
+const MAX_CA_FILE: u64 = 1 << 20;
 /// The pipeline variables that pin the producer's agentic-job binary.
 const RELEASE_VARIABLE: &str = "AGENTIC_JOB_RELEASE";
 const SHA256_VARIABLE: &str = "AGENTIC_JOB_SHA256";
@@ -501,11 +506,34 @@ pub fn run(args: &Args) -> Result<Exit> {
     record.timely(Utc::now())?;
     let token = std::env::var(TOKEN).with_context(|| format!("read-only {TOKEN} is required"))?;
     ensure!(!token.is_empty(), "read-only {TOKEN} is required");
-    let fetched = fetch(&mut api(&record.server, token, record.deadline), &record)?;
+    let fetched = fetch(
+        &mut api(&record.server, token, record.deadline, roots()?),
+        &record,
+    )?;
     write(args, &fetched.archive, &fetched.files, &fetched.receipt)
 }
 
-fn api(server: &str, token: String, deadline: DateTime<Utc>) -> Api {
+/// The caller's own authorities when it names a file of them: a
+/// self-managed instance, or the disposable one CI's `gitlab` job tests
+/// against, may have no publicly trusted certificate. Then these alone,
+/// for the API and storage alike; otherwise the roots built into ureq.
+fn roots() -> Result<ureq::tls::RootCerts> {
+    let Some(path) = std::env::var_os(CA_FILE_ENV) else {
+        return Ok(ureq::tls::RootCerts::WebPki);
+    };
+    let pem = crate::files::read_regular(Path::new(&path), MAX_CA_FILE)
+        .with_context(|| format!("reading {CA_FILE_ENV}"))?;
+    let certs = ureq::tls::parse_pem(&pem)
+        .filter_map(|item| match item {
+            Ok(ureq::tls::PemItem::Certificate(cert)) => Some(cert),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    ensure!(!certs.is_empty(), "{CA_FILE_ENV} holds no certificate");
+    Ok(ureq::tls::RootCerts::new_with_certs(&certs))
+}
+
+fn api(server: &str, token: String, deadline: DateTime<Utc>, roots: ureq::tls::RootCerts) -> Api {
     Api {
         root: format!("{server}{API}"),
         token,
@@ -514,5 +542,6 @@ fn api(server: &str, token: String, deadline: DateTime<Utc>) -> Api {
         // storage, which gets it without the read token.
         storage: STORAGE.to_owned(),
         accept: ACCEPT,
+        roots,
     }
 }

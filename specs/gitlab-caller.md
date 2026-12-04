@@ -2,7 +2,7 @@
 
 > This text is LLM generated.
 
-**Status: fetch and release built, not run live.** Part of
+**Status: fetch and release built; only fetch and check run live.** Part of
 [#3406](https://github.com/cgwalters-forge/agentic-job/issues/3406).
 `external-fetch --forge gitlab` ([gitlab.rs](../crates/agentic-job/src/external/gitlab.rs))
 implements the record, the re-derivation, the archive identity and the
@@ -15,12 +15,15 @@ has the producer write `CI_PIPELINE_ID` as its `run`'s `--meta`
 `run_id`, which names the branch; `run` itself does not check it,
 the caller's release gate does. The Testing Farm launcher
 ([testing_farm.rs](../crates/agentic-job/src/testing_farm.rs)) is tested
-against offline fixtures only. Nothing here has run against a live GitLab. GitLab facts are from GitLab's
+against offline fixtures only. Only fetch and check run against a live
+GitLab, the disposable one in CI's `gitlab` job ([Acceptance](#acceptance));
+detection, release, apply and Testing Farm have not. GitLab facts are from GitLab's
 [jobs](https://docs.gitlab.com/api/jobs/),
 [pipelines](https://docs.gitlab.com/api/pipelines/) and
 [job artifacts](https://docs.gitlab.com/api/job_artifacts/) API pages and
 Testing Farm's [request page](https://docs.testing-farm.io/Testing%20Farm/0.1/test-request.html),
-as read on 13 November 2026. They are not verified against a live instance.
+as read on 13 November 2026. Beyond what fetch and check use, they are
+not verified against a live instance.
 
 ## The gap
 
@@ -397,7 +400,12 @@ read both the caller's and the producer's pipelines and jobs. Its user's
 role in the producer project must also grant the `read_code` permission,
 without which GitLab withholds `ci_config_path`, and
 `read_pipeline_variable`, which GitLab grants separately from reading
-pipelines. These are role permissions, not token scopes. In the
+pipelines. These are role permissions, not token scopes. When the
+instance's certificate is not publicly trusted, the caller's fetch job sets
+`AGENTIC_JOB_GITLAB_CA_FILE` to a regular PEM file of its authorities; fetch then trusts
+those alone, for the API and any storage redirect, and refuses a file
+without one. Whoever sets the fetch job's variables already chooses its
+server and token, so this adds no one who can redirect it. In the
 checked policy, `external.gitlab` holds `server` and `caller_project_id`,
 and `caller_repository`, `caller_run_id` and `caller_attempt` hold the
 caller project path, its pipeline ID and 1.
@@ -455,9 +463,18 @@ project ID or path, a changed `ci_config_path`, a wrong `sha`, `ref`,
 erased, missing or failed `agent_job`, `check_job` or `detect_job`, an
 expired archive, a size or digest mismatch, a result after the deadline, a hand-back on another
 base or branch, and a detection result that is missing, failed, skipped,
-another pipeline's or another report's. A live proof against the disposable GitLab used by CI's
-`gitlab` job follows the offline fixtures. The fixtures are in
+another pipeline's or another report's. The fixtures are in
 [gitlab/tests.rs](../crates/agentic-job/src/external/gitlab/tests.rs) and
 [tests/external.rs](../crates/agentic-job/tests/external.rs). A digest
 mismatch has no API to be caught against, since the fetcher computes the
-digest; the listed `size` is the cross-check. The live proof is not done.
+digest; the listed `size` is the cross-check.
+
+The live part runs against the disposable GitLab in CI's `gitlab` job
+([tests/gitlab.rs](../crates/agentic-job/tests/gitlab.rs)). A shell runner
+registered on that instance alone runs a deterministic producer whose
+`agent` job archives the [guide's](../docs/gitlab.md#cross-pipeline-producer-metadata)
+hand-back. The test writes the record for a real caller pipeline, fetches
+with a `read_api` token through a loopback HTTPS front, and checks the
+fetched files under the receipt's policy. Once the agent job's archive is
+deleted, fetch refuses. Live detection, release, apply and a Testing Farm
+producer are not proven.
