@@ -26,23 +26,21 @@ as read on 13 November 2026. They are not verified against a live instance.
 
 The [external-fetch contract](../docs/dispatch.md#binary-correlation-interface)
 stops an unrelated run, a second attempt or a substituted hand-back from
-becoming publication authority. It knows the caller and the producer only
-through GitHub Actions:
+becoming publication authority. Its GitHub form knows the caller and the
+producer only through GitHub Actions. The functions named here are in
+[external.rs](../crates/agentic-job/src/external.rs); the GitLab forms of
+the first three are `caller_env`, `pipeline` and `jobs` in
+[gitlab.rs](../crates/agentic-job/src/external/gitlab.rs):
 
 - `Record::caller_env` and `caller_policy` compare the record with
-  `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`
-  ([external.rs](../crates/agentic-job/src/external.rs#L57-L67),
-  [L262-L268](../crates/agentic-job/src/external.rs#L262-L268)). Policy
-  ([policy.rs](../crates/agentic-job/src/policy.rs#L840-L842)) and check
-  ([check/mod.rs](../crates/agentic-job/src/check/mod.rs#L661)) call them,
-  as does `external-release`, so on GitLab all three refuse.
+  `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`. Policy
+  (through `admit`), check, `external-release` and apply call them.
 - `identity` reads a workflow run's `path`, `head_sha`, `triggering_actor`,
-  `run_attempt` and `referenced_workflows`
-  ([external.rs](../crates/agentic-job/src/external.rs#L369-L426)).
+  `run_attempt` and `referenced_workflows`.
 - `artifacts` reads the jobs of attempt 1 and named artifacts carrying an
-  API `digest` ([external.rs](../crates/agentic-job/src/external.rs#L472-L531)).
-- The release check requires the branch `agent-run-RUN_ID`
-  ([external.rs](../crates/agentic-job/src/external.rs#L95-L105)).
+  API `digest`.
+- The release check, `authorize`, which `release` calls for both forges,
+  requires the branch `agent-run-RUN_ID`.
 
 The [GitLab guide](../docs/gitlab.md) supports a same-pipeline,
 deterministic producer whose artifacts reach check through `needs:`. That
@@ -76,13 +74,14 @@ A dispatch job in the caller pipeline creates the producer pipeline with
 is uploaded only as that job's artifact, for later caller jobs, and never
 goes to the producer. GitLab's create call returns the pipeline's `id`, so
 the record always names it. GitHub's `dispatch_id`, run-name matching and
-ten-minute appearance window ([external.rs](../crates/agentic-job/src/external.rs#L428-L470))
+ten-minute appearance window (`matched` in [external.rs](../crates/agentic-job/src/external.rs))
 have no counterpart. They exist only because a `workflow_dispatch` might not
 return its run.
 
 The record has exactly these fields, with the same strict JSON, 64 KiB
 limit and `deny_unknown_fields` as `Record`
-([external.rs](../crates/agentic-job/src/external.rs#L110-L144)):
+([external.rs](../crates/agentic-job/src/external.rs)); the GitLab form is
+`Record` in [gitlab.rs](../crates/agentic-job/src/external/gitlab.rs):
 
 - `forge`: exactly `gitlab`; `server`: the instance's HTTPS URL, equal to
   the caller's `CI_SERVER_URL`. Caller and producer use the same instance.
@@ -115,7 +114,7 @@ limit and `deny_unknown_fields` as `Record`
   the producer's configuration at `commit`.
 - `dispatched_at` and `deadline`: RFC3339. The lifetime is at most 330
   minutes, as `MAX_LIFETIME_SECONDS` already bounds
-  ([external.rs](../crates/agentic-job/src/external.rs#L22)). It must also
+  ([external.rs](../crates/agentic-job/src/external.rs)). It must also
   fit the fetch job's own `timeout`.
 
 ```json
@@ -191,7 +190,7 @@ fields against GitLab. The target fields (`profile_commit`, `target_*`,
    `tag` false, since a same-named tag can run other CI rules, `source` `api`, `user.id` equal to `user_id`, and `created_at` no
    earlier than 2 minutes before `dispatched_at`. That is the same
    clock-skew margin `identity` allows
-   ([external.rs](../crates/agentic-job/src/external.rs#L394-L403)). Its
+   ([external.rs](../crates/agentic-job/src/external.rs)). Its
    `yaml_errors` are empty, and it is `success` before the deadline.
 4. **Variables.** `GET /projects/:id/pipelines/:pipeline_id/variables`
    equals `variables` exactly: the same keys, values and `env_var` type, and
@@ -205,7 +204,7 @@ fields against GitLab. The target fields (`profile_commit`, `target_*`,
 5. **Jobs and attempts.** List
    `GET /projects/:id/pipelines/:pipeline_id/jobs?include_retried=true`,
    with the existing page bounds
-   ([external.rs](../crates/agentic-job/src/external.rs#L354-L367)). There
+   (`pages` in [external.rs](../crates/agentic-job/src/external.rs)). There
    must be exactly one job named `agent_job`, one named `check_job` and one
    named `detect_job`. Each must be `success`, with `pipeline.id`,
    `pipeline.sha` and `pipeline.ref` equal to the record's, `user.id` equal
@@ -216,7 +215,7 @@ fields against GitLab. The target fields (`profile_commit`, `target_*`,
    variables the pipeline list does not show.
 
 The fetch repeats steps 2–5 after the download, as `fetch` re-lists before
-release ([external.rs](../crates/agentic-job/src/external.rs#L600-L616)).
+release ([external.rs](../crates/agentic-job/src/external.rs)).
 Any HTTP failure, pagination overflow or mismatch refuses, and no receipt is
 written.
 
@@ -232,10 +231,10 @@ The job listing gives only `artifacts_file.filename` and `size`. So:
   Their archives are never downloaded.
 - The fetch downloads the archive under the existing bounds: at most
   128 MiB, the central-directory and flat-file checks, no restored modes
-  ([external.rs](../crates/agentic-job/src/external.rs#L747-L866)). Its
+  (`MAX_ARCHIVE` and `members` in
+  [external.rs](../crates/agentic-job/src/external.rs)). Its
   length must equal the listed `size`. It hashes the bytes itself, and
-  never sends the read token to a redirect target
-  ([external.rs](../crates/agentic-job/src/external.rs#L685-L704)).
+  never sends the read token to a redirect target (`Api::download` there).
 - The receipt holds the record, `agent_job_id`, `check_job_id`,
   `detect_job_id` and `raw` as `{size, digest}`, where `digest` is
   `sha256:HEX` of the downloaded bytes, and the GitHub receipt's `files`
@@ -258,36 +257,78 @@ Only caller jobs, on caller runners, under the caller's bounds:
 
 1. **Fetch** writes the receipt and the extracted raw files as its own
    artifact. Like `external-fetch` today, it writes no policy or command.
-2. **Policy** runs `policy --external-receipt RECEIPT --output-repo TARGET`
-   with the caller's bounds. `TARGET` is the receipt's target project.
-   The receipt narrows only as it does on GitHub: `implement` only, the
-   exact target and base, no direct push or secondary target, and drafts only
-   ([policy.rs](../crates/agentic-job/src/policy.rs#L840-L863),
-   [external.rs](../crates/agentic-job/src/external.rs#L270-L280)).
+2. **Policy**: each later job that needs it compiles the caller's bounds
+   with fetch's receipt through `--external-receipt`, outside its artifact
+   workspace, as the [guide's jobs](../docs/gitlab.md#minimal-deterministic-pipeline)
+   do; no artifact supplies the policy. `TARGET` is the receipt's target
+   project, and `--output-repo` must name it. The receipt narrows only as
+   it does on GitHub: `implement` only, the exact target and base, no direct
+   push or secondary target, and drafts only
+   ([policy.rs](../crates/agentic-job/src/policy.rs), after
+   `external::admit`; `target` in
+   [external.rs](../crates/agentic-job/src/external.rs)).
 3. **Check** collects and checks the fetched files with the ordinary
-   patch, protected-path and size checks.
-4. **Detect** runs the caller's own threat detection with
-   `detect --result detection.json` and keeps that file as its artifact
-   ([detection result](#detection-result)). Its `--checked` directory is
-   check's artifact: `report.json`, any staged patch, and the collected
-   requests as `agent_output.json`, so check collects into `checked/`.
-5. **Apply** takes check's and detect's artifacts through `needs:` and runs
-   `external-release --detection-file detection.json` before any write
-   ([external.rs](../crates/agentic-job/src/external.rs#L108-L164)). That
+   patch, protected-path and size checks, and stages the patch it verified.
+4. **Detect** runs the caller's own threat detection and keeps
+   `detection.json` as its artifact ([detection result](#detection-result)).
+   Its `--checked` directory is check's artifact: `report.json`, any staged
+   patch, and the collected requests as `agent_output.json`, so check
+   collects into `checked/`.
+5. **Apply** takes check's and detect's artifacts through `needs:`
+   and runs `external-release` before any write (`release` in
+   [external.rs](../crates/agentic-job/src/external.rs)). That
    gate holds the checked patch to `base_commit` and its branch to
    `agent-run-PIPELINE_ID`, the producer pipeline's ID. The producer gives
    `run` that ID as `--meta`'s `run_id`, written from `CI_PIPELINE_ID`;
    a retried job keeps the ID, but fetch refuses a retried `agent_job`.
-   Then it runs
-   `apply --forge gitlab --repo TARGET --push-repo FORK --detection-file detection.json`
-   for a merge request, with `FORK` matching the caller's `[gitlab] push_repo`
-   in bounds. Apply checks the detection result again and refuses the policy
-   in another caller pipeline before reading any credential. It also refuses
-   a staged patch whose bytes differ from the receipt's digest. A draft merge
-   request is a `Draft:` title
+   Then `apply` opens the merge request, with `FORK` matching the caller's
+   `[gitlab] push_repo` in bounds. Apply checks the detection result again
+   and refuses the policy in another caller pipeline before reading any
+   credential. It also refuses a staged patch whose bytes differ from the
+   receipt's digest. A draft merge request is a `Draft:` title
    ([publishing to GitLab](../docs/safe-outputs.md#publishing-to-gitlab)).
    The publisher token is scoped to apply's environment
    ([secrets](../docs/gitlab.md#publisher-secrets-and-lifecycle)).
+
+The commands, one group per job, with every required flag. They are not a
+pipeline: the jobs' `needs:`, artifacts, tags and environments follow the
+[guide's pipeline](../docs/gitlab.md#minimal-deterministic-pipeline), and
+`$AJ` holds the verified binary and the bounds as there. `record.json` is
+the dispatch job's artifact, and fetch's `raw/` and `receipt.json` reach
+check and apply through `needs:`. `TARGET`, `BASE` and `FORK` are the
+record's `target_repository`, its `target_branch` and the bounds'
+`push_repo`; `detect.toml`, `task.md` and `MODEL` are the caller's detector
+settings. The detect command cannot run yet: GitLab has no broker
+registration for it
+([prerequisites](../docs/gitlab.md#prerequisites-and-unsupported-cases)).
+
+```sh
+# fetch; GITLAB_READ_TOKEN in the environment. Archive, directory and
+# receipt must not exist yet.
+"$AJ/agentic-job" external-fetch --forge gitlab --record record.json \
+  --archive raw.zip --outputs raw --receipt receipt.json
+# policy: first in both check and apply
+"$AJ/agentic-job" policy --allow "$AJ/bounds.toml" \
+  --repo "$TARGET" --clone-url "$CI_SERVER_URL/$TARGET.git" --base "$BASE" \
+  --kind branch --outputs all --max-outputs max \
+  --external-receipt receipt.json --output-repo "$TARGET" > "$AJ/policy.json"
+# check: --stage takes an existing private directory
+mkdir -m 700 checked
+"$AJ/agentic-job" collect --policy "$AJ/policy.json" --outputs raw \
+  --collected checked/agent_output.json
+"$AJ/agentic-job" check --policy "$AJ/policy.json" --outputs raw \
+  --collected checked/agent_output.json --report checked/report.json \
+  --stage checked
+# detect
+"$AJ/agentic-job" detect --config detect.toml --task task.md \
+  --checked checked --model "$MODEL" --result detection.json
+# apply
+"$AJ/agentic-job" external-release --policy "$AJ/policy.json" \
+  --report checked/report.json --detection-file detection.json
+"$AJ/agentic-job" apply --forge gitlab --server "$CI_SERVER_URL" \
+  --repo "$TARGET" --push-repo "$FORK" --policy "$AJ/policy.json" \
+  --checked checked --detection-file detection.json --run-url "$CI_PIPELINE_URL"
+```
 
 None of these jobs runs on the producer runner or a guest, and none runs
 producer code. The producer's configuration may compose its own policy and
@@ -390,7 +431,8 @@ pipeline does not publish either.
 
 - **Inference credentials for guests.** `run --runner-home` refuses
   `inference.register = "api-key"` because the agent could read the key
-  ([run/mod.rs](../crates/agentic-job/src/run/mod.rs#L535-L538),
+  (`refuse_without_second_user` in
+  [run/mod.rs](../crates/agentic-job/src/run/mod.rs),
   [inference.md](../docs/inference.md#a-provider-api-key)). GitLab has no
   supported broker registration
   ([gitlab.md](../docs/gitlab.md#prerequisites-and-unsupported-cases)).
