@@ -5,13 +5,15 @@
 //! request; without it, the default line.
 #![allow(clippy::unwrap_used)]
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+
+#[path = "support/loopback.rs"]
+mod loopback;
+
+use loopback::{Forge, PROXY_VARS, publish};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agentic-job");
 
@@ -20,89 +22,6 @@ const REPO: &str = "example/repo";
 /// The footer as a caller's bounds spell it.
 const FOOTER: &str =
     "> Written by an LLM operated by Example Org on [this run]({run_url}); not yet reviewed.";
-
-/// The variables proxying requests to the loopback forge elsewhere.
-const PROXY_VARS: &[&str] = &[
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-];
-
-/// One request as the loopback forge saw it.
-#[derive(Debug, Clone)]
-struct Seen {
-    method: String,
-    path: String,
-    body: Value,
-}
-
-/// A forge on loopback that answers each request with ANSWER's status
-/// and JSON, and records it.
-struct Forge {
-    url: String,
-    seen: Arc<Mutex<Vec<Seen>>>,
-}
-
-impl Forge {
-    fn new(answer: fn(&str, &str) -> (u16, Value)) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let record = Arc::clone(&seen);
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let mut parts = line.split_whitespace();
-                let method = parts.next().unwrap_or_default().to_owned();
-                let path = parts.next().unwrap_or_default().to_owned();
-                let mut length = 0;
-                loop {
-                    let mut header = String::new();
-                    reader.read_line(&mut header).unwrap();
-                    if header.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((name, value)) = header.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        length = value.trim().parse().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let route = path.split('?').next().unwrap();
-                let (status, answer) = answer(&method, route);
-                record.lock().unwrap().push(Seen { method, path, body });
-                let answer = answer.to_string();
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-                    answer.len()
-                );
-            }
-        });
-        Self { url, seen }
-    }
-
-    /// The bodies of the comments posted, in order.
-    fn comments(&self) -> Vec<String> {
-        self.seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|seen| seen.method == "POST" && seen.path.ends_with("/comments"))
-            .map(|seen| seen.body["body"].as_str().unwrap().to_owned())
-            .collect()
-    }
-}
 
 fn assert_success(what: &str, output: &Output) {
     assert!(
@@ -227,55 +146,6 @@ fn github_answer(method: &str, path: &str) -> (u16, Value) {
     }
 }
 
-/// Runs `publish` on RUN's checked ITEMS against FORGE, as apply.yml's
-/// step does.
-fn publish(run: &Run, forge: &Forge, items: &[Value]) -> Output {
-    let outputs = run.path("agent_output.json");
-    std::fs::write(&outputs, json!({"items": items}).to_string()).unwrap();
-    let handlers = run.path("handler-config.json");
-    let config = json!({"add_comment": {"max": 1, "target-repo": REPO, "target": "7"}});
-    std::fs::write(&handlers, config.to_string()).unwrap();
-    let mut command = Command::new(BIN);
-    for name in PROXY_VARS {
-        command.env_remove(name);
-    }
-    command
-        .arg("publish")
-        .arg("--policy")
-        .arg(run.path("policy.json"))
-        .arg("--outputs")
-        .arg(&outputs)
-        .arg("--handlers")
-        .arg(&handlers)
-        .arg("--checked")
-        .arg(run.path("checked"))
-        .args(["--server", "https://github.com"])
-        .arg("--remainder")
-        .arg(run.path("remainder.json"))
-        .arg("--made")
-        .arg(run.path("made.jsonl"))
-        .arg("--errors")
-        .arg(run.path("errors.json"))
-        .env("GITHUB_SERVER_URL", "https://github.com")
-        .env("GITHUB_API_URL", &forge.url)
-        .env("GITHUB_REPOSITORY", REPO)
-        .env("GITHUB_REPOSITORY_ID", "77")
-        .env("GITHUB_RUN_ID", "4242")
-        .env("GITHUB_RUN_ATTEMPT", "1")
-        .env("GITHUB_JOB", "apply")
-        .env("GITHUB_EVENT_NAME", "workflow_dispatch")
-        .env("GH_AW_JOB_CHECK_RUN_ID", "9001")
-        .env("GH_AW_WORKFLOW_ID", "agentic-job")
-        .env("GH_AW_WORKFLOW_NAME", "agentic-job")
-        .env("GH_AW_SAFE_OUTPUTS_URLS", "allowed-or-code-region")
-        .env("GH_AW_ALLOWED_DOMAINS", "github.com")
-        .env("GH_TOKEN", "not-a-token")
-        .env_remove("GITHUB_OUTPUT")
-        .env_remove("GITHUB_STEP_SUMMARY")
-        .output()
-        .unwrap()
-}
-
 /// What check makes of requests with the footer configured on GitHub:
 /// text gh-aw's handler would publish is refused naming the output; a
 /// comment routed here passes, as does one within gh-aw's reserve, with
@@ -318,7 +188,15 @@ fn github_comments_end_with_the_footer() {
         let report = run.check(std::slice::from_ref(&comment));
         assert_eq!(report["errors"], json!([]), "{report}");
         let forge = Forge::new(github_answer);
-        let output = publish(&run, &forge, std::slice::from_ref(&comment));
+        let handlers = json!({"add_comment": {"max": 1, "target-repo": REPO, "target": "7"}});
+        let output = publish(
+            BIN,
+            run.dir.path(),
+            REPO,
+            &forge,
+            std::slice::from_ref(&comment),
+            &handlers,
+        );
         assert_success("agentic-job publish", &output);
         let comments = forge.comments();
         let [body] = &comments[..] else {

@@ -1,0 +1,20 @@
+{
+  "summary": "## Retro: example-org/example#7\n\nThe triage agent labelled the issue `ready-for-triage` twice because the first run timed out after writing the label. See [the second run](https://github.com/example-org/example/actions/runs/1234).",
+  "proposals": [
+    {
+      "target_repo": "example-org/example",
+      "title": "Make the triage label write idempotent",
+      "what_happened": "Triage wrote the label, then timed out before recording it.\nThe retry wrote it again.",
+      "what_could_go_better": "The retry could have read the label first.",
+      "proposed_change": "Check for the label before adding it in the triage post-script.",
+      "validation_criteria": "A retried triage run makes no second label write.",
+      "related_issues": {
+        "searched": [
+          "triage label idempotent",
+          "triage retry timeout"
+        ],
+        "found": []
+      }
+    }
+  ]
+}

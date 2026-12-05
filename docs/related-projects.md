@@ -55,6 +55,28 @@ as a Forgejo Actions job or a Tekton step, not only a GitHub Actions
 workflow. [Donating agentic-job to fullsend](fullsend.md) collects the
 plan to move this repository into the fullsend-ai organization.
 
+### Publishing fullsend's retro summary
+
+In `RETRO_MODE=summary_only`, fullsend's retro post-script makes one write:
+a summary comment on the originating item. A
+[proposals-mode](workflow.md#proposals-from-a-non-agent-job) caller can
+publish it instead. An export step in place of the post-script writes the
+rendered comment as one `{"type":"add_comment","body":...}` line with no
+destination fields, and the call sets `comment-target` to the item, with
+bounds admitting one `add_comment` in that repository and routing it to
+`agentic-job publish` with `native_handlers = ['add_comment']`. The
+[fixture test](../crates/agentic-job/tests/fullsend_retro.rs) takes a
+result shaped like fullsend's validated `agent-result.json` through
+collect, check and publish against a loopback GitHub; its rendering is a
+copy of fullsend's, not fullsend's own code.
+
+The export cuts the body to GitHub's 65536 UTF-16 units less what apply's
+marker and footer may add (`add_comment`'s `max` less its `footer` in
+[handler-limits.json](../crates/safe-outputs/src/check/handler-limits.json)),
+not to fullsend's 65000 characters. A session's `handback check` holds
+requests to that budget, but the check job's `agentic-job check` does not, so a
+longer body passes check and `publish` refuses it.
+
 ## agentic-ci
 
 [agentic-ci](https://github.com/opendatahub-io/agentic-ci) is a Python CLI
