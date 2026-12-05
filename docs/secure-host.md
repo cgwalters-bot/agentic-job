@@ -198,6 +198,9 @@ The secure-host image, pinned or an `image-archive` of this source,
 installs no agent code, so the job first writes the host's file with
 `agentic-job config --host --prepared` and runs `sudo agentic-job sandbox
 prepare` on it to install the agents and the helper `run` goes through.
+The image installs its own binary as `/usr/local/bin/agentic-job`, so
+prepare also gives the agent the job's own as `agentic-job`, first on its
+`PATH` ([sandbox.md](sandbox.md#what-setup-does-for-an-agent)).
 A composed agent job of a caller's own does the same
 ([example-compose.yml](../.github/workflows/example-compose.yml)). Images
 before v0.6.13 reject the prepared configuration.

@@ -223,8 +223,9 @@ jobs:
         run: agentic-job config --host --prepared --from .agentic-job/config.toml > "$RUNNER_TEMP/agentic-job-host.toml"
       # As root, before secure-host takes root away: the agents, their
       # managed settings, and the policy job's binary as the helper that
-      # `run` goes through, which the image's setup keeps. For every image
-      # (docs/secure-host.md#the-agent-job).
+      # `run` goes through, which the image's setup keeps, and as the
+      # agent's `agentic-job`, which the image's own would shadow. For
+      # every image (docs/secure-host.md#the-agent-job).
       - name: agentic-job's part of the host's setup
         # By path: sudo's secure_path on RHEL leaves out /usr/local/bin.
         run: sudo /usr/local/bin/agentic-job sandbox prepare --config "$RUNNER_TEMP/agentic-job-host.toml"

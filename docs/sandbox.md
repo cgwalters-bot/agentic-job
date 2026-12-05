@@ -36,6 +36,10 @@ sudo /usr/local/bin/agentic-job sandbox prepare --config "$RUNNER_TEMP/HOST.toml
 ```
 
 The workflow then passes the same file's absolute path to the host step as `config`.
+The image installs its own binary as `/usr/local/bin/agentic-job`, so
+`sandbox prepare` also installs the policy job's binary as
+`/opt/agentic-job/bin/agentic-job`; that directory comes first on the
+agent's `PATH` while it is root's alone.
 Images before v0.6.13 read the host's table only as `[sandbox]` and reject this file.
 See [the agent job](secure-host.md#the-agent-job) for image compatibility.
 
@@ -53,7 +57,7 @@ to `run --runner-home` with a clean environment and caller overrides from
 | Pinned workflow default | The reusable workflow selects pinned OpenCode or Claude packages with `setup.agents` unless you supply `npm`. This installer verifies the pinned packages and does not run npm install scripts. The bundled native packages target Linux x86-64 with glibc; Claude also needs Node.js. |
 | Managed Vibe | Set `agent.name = "vibe"` to select the managed Vibe installer. You do not need a `setup.agents` entry for Vibe. |
 | Caller-selected npm packages | Install npm on the host and use exact `NAME@VERSION` entries in `setup.npm` (the workflow's `npm` input). npm resolves transitive dependencies at setup time and can run install scripts as root, before network lockdown. Never take this list from a task or target checkout. |
-| Caller-installed OpenCode or Claude on a standalone host | Install in a trusted step before hardening and before credentials arrive, never from the target checkout. Leave `setup.agents` and `setup.npm` unset or empty in the standalone configuration. Put the executable on the effective `PATH` (`/usr/local/bin:/usr/bin:/bin` by default, overridden by `host.env.PATH`). Protect the search directories, executable, symlink targets and dependencies from changes by the runner user. |
+| Caller-installed OpenCode or Claude on a standalone host | Install in a trusted step before hardening and before credentials arrive, never from the target checkout. Leave `setup.agents` and `setup.npm` unset or empty in the standalone configuration. Put the executable on the effective `PATH` (`/usr/local/bin:/usr/bin:/bin` by default, after `/opt/agentic-job/bin` where that is root's alone; `host.env.PATH` replaces all of it, so keep that directory first for the `agentic-job handback` commands). Protect the search directories, executable, symlink targets and dependencies from changes by the runner user. |
 | External runner image | Install the agent and its dependencies in the image, including an `env` that supports `-C` (such as GNU `env`). For Claude, a trusted build step must produce `/etc/claude-code/managed-settings.json` from the same run configuration. See the [`managed_settings` Rust function](../crates/agentic-job/src/run/agent.rs#L1555-L1565); it takes the agent kind and inference endpoint, not a TOML file. `run` checks the exact bytes; keep the file unwritable by the runner. For Vibe, provide the virtual environment at `/opt/agentic-job/vibe`, the same path managed setup uses. |
 
 Leaving `npm` empty in the composed workflow is not the same as leaving

@@ -8,7 +8,10 @@
 //! before the secure-host image, which holds no agent code: the agents,
 //! the managed settings, and this binary as the helper, which reads the
 //! run's tables. The image's setup then keeps that helper
-//! (`[host.prepared]`, which `config --host --prepared` writes).
+//! (`[host.prepared]`, which `config --host --prepared` writes). The
+//! image installs its own binary as `/usr/local/bin/agentic-job`, so
+//! prepare also puts this one in [`AGENT_BIN_DIR`], where the agent's
+//! `PATH` starts, for the `handback` commands its brief names.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -66,6 +69,14 @@ pub const EGRESS_PROXY: egress::ProxyBinary = egress::ProxyBinary {
     image: "/agentic-job",
     command: &["sandbox", "egress-proxy"],
 };
+
+/// Where `sandbox prepare` puts this binary as `agentic-job`, root's
+/// alone: the first directory of the agent's `PATH` (`run::enter`).
+pub const AGENT_BIN_DIR: &str = "/opt/agentic-job/bin";
+
+const AGENT_BIN_NAME: &str = "agentic-job";
+
+const MODE_PROGRAM: u32 = 0o755;
 
 pub fn run(args: &Args) -> Result<Exit> {
     ::secure_host::setup::run(|| read(args), args.egress_image.as_deref())?;
@@ -187,10 +198,21 @@ fn prepare_stages(args: &PrepareArgs) -> Result<Exit> {
     job.install()?;
     timed("configuration", || job.configure())?;
     timed("install-self", install_self)?;
+    timed("install-agent-cli", install_agent_cli)?;
     println!(
         "agentic-job's part of setup is done; {SELF_COPY} is the helper secure-host's setup keeps"
     );
     Ok(Exit::Success)
+}
+
+/// This binary as the agent's `agentic-job`, in [`AGENT_BIN_DIR`].
+fn install_agent_cli() -> Result<()> {
+    let own = std::env::current_exe().context("finding this program's own file")?;
+    let bytes = fs::read(&own).with_context(|| format!("reading {}", own.display()))?;
+    let dir = Path::new(AGENT_BIN_DIR);
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    install_file(&dir.join(AGENT_BIN_NAME), &bytes, MODE_PROGRAM, None)?;
+    make_roots_alone(dir)
 }
 
 /// `sandbox prepare`'s configuration, at PATH, read and checked.

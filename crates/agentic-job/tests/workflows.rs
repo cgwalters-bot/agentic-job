@@ -9840,12 +9840,24 @@ fn ci_calls_dispatch_and_compose_scripted() {
 #[test]
 fn the_shipped_dispatch_setups_hand_back_through_a_fake_agent_session() {
     use serde_json::Value;
+    use std::os::unix::fs::PermissionsExt;
     let fake = Path::new(env!("CARGO_BIN_EXE_fake-agent"))
         .parent()
         .unwrap();
+    // `handback guide` reads the file only `run` writes for its agent, so
+    // here a stand-in answers it, and nothing else.
+    let stub = tempfile::tempdir().unwrap();
+    let cli = stub.path().join("agentic-job");
+    std::fs::write(&cli, "#!/bin/sh\n[ \"$*\" = 'handback guide' ]\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
     // The review session runs cargo on a Rust target, so cargo must be on
     // PATH; a rustup cargo finds its toolchains from the real home.
-    let search = format!("{}:{}", fake.display(), std::env::var("PATH").unwrap());
+    let search = format!(
+        "{}:{}:{}",
+        stub.path().display(),
+        fake.display(),
+        std::env::var("PATH").unwrap()
+    );
     let rustup = std::env::var_os("RUSTUP_HOME").map_or_else(
         || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup"),
         PathBuf::from,

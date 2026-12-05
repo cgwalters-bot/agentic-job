@@ -112,6 +112,25 @@ impl Runner for Unconfined {
     }
 }
 
+/// The agent's `PATH`: the host's fixed list, after the directory where
+/// `sandbox prepare` puts the policy job's binary, so that `agentic-job`
+/// is that and not the secure-host image's binary by the same name. Only
+/// while that directory is root's alone: elsewhere (an external runner's
+/// image, a host prepare never ran on) the agent could put it there.
+fn agent_path() -> String {
+    agent_path_with(crate::sandbox::setup::AGENT_BIN_DIR)
+}
+
+fn agent_path_with(bin_dir: &str) -> String {
+    crate::sandbox::host::roots_alone(Path::new(bin_dir))
+        .ok()
+        .map(|()| bin_dir)
+        .into_iter()
+        .chain(crate::sandbox::host::PATH_DIRS.iter().copied())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
 impl Sandbox {
     /// This process's own user, with HOME, which is made private to it,
     /// as the agent's home. Commands get the variables `[host] env` of
@@ -133,7 +152,7 @@ impl Sandbox {
         let home_text = home.to_str().context("the agent's home is not UTF-8")?;
         let fixed = [
             ("LANG", LANG),
-            ("PATH", &crate::sandbox::host::PATH_DIRS.join(":")),
+            ("PATH", &agent_path()),
             ("HOME", home_text),
             ("USER", &user.name),
             ("LOGNAME", &user.name),
@@ -333,6 +352,21 @@ mod tests {
         assert_eq!(u64::try_from(out.stderr.len()).unwrap(), MAX_STDERR_BYTES);
     }
 
+    /// The prepared binary's directory leads the agent's PATH only while
+    /// it is root's alone.
+    #[test]
+    fn the_agents_path_leads_with_a_roots_alone_bin_dir() {
+        let mine = tempfile::tempdir().unwrap();
+        let mine = mine.path().to_str().unwrap();
+        for (dir, want) in [
+            ("/", "/:/usr/local/bin:/usr/bin:/bin"),
+            (mine, "/usr/local/bin:/usr/bin:/bin"),
+            ("/nonexistent-agent-bin", "/usr/local/bin:/usr/bin:/bin"),
+        ] {
+            assert_eq!(agent_path_with(dir), want, "{dir}");
+        }
+    }
+
     /// Commands are this user's, in a private home, with the fixed
     /// variables and the configuration's over them, and nothing of this
     /// process's own.
@@ -361,7 +395,7 @@ mod tests {
             format!("HOME={}", home.display()),
             "LANG=en_US.UTF-8".to_owned(),
             format!("LOGNAME={user}"),
-            format!("PATH={}", crate::sandbox::host::PATH_DIRS.join(":")),
+            format!("PATH={}", agent_path()),
             format!("USER={user}"),
             "X=1".to_owned(),
         ];
