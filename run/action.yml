@@ -61,15 +61,16 @@ outputs:
   failure-class:
     description: >-
       For a run that did not end well, what it ended on, as one of the summary's failure kinds
-      (`timeout`, `budget`, `stall`, `agent_exit`, `inference_rate_limited`, `inference_overloaded`,
+      (`timeout`, `budget`, `stall`, `agent_exit`, `no_handback` (the agent, reminded once, still
+      left none of the output the run requires), `inference_rate_limited`, `inference_overloaded`,
       `inference_unreachable`, `inference_quota`, `inference_unauthorized`), or
       `control_unreachable` when the check of the host before the run could not reach a host
       outside the runner after its retries, so the agent never started (exit 4; the action's own
       word, not the summary's): a caller's dispatcher may requeue a run on the first three
       inference kinds, which a wait clears, and on `control_unreachable`, each a bounded number
       of times (an inference class is read from the agent's words, which the agent controls; a
-      host whose own way out is broken fails like an outage), and should not on `inference_quota`
-      or `inference_unauthorized`. Empty for a run that ended well
+      host whose own way out is broken fails like an outage), and should not on `inference_quota`,
+      `inference_unauthorized` or `no_handback`. Empty for a run that ended well
     value: ${{ steps.host.outputs.failure-class || steps.run.outputs.failure-class }}
   over-budget:
     description: >-
@@ -306,7 +307,7 @@ runs:
         class=
         [ ! -e "$JOB_DIR/out/run/summary.json" ] ||
           class=$(jq -r '[.failures[]? | .kind? | select(. != "tool_error")] | first // ""' "$JOB_DIR/out/run/summary.json") || class=
-        [[ "$class" =~ ^(timeout|budget|stall|agent_exit|inference_(rate_limited|overloaded|unreachable|quota|unauthorized))$ ]] || class=
+        [[ "$class" =~ ^(timeout|budget|stall|agent_exit|no_handback|inference_(rate_limited|overloaded|unreachable|quota|unauthorized))$ ]] || class=
         [ -z "$class" ] || echo "failure-class=$class" >> "$GITHUB_OUTPUT"
         # Nothing of such a run is uploaded, its summary included: the
         # place and public rule label, never the match, say what failed.
@@ -455,7 +456,7 @@ runs:
       run: |
         summary=$JOB_DIR/out/run/summary.json
         why=
-        [[ "$CLASS" =~ ^(timeout|budget|stall|agent_exit|inference_(rate_limited|overloaded|unreachable|quota|unauthorized))$ ]] || CLASS=
+        [[ "$CLASS" =~ ^(timeout|budget|stall|agent_exit|no_handback|inference_(rate_limited|overloaded|unreachable|quota|unauthorized))$ ]] || CLASS=
         if [ -n "$CLASS" ]; then
           resends=$(jq -r '.resends // 0' "$summary" 2> /dev/null) || resends=
           waited=$(jq -r '.resend_wait_s // 0' "$summary" 2> /dev/null) || waited=

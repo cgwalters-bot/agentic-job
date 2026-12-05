@@ -2058,7 +2058,9 @@ The kind is also the run action's `failure-class` output, which
 `agent.yml` and `agentic-job.yml` pass on, and which the status comment
 names (`failed (...; failure class: inference_rate_limited)`). It is one
 of `summary.json`'s failure kinds, the binary's fixed words (`FAILURE_KINDS`
-in `run/summary.rs`): `timeout`, `budget`, `stall` or `agent_exit`, or,
+in `run/summary.rs`): `timeout`, `budget`, `stall`, `agent_exit` or
+`no_handback` (the agent, reminded once, still left none of the output the
+run requires), or,
 for a model provider's failure the session could not get past
 ([harness.md](harness.md#limits)), `inference_rate_limited`,
 `inference_overloaded`, `inference_unreachable`, `inference_quota` or
@@ -2112,7 +2114,8 @@ agent's job alone is refused ([the run token](#the-run-token)). A
 dispatcher that reads `failure-class` can requeue a run that ended on
 `inference_rate_limited`, `inference_overloaded` or `inference_unreachable`,
 which a wait clears, and should not requeue one that ended on
-`inference_quota` or `inference_unauthorized`, which it will not; the
+`inference_quota` or `inference_unauthorized`, which it will not, nor
+one that ended on `no_handback`, whose agent gave up on its own; the
 `resends` and `resend_wait_s` fields of `summary.json` say how much the
 session already waited. It may requeue one that ended on
 `control_unreachable` a bounded number of times: an outage of the host

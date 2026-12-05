@@ -75,14 +75,17 @@ pub const META_INFERENCE_ADDRESS: &str = "inference_address";
 /// the fixed words `run/action.yml` lets through as its `failure-class`
 /// output, and `apply.yml`'s `conclude` into the status comment. A caller
 /// requeues on the first three inference kinds, which a wait may clear,
-/// and not on `inference_quota` or `inference_unauthorized`. The action
-/// lets no other word out of `summary.json`; [`CONTROL_UNREACHABLE`] is
-/// its own.
-pub const FAILURE_KINDS: [&str; 9] = [
+/// and not on `inference_quota` or `inference_unauthorized`, nor on
+/// `no_handback`: the agent was reminded of the output the run requires
+/// and still ended without it (`RunResult::no_handback`). The action lets
+/// no other word out of `summary.json`; [`CONTROL_UNREACHABLE`] is its
+/// own.
+pub const FAILURE_KINDS: [&str; 10] = [
     "timeout",
     "budget",
     "stall",
     "agent_exit",
+    "no_handback",
     "inference_rate_limited",
     "inference_overloaded",
     "inference_unreachable",
@@ -380,6 +383,11 @@ pub fn summarize(inputs: &Inputs) -> Value {
         // agent's own mistake: a retry may do.
         Outcome::Failure if inputs.result.is_some_and(RunResult::failed_stalled) => {
             failures.push(ended("stall", why(STALLED)));
+        }
+        // Reminded once, the agent still left no output: its own quitting,
+        // not an outage, unless a provider's failure ended it.
+        Outcome::Failure if inputs.result.is_some_and(|r| r.no_handback) => {
+            failures.push(ended("no_handback", why("the agent did not hand back")));
         }
         Outcome::Failure | Outcome::Cancelled => {
             failures.push(ended("agent_exit", why("the agent failed")));
@@ -1104,6 +1112,7 @@ mod tests {
             },
             handed_back,
             reminded: false,
+            no_handback: false,
             stalls: 0,
             stall_retries: 0,
             provider_error: None,
@@ -1686,6 +1695,11 @@ Replaced 3 inference address or agent-facing token occurrence(s) in the hand-bac
             resend_wait_s: waited,
             ..result(outcome, Some(message), false)
         };
+        let no_handback = |r: RunResult| RunResult {
+            reminded: true,
+            no_handback: true,
+            ..r
+        };
         // A run whose agent handed back after the failure is a partial
         // result at a limit, not an inference failure to repeat.
         let handed_back = RunResult {
@@ -1770,6 +1784,24 @@ Replaced 3 inference address or agent-facing token occurrence(s) in the hand-bac
                 ended(Outcome::Failure, "the agent failed", None, 2, 30),
                 "agent_exit",
                 None,
+            ),
+            // Reminded, the agent still handed back nothing: its own
+            // kind, unless a provider's failure ended the run.
+            (
+                no_handback(ended(Outcome::Failure, "no output", None, 0, 0)),
+                "no_handback",
+                None,
+            ),
+            (
+                no_handback(ended(
+                    Outcome::Failure,
+                    "no output, after the provider rate-limited a request",
+                    Some(Class::RateLimited),
+                    1,
+                    10,
+                )),
+                "inference_rate_limited",
+                Some("(the task was sent again 1 time(s), after 10s of waiting)"),
             ),
             (handed_back, "timeout", None),
             (

@@ -3832,6 +3832,7 @@ fn a_planted_link_reads_nothing_of_the_runners() {
         // synthesizing a request from the checkout change.
         assert_eq!(job.json("out/run/outcome.json"), json!({}), "{case}");
         let summary = job.json("out/run/summary.json");
+        assert_eq!(summary["failures"][0]["kind"], "no_handback", "{case}");
         let reason = summary["requests_dropped"].as_str().unwrap();
         assert!(
             reason.contains("~/out/safe-outputs.jsonl"),
