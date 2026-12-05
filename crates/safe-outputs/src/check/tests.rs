@@ -604,8 +604,9 @@ fn replacement_series_are_checked_commit_by_commit() {
         );
     }
 
-    // One commit can exceed even the former native handler default, but
-    // only when the per-patch bound is absent. The series cap is independent.
+    // One commit is held to gh-aw's default of 100 files where the bounds
+    // set none, and can exceed it only where they set more. The series cap
+    // is independent.
     let mut wide = mail("src/a.rs");
     for index in 0..100 {
         let extra = mail(&format!("src/file-{index}.rs"));
@@ -616,7 +617,7 @@ fn replacement_series_are_checked_commit_by_commit() {
         ..series(&["src/a.rs"])
     };
     policy.max_patch_bytes = None;
-    for limit in [None, Some(100)] {
+    for limit in [Some(101), None, Some(100)] {
         let push = policy
             .safe_outputs
             .push_to_pull_request_branch
@@ -625,7 +626,7 @@ fn replacement_series_are_checked_commit_by_commit() {
         push.max_patch_files = limit;
         push.replacement_max_files = 200;
         let checked = wide.check(&policy);
-        if limit.is_none() {
+        if limit == Some(101) {
             assert!(checked.errors.is_empty(), "{:?}", checked.errors);
             assert_eq!(checked.patch.unwrap().commit_files.unwrap()[0].len(), 101);
         } else {

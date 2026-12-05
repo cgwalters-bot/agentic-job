@@ -27,7 +27,9 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::contract::{EXEMPTABLE_DOT_FOLDER, PatchRules, protecting_glob};
+use crate::contract::{
+    DEFAULT_MAX_PATCH_FILES, EXEMPTABLE_DOT_FOLDER, PatchRules, protecting_glob,
+};
 
 /// The header `run` adds, naming the commit the patch is against (gh-aw's
 /// name for it).
@@ -724,9 +726,8 @@ pub fn read_patch(patch: &str, rules: &PatchRules<'_>, base_commit: &str) -> Pat
     if files.is_empty() {
         problems.push("the patch holds no change".to_owned());
     }
-    if let Some(max) = rules.max_patch_files
-        && files.len() as u64 > u64::from(max)
-    {
+    let max = rules.max_patch_files.unwrap_or(DEFAULT_MAX_PATCH_FILES);
+    if files.len() as u64 > u64::from(max) {
         problems.push(format!(
             "the patch touches {} files, over {}",
             files.len(),

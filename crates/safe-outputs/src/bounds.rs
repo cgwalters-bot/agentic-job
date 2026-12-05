@@ -13,11 +13,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 use crate::contract::{
-    DEFAULT_PROTECTED_FILES, ForgeAdmission, KB, MAX_PROTECTED_GLOBS, MAX_PULL_REQUESTS, Memory,
-    OutputLimit, PERSON_OUTPUTS, PLAIN_HTTP_PREFIX, Policy, REPO_RE, Secondary, TestEvidence,
-    UPDATE_FIELDS, allows_http, check_comment_on_duplicate, check_commit_author,
-    check_native_handlers, check_provenance_footer, check_secondary, dotted, glob,
-    validate_dot_folders, validate_protected,
+    DEFAULT_MAX_PATCH_FILES, DEFAULT_MAX_PATCH_SIZE_KB, DEFAULT_PROTECTED_FILES, ForgeAdmission,
+    KB, MAX_PATCH_ARTIFACT_BYTES, MAX_PROTECTED_GLOBS, MAX_PULL_REQUESTS, Memory, OutputLimit,
+    PERSON_OUTPUTS, PLAIN_HTTP_PREFIX, Policy, REPO_RE, Secondary, TestEvidence, UPDATE_FIELDS,
+    allows_http, check_comment_on_duplicate, check_commit_author, check_native_handlers,
+    check_provenance_footer, check_secondary, dotted, glob, validate_dot_folders,
+    validate_protected,
 };
 use crate::{CREATE_PULL_REQUEST, Forge, HIDE_COMMENT, OUTPUT_TYPES, PUSH_TO_PULL_REQUEST_BRANCH};
 
@@ -58,9 +59,11 @@ pub struct Bounds<Trigger = toml::Table> {
     pub bases: Vec<String>,
     /// The most outputs a run may hand back in all.
     pub max_outputs: u32,
-    /// The largest patch, in bytes.
+    /// The largest patch, in bytes: gh-aw's `max-patch-size` times
+    /// [`KB`], its default without it.
     pub max_patch_bytes: Option<u64>,
-    /// The most files a patch may touch.
+    /// The most files a patch may touch: gh-aw's `max-patch-files`, its
+    /// default without it.
     pub max_patch_files: Option<u32>,
     /// Files exempt from protection.
     #[serde(default)]
@@ -622,8 +625,10 @@ impl<Trigger> Bounds<Trigger> {
             "`max_patch_files` must be at least 1"
         );
         ensure!(
-            self.max_patch_bytes.is_none_or(|max| max >= KB),
-            "`max_patch_bytes` must be at least {KB}"
+            self.max_patch_bytes
+                .is_none_or(|max| (KB..=MAX_PATCH_ARTIFACT_BYTES).contains(&max)),
+            "`max_patch_bytes` must be at least {KB} and at most {MAX_PATCH_ARTIFACT_BYTES}, \
+             gh-aw's ceiling"
         );
         Ok(())
     }
@@ -734,6 +739,12 @@ fn tighter_limit<T: Ord>(own: Option<T>, other: Option<T>) -> Option<T> {
     own.into_iter().chain(other).min()
 }
 
+/// The tighter of two patch limits, an absent one being gh-aw's DEFAULT:
+/// a file that sets none is held to that, not loosened by the other's.
+fn tighter_patch_limit<T: Ord + Copy>(own: Option<T>, other: Option<T>, default: T) -> Option<T> {
+    (own.is_some() || other.is_some()).then(|| own.unwrap_or(default).min(other.unwrap_or(default)))
+}
+
 /// The names both of two `allowed` lists admit, case ignored; an absent
 /// list admits any.
 fn intersect_allowed(own: Option<Vec<String>>, other: &Option<Vec<String>>) -> Option<Vec<String>> {
@@ -839,7 +850,11 @@ pub fn intersect(mut policy: Policy, other: Policy) -> Result<Policy, Vec<String
             .own_branch_repos
             .extend(other.safe_outputs.own_branch_repos);
     }
-    policy.max_patch_bytes = tighter_limit(policy.max_patch_bytes, other.max_patch_bytes);
+    policy.max_patch_bytes = tighter_patch_limit(
+        policy.max_patch_bytes,
+        other.max_patch_bytes,
+        DEFAULT_MAX_PATCH_SIZE_KB * KB,
+    );
     policy.safe_outputs.others.retain(|name, limit| {
         if let Some(bound) = other.safe_outputs.others.get(name) {
             limit.max = limit.max.min(bound.max);
@@ -943,8 +958,16 @@ pub fn intersect(mut policy: Policy, other: Policy) -> Result<Policy, Vec<String
         (Some(mut pr), Some(bound)) => {
             pr.unprotected_dot_folders
                 .retain(|name| bound.unprotected_dot_folders.contains(name));
-            pr.max_patch_size = tighter_limit(pr.max_patch_size, bound.max_patch_size);
-            pr.max_patch_files = tighter_limit(pr.max_patch_files, bound.max_patch_files);
+            pr.max_patch_size = tighter_patch_limit(
+                pr.max_patch_size,
+                bound.max_patch_size,
+                DEFAULT_MAX_PATCH_SIZE_KB,
+            );
+            pr.max_patch_files = tighter_patch_limit(
+                pr.max_patch_files,
+                bound.max_patch_files,
+                DEFAULT_MAX_PATCH_FILES,
+            );
             pr.ready_when_complete &= bound.ready_when_complete;
             pr.allowed = intersect_allowed(pr.allowed, &bound.allowed);
             for name in bound.protected_files {
@@ -995,8 +1018,16 @@ pub fn intersect(mut policy: Policy, other: Policy) -> Result<Policy, Vec<String
             let replacement_files =
                 tighter_limit(push.replacement_files(), bound.replacement_files());
             push.ready_when_complete &= bound.ready_when_complete;
-            push.max_patch_size = tighter_limit(push.max_patch_size, bound.max_patch_size);
-            push.max_patch_files = tighter_limit(push.max_patch_files, bound.max_patch_files);
+            push.max_patch_size = tighter_patch_limit(
+                push.max_patch_size,
+                bound.max_patch_size,
+                DEFAULT_MAX_PATCH_SIZE_KB,
+            );
+            push.max_patch_files = tighter_patch_limit(
+                push.max_patch_files,
+                bound.max_patch_files,
+                DEFAULT_MAX_PATCH_FILES,
+            );
             push.replacement_max_files = if replacement_files == push.max_patch_files {
                 0
             } else {
@@ -1114,6 +1145,10 @@ events = ["issues"]
                 "allow_http may not name \"github.com\"",
             ),
             ("max_patch_bytes = 10", "`max_patch_bytes` must be at least"),
+            (
+                "max_patch_bytes = 10485761",
+                "at most 10485760, gh-aw's ceiling",
+            ),
         ] {
             let key = change.split(' ').next().unwrap();
             let text: String = BOUNDS

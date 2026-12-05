@@ -2127,12 +2127,13 @@ mod tests {
             };
             config.max_patch_files = Some(100);
             assert!(!handback.check_against(&policy).ok);
-            policy
+            let config = policy
                 .safe_outputs
                 .push_to_pull_request_branch
                 .as_mut()
-                .unwrap()
-                .max_patch_files = None;
+                .unwrap();
+            config.max_patch_files = Some(102);
+            config.replacement_max_files = 1000;
             let verdict = handback.check_against(&policy);
             assert!(verdict.ok, "{:?}", verdict.errors);
             assert_eq!(verdict.checkpoint.as_ref(), Some(&open));

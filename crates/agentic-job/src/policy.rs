@@ -5920,6 +5920,12 @@ max_patch_files = 10
             ((None, None), (None, None), (None, None)),
             ((None, None), (Some(4096), Some(3)), (Some(4096), Some(3))),
             ((Some(4096), Some(3)), (None, None), (Some(4096), Some(3))),
+            // Unset is gh-aw's default, which a looser limit does not widen.
+            (
+                (None, None),
+                (Some(10 << 20), Some(1000)),
+                (Some(4 << 20), Some(100)),
+            ),
             (
                 (Some(8192), Some(3)),
                 (Some(4096), Some(10)),

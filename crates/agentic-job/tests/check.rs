@@ -897,8 +897,7 @@ fn collected_patches_obey_exact_byte_and_file_limits() {
             1,
         );
     let bytes = patch.len();
-    // Within no caller limit, but its paths alone fill more than the
-    // report apply reads.
+    // Over gh-aw's default patch size, which holds without a caller limit.
     let wide = (0..18_000).fold(patch.clone(), |mut wide, n| {
         let path = format!("wide/{}{n}", "x".repeat(240));
         wide.push_str(&format!(
@@ -928,13 +927,14 @@ fn collected_patches_obey_exact_byte_and_file_limits() {
             Some("the patch touches 2 files, over 1".to_owned()),
         ),
         (
-            "report over its limit",
+            "over gh-aw's default size",
             &wide,
             None,
             None,
             Some(format!(
-                "the check report exceeds {} bytes",
-                safe_outputs::apply::MAX_REPORT_BYTES
+                "is {} bytes, over {}",
+                wide.len(),
+                safe_outputs::contract::DEFAULT_MAX_PATCH_SIZE_KB * safe_outputs::contract::KB
             )),
         ),
     ] {

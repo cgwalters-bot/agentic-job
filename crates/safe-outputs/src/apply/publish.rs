@@ -63,7 +63,7 @@ use crate::collect::markdown::outside_code;
 use crate::collect::sanitize::{
     JS_SPACE, Mentions, is_js_space, js_trim, sanitize_with, utf16_len, utf16_prefix,
 };
-use crate::contract::{Policy, handler_patch_size_kib};
+use crate::contract::{DEFAULT_MAX_PATCH_FILES, Policy, handler_patch_size_kib};
 use crate::{CREATE_PULL_REQUEST, CREATE_REVIEW_COMMENT, PUSH_TO_PULL_REQUEST_BRANCH};
 
 /// What this publishes of one type, as gh-aw's handler does.
@@ -1234,7 +1234,7 @@ struct PushRequest {
     patch: Vec<u8>,
     files: Vec<String>,
     /// `max_patch_size`, which bounds the changed files too.
-    max_kb: Option<u64>,
+    max_kb: u64,
     allow_workflows: bool,
     /// How gh-aw's handler ends it before it reads the forge, if it does.
     early: Option<Early>,
@@ -1766,9 +1766,8 @@ fn pull_request_failure(
     files: &[String],
 ) -> Option<String> {
     let count = files.len() as u64;
-    if let Some(max_files) = positive(config, "max_patch_files")
-        && count > max_files
-    {
+    let max_files = positive(config, "max_patch_files").unwrap_or(DEFAULT_MAX_PATCH_FILES.into());
+    if count > max_files {
         return Some(format!(
             "E003: Cannot create pull request with more than {max_files} files (received {count}). \
              To increase the limit, set `max-patch-files: {count}` (or higher) under \
@@ -1797,13 +1796,13 @@ fn positive(config: &Map<String, Value>, key: &str) -> Option<u64> {
 /// Why the handlers that carry a patch fail BYTES for its size under
 /// CONFIG, if they do.
 fn patch_size_failure(config: &Map<String, Value>, bytes: &[u8]) -> Option<String> {
-    let max_kb = configured_patch_size(config)?;
+    let max_kb = configured_patch_size(config);
     let kb = (bytes.len() as u64).div_ceil(1024);
     (kb > max_kb)
         .then(|| format!("Patch size ({kb} KB) exceeds maximum allowed size ({max_kb} KB)"))
 }
 
-fn configured_patch_size(config: &Map<String, Value>) -> Option<u64> {
+fn configured_patch_size(config: &Map<String, Value>) -> u64 {
     handler_patch_size_kib(config.get("max_patch_size").and_then(Value::as_u64))
 }
 
@@ -3403,7 +3402,7 @@ fn push_outcome(
             committer: Some(ACTIONS_COMMITTER),
             // So that the commit is the same whenever it is made.
             at_author_date: true,
-            max_changed_kb: push.max_kb,
+            max_changed_kb: Some(push.max_kb),
         },
         None,
     );
@@ -6021,13 +6020,15 @@ mod tests {
     }
 
     #[test]
-    fn native_publication_does_not_restore_unset_patch_limits() {
+    fn native_publication_takes_gh_aws_defaults_for_unset_patch_limits() {
         let (root, dir, mut handlers) = pull_request_case_with_files(101);
         let mut policy = policy();
         policy.max_patch_bytes = None;
         let pr = policy.safe_outputs.create_pull_request.as_mut().unwrap();
         pr.max_patch_size = None;
-        pr.max_patch_files = None;
+        // So that apply's own reading of the patch admits it: the handler
+        // is what this holds to gh-aw's defaults.
+        pr.max_patch_files = Some(102);
         handlers[CREATE_PULL_REQUEST]
             .as_object_mut()
             .unwrap()
@@ -6048,13 +6049,18 @@ mod tests {
         };
         let fork = root.path().join(format!("{FORK}.git"));
         // Run refusals before success so each attempt starts without a pushed branch.
-        for limit in [
-            Some(("max_patch_files", 100, "more than 100 files")),
-            Some(("max_patch_size", 1, "exceeds maximum allowed size")),
-            None,
-        ] {
+        // (the handler's settings, why it refuses the 102 files)
+        let cases: [(&[(&str, u64)], _); 3] = [
+            (&[], Some("more than 100 files (received 102)")),
+            (
+                &[("max_patch_files", 102), ("max_patch_size", 1)],
+                Some("exceeds maximum allowed size"),
+            ),
+            (&[("max_patch_files", 102)], None),
+        ];
+        for (settings, limit) in cases {
             let mut handlers = handlers.clone();
-            if let Some((key, cap, _)) = limit {
+            for (key, cap) in settings {
                 handlers[CREATE_PULL_REQUEST][key] = json!(cap);
             }
             let records = tempfile::tempdir().unwrap();
@@ -6080,7 +6086,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(ok, limit.is_none());
-            if let Some((_, _, want)) = limit {
+            if let Some(want) = limit {
                 assert!(
                     read_json(&path("errors.json"))["failures"][0]["error"]
                         .as_str()

@@ -7,6 +7,8 @@
 use std::fmt::Write;
 use std::path::Path;
 
+use safe_outputs::contract::DEFAULT_MAX_PATCH_FILES;
+
 use super::handback::{
     AGENT_OUTCOME, AGENT_OUTPUTS, MAX_LINES, MAX_OUTCOME_BYTES, MAX_OUTPUTS_BYTES,
     OUTCOME_CHECKPOINT,
@@ -91,9 +93,10 @@ fn patch_rules(rules: &PatchRules<'_>) -> String {
             globs.join(", ")
         );
     }
-    let file_refusal = rules.max_patch_files.map_or_else(String::new, |max| {
-        format!("a change to more than {max} files, and ")
-    });
+    let file_refusal = format!(
+        "a change to more than {} files, and ",
+        rules.max_patch_files.unwrap_or(DEFAULT_MAX_PATCH_FILES)
+    );
     let _ = write!(
         text,
         "{ALWAYS_PROTECTED}. So is {file_refusal}one that \
@@ -241,7 +244,7 @@ pub fn hand_back(
             text,
             "- Change: what you change, add or delete in `{}` (ignored files excepted), left \
              uncommitted and unpushed, is {} as one patch against the commit you started \
-             from, of at most {} KiB{}. A protected path or a refused kind of file \
+             from, of at most {} KiB and {} files. A protected path or a refused kind of file \
              gets the whole change refused: leave that part out and say so, unless it is all \
              the task asks for.",
             checkout.display(),
@@ -250,9 +253,7 @@ pub fn hand_back(
                 None => "proposed as a pull request".to_owned(),
             },
             policy.patch_read_limit() / (KIB as u64),
-            rules
-                .max_patch_files
-                .map_or_else(String::new, |max| format!(" and {max} files")),
+            rules.max_patch_files.unwrap_or(DEFAULT_MAX_PATCH_FILES),
         ),
         _ => writeln!(
             text,

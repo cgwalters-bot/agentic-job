@@ -111,6 +111,13 @@ const MAX_DISCUSSION_CATEGORY: usize = 64;
 /// gh-aw states a patch's size cap in units of this many bytes.
 pub const KB: u64 = 1024;
 
+/// gh-aw's `max-patch-size` where none is set, and the most its schema
+/// takes, in KB; and its `max-patch-files` where none is set
+/// (actions/setup/js/create_pull_request.cjs in github/gh-aw).
+pub const DEFAULT_MAX_PATCH_SIZE_KB: u64 = 4096;
+pub const MAX_PATCH_SIZE_KB: u64 = 10240;
+pub const DEFAULT_MAX_PATCH_FILES: u32 = 100;
+
 /// The ceilings of `[github.memory]`: gh-aw's repo-memory defaults, 100 files of
 /// 100 KB each (docs/src/content/docs/reference/repo-memory.md in
 /// github/gh-aw), and a total that keeps the hand-back small.
@@ -434,8 +441,9 @@ pub(crate) fn check_secondary(
         "secondary_pull_request.max must be {MAX_PULL_REQUESTS}"
     );
     ensure!(
-        max_patch_bytes >= MIN_SECONDARY_PATCH_BYTES,
-        "secondary_pull_request.max_patch_bytes must be at least {MIN_SECONDARY_PATCH_BYTES}"
+        (MIN_SECONDARY_PATCH_BYTES..=MAX_PATCH_ARTIFACT_BYTES).contains(&max_patch_bytes),
+        "secondary_pull_request.max_patch_bytes must be at least {MIN_SECONDARY_PATCH_BYTES} \
+         and at most {MAX_PATCH_ARTIFACT_BYTES}"
     );
     ensure!(
         max_patch_files >= MIN_SECONDARY_PATCH_FILES,
@@ -1327,10 +1335,12 @@ pub struct PullRequest {
     pub allowed: Option<Vec<String>>,
 }
 
-/// Preserve the legacy handler default for an explicit zero in JSON.
-/// Bounds TOML never generates zero; an omitted setting has no handler limit.
-pub(crate) fn handler_patch_size_kib(configured: Option<u64>) -> Option<u64> {
-    configured.map(|kib| if kib == 0 { 4096 } else { kib })
+/// The handlers' `max_patch_size`, in KB, as gh-aw's read it: an omitted
+/// or zero setting is [`DEFAULT_MAX_PATCH_SIZE_KB`].
+pub fn handler_patch_size_kib(configured: Option<u64>) -> u64 {
+    configured
+        .filter(|kib| *kib > 0)
+        .unwrap_or(DEFAULT_MAX_PATCH_SIZE_KB)
 }
 
 /// `push_to_pull_request_branch`'s configuration, in gh-aw's names but
@@ -1507,19 +1517,19 @@ impl SafeOutputs {
     }
 }
 
-/// The existing apply guard's patch ceiling. Bound whole-file reads even
-/// without a caller byte limit so an oversized patch cannot exhaust memory.
-pub const MAX_PATCH_ARTIFACT_BYTES: u64 = 64 << 20;
+/// The largest patch any policy admits: gh-aw's [`MAX_PATCH_SIZE_KB`].
+pub const MAX_PATCH_ARTIFACT_BYTES: u64 = MAX_PATCH_SIZE_KB * KB;
 
 /// The existing apply trial's transport ceiling for replacement JSON.
 pub const MAX_REPLACEMENT_ARTIFACT_BYTES: u64 = 4 << 20;
 
 impl Policy {
+    /// `max_patch_bytes`, gh-aw's default without it, and never over its
+    /// ceiling.
     pub fn patch_read_limit(&self) -> u64 {
         self.max_patch_bytes
-            .map_or(MAX_PATCH_ARTIFACT_BYTES, |max| {
-                max.min(MAX_PATCH_ARTIFACT_BYTES)
-            })
+            .unwrap_or(DEFAULT_MAX_PATCH_SIZE_KB * KB)
+            .min(MAX_PATCH_ARTIFACT_BYTES)
     }
 
     pub fn replacement_read_limit(&self) -> u64 {

@@ -227,8 +227,9 @@ passed check, not that a pull request was opened.
 
 Replace the host, repository, base and fork with your own values. Keep the
 one-file and one-output limits for this trial. This example sets an explicit
-byte limit. Omitting `max_patch_bytes` leaves it to the organization bounds
-and artifact ceilings, as described in [configuration files](stable-interfaces.md#configuration-files).
+byte limit. Omitting `max_patch_bytes` takes gh-aw's default of 4 MiB, or the
+organization bounds' limit where that is tighter, as described in
+[differences from gh-aw](safe-outputs.md#differences-from-gh-aw).
 
 ```toml
 hosts = ["forge.example"]

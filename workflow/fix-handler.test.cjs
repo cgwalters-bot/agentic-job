@@ -38,7 +38,7 @@ test('scripted fix from a different caller layout reaches the target checkout an
       git(work, 'config', 'user.name', 'Test');
       git(work, 'config', 'user.email', 'test@example.invalid');
       git(work, 'checkout', '-qb', 'main');
-      writeFileSync(join(work, 'target.txt'), 'before\n'.repeat(750_000)); // Larger than gh-aw's default.
+      writeFileSync(join(work, 'target.txt'), 'before\n'.repeat(750_000)); // Larger than gh-aw's default; the bounds raise it.
       git(work, 'add', '.');
       git(work, 'commit', '-qm', 'base');
       const head = git(work, 'rev-parse', 'HEAD');
@@ -65,7 +65,7 @@ test('scripted fix from a different caller layout reaches the target checkout an
       const workflow = readFileSync(join(__dirname, '../.github/workflows/apply.yml'), 'utf8');
       const section = workflow.split("- name: Write the handlers' configuration\n")[1].split('\n      - ')[0];
       const shell = section.split('run: |\n')[1].split('\n').filter(line => line.startsWith('          ')).map(line => line.slice(10)).join('\n');
-      writeFileSync(join(outputs, 'config.json'), JSON.stringify({ push_to_pull_request_branch: { target: '42', head } }));
+      writeFileSync(join(outputs, 'config.json'), JSON.stringify({ push_to_pull_request_branch: { target: '42', head, max_patch_size: 10240 } }));
       const configResult = spawnSync('bash', ['-euo', 'pipefail', '-c', shell], { cwd: work, encoding: 'utf8',
         env: { ...process.env, GITHUB_ENV: join(root, 'env'), OUTPUT_REPO: 'Owner/Target', ITEM_REPO: 'Owner/Target', REPO: 'Owner/Target', BASE: 'agent-run-7',
           FORK: 'bot/target', BRANCH_PREFIX: '', READY: '', PARTIAL: '', TITLE_PREFIX: '', COMMENT_TARGET: '', PULL_REQUEST: '{}',

@@ -36,7 +36,7 @@ test('project boundary refusal fails the apply job', () => {
   }
 });
 
-test('patch limits the bounds leave out are none in the pinned pull request handler', async () => {
+test('patch limits the bounds leave out are gh-aw defaults in the pinned pull request handler', async () => {
   const repo = 'owner/source';
   const files = 101;
   const base = '5fffa916418485beea9050be41cc38857f49c3a1';
@@ -47,7 +47,7 @@ test('patch limits the bounds leave out are none in the pinned pull request hand
   const { enforcePullRequestLimits } = require(join(js, 'create_pull_request.cjs'));
   // [bounds' limits, the size and file count the handler logs, whether the patch passes]
   for (const [limits, size, count, ok] of [
-    ['', Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, true],
+    ['', 4096, 100, false],
     ['max_patch_bytes = 102400\nmax_patch_files = 50\n', 100, 50, false],
   ]) {
     const work = mkdtempSync(join(homedir(), 'limits-test-'));
@@ -73,7 +73,7 @@ test('patch limits the bounds leave out are none in the pinned pull request hand
       assert.equal(checked.status, ok ? 0 : 1, checked.stderr);
       const report = JSON.parse(readFileSync(file('report.json'), 'utf8'));
       if (ok) assert.equal(report.patch.files.length, files);
-      else assert.match(report.errors.join('\n'), /touches 101 files, over 50/);
+      else assert.match(report.errors.join('\n'), new RegExp(`touches 101 files, over ${count}`));
       writeFileSync(file('config.json'), JSON.stringify(JSON.parse(policy.stdout).safe_outputs));
       const configured = spawnSync('bash', ['-euo', 'pipefail', '-c', configStep], { encoding: 'utf8', env: {
         ...process.env, GH_AW_TMP: work, GITHUB_ENV: file('env'), REPO: repo, OUTPUT_REPO: repo, ITEM_REPO: repo,

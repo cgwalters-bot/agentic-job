@@ -15,7 +15,7 @@ use serde_json::value::RawValue;
 
 use super::replacement::read_mail;
 use crate::Forge;
-use crate::contract::{COMMIT_RE, Kind, PatchRules, Policy, handler_patch_size_kib};
+use crate::contract::{COMMIT_RE, KB, Kind, PatchRules, Policy, handler_patch_size_kib};
 
 pub mod artifact;
 
@@ -115,9 +115,9 @@ fn check_policy_up_to(
             .min(policy.max_outputs)
             .min(max_steps),
         base_commit,
-        handler_patch_size_kib(pr.max_patch_size).map_or(policy.patch_read_limit(), |kib| {
-            policy.patch_read_limit().min(kib.saturating_mul(1024))
-        }),
+        policy
+            .patch_read_limit()
+            .min(handler_patch_size_kib(pr.max_patch_size).saturating_mul(KB)),
         &rules,
         inspect,
     )

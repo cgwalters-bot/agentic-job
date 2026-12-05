@@ -38,7 +38,9 @@ comment; a real agent needs a task asking for that comment. Use the calling repo
 [`issues: write`](workflow.md#the-apply-job-and-its-token), which the example grants.
 
 On GitLab or Forgejo, use its host and `[gitlab.outputs]` or `[forgejo.outputs]`.
-Unlisted types are disabled. Set patch byte and file limits for code changes.
+Unlisted types are disabled. A patch is held to gh-aw's limits: `max_patch_bytes`
+(default 4 MiB, at most 10 MiB) and `max_patch_files` (default 100); see
+[differences from gh-aw](#differences-from-gh-aw).
 Organization bounds can only narrow caller bounds.
 
 ## What the agent does
@@ -382,6 +384,28 @@ jq -n --slurpfile policy policy.json '{policy: $policy[0], server: "https://forg
 
 `item_kind` is `issue` or `pull-request`. Inline GitLab findings also need
 `review_head`. Never take a credential destination from producer output.
+
+## Differences from gh-aw
+
+Patch limits follow gh-aw's `max-patch-size` and `max-patch-files`
+([create_pull_request.cjs](https://github.com/github/gh-aw/blob/main/actions/setup/js/create_pull_request.cjs),
+[push_to_pull_request_branch.cjs](https://github.com/github/gh-aw/blob/main/actions/setup/js/push_to_pull_request_branch.cjs)):
+4096 KB and 100 files where the bounds set none, and at most 10240 KB. Both
+handlers check the patch's size and, on GitHub, a push also checks the size of
+its changed files once applied, with gh-aw's error texts; Forgejo and GitLab
+publishers check only the patch. These are the only differences:
+
+| What | Here | Why |
+| --- | --- | --- |
+| Patch size setting | `max_patch_bytes`, in bytes; the handler gets it in KB, rounded down. Bounds over the ceiling are refused, not clamped | Existing bounds keep parsing |
+| Patch reads | The run and `check` read a patch only up to `max_patch_bytes`, in exact bytes | Bounds what is read from the untrusted producer; the publishers' own checks are gh-aw's |
+| `max_patch_files` on a push | Also bounds each pushed commit | One rule for every patch `check` reads |
+| Requests file | At most 1 MiB and 1,000 nonblank lines | Bounds what the check and apply jobs read from the untrusted producer |
+| Replacement series, stack, checkpoint | 4 MiB, 1 MiB and 8 KiB | Our own outputs; gh-aw has no counterpart |
+| Memory and test evidence | The `[github.memory]` and `[github.test_evidence]` ceilings | gh-aw's repo-memory file defaults, and our own evidence format |
+
+Forge API limits on bodies, titles and labels, and read guards on forge
+responses, are kept as well.
 
 ## Further reference
 
