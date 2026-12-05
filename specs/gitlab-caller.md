@@ -155,6 +155,10 @@ limit and `deny_unknown_fields` as `Record`
 }
 ```
 
+Its `dispatched_at` and `deadline` are illustrative, and fetch refuses a
+deadline that has passed: a real record takes the dispatch job's current
+timestamps.
+
 ### Re-deriving the record from the API
 
 The fetch job holds only a read token for the producer project. It takes
@@ -321,6 +325,10 @@ guide's literal pin predates it, so choose a newer release and verify it
 as there (the paragraph after the
 [guide's pipeline](../docs/gitlab.md#minimal-deterministic-pipeline);
 [pinned release binaries](../docs/gitlab.md#pinned-release-binaries)).
+v0.6.19 is known to work for the policy, collect and staged check steps
+below: its manifest and binary were verified that way, and those commands ran
+with it. It is not necessarily the earliest such release, and that run
+did not publish a merge request.
 
 The commands, one group per job, with every required flag. They are not a
 pipeline: the jobs' `needs:`, artifacts, tags and environments follow the
