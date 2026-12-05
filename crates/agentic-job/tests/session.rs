@@ -2474,6 +2474,7 @@ fn a_turn_that_ends_without_the_required_output() {
       {"say": "Handed back."}
     ]"#;
     const NOTHING: &str = r#"[{"say": "Done, I think."}]"#;
+    const QUOTA: &str = r#"[{"fail": "You exceeded your current quota, please check your plan and billing details."}]"#;
     let at_the_limit = format!(r#"[{}, {{"sleep": 60}}]"#, use_requests(100));
     let near_the_limit = format!(r#"[{}, {{"sleep": 60}}]"#, use_requests(95));
     struct Case<'a> {
@@ -2487,6 +2488,9 @@ fn a_turn_that_ends_without_the_required_output() {
         message: Option<&'a str>,
         /// The prompts the session sent as notices.
         notices: &'a [&'a str],
+        /// The result's `no_handback` and `provider_error`.
+        no_handback: bool,
+        class: Option<&'a str>,
     }
     let cases = [
         Case {
@@ -2499,6 +2503,8 @@ fn a_turn_that_ends_without_the_required_output() {
             result: "success",
             message: None,
             notices: &[],
+            no_handback: false,
+            class: None,
         },
         Case {
             name: "the reminder has the agent leave its output",
@@ -2510,6 +2516,8 @@ fn a_turn_that_ends_without_the_required_output() {
             result: "success",
             message: None,
             notices: &["reminder"],
+            no_handback: false,
+            class: None,
         },
         Case {
             name: "the agent leaves no output even after the reminder",
@@ -2521,6 +2529,22 @@ fn a_turn_that_ends_without_the_required_output() {
             result: "failure",
             message: Some("without the output the run requires, even after a reminder"),
             notices: &["reminder"],
+            no_handback: true,
+            class: None,
+        },
+        // The provider's failure, not the missing output, ended the run.
+        Case {
+            name: "the provider fails the reminder",
+            script: NOTHING,
+            later: QUOTA,
+            output: Some(OUTPUT),
+            count_requests: false,
+            status: 1,
+            result: "failure",
+            message: Some("exceeded your current quota"),
+            notices: &["reminder"],
+            no_handback: false,
+            class: Some("quota"),
         },
         Case {
             name: "a run that requires no output is not reminded",
@@ -2532,6 +2556,8 @@ fn a_turn_that_ends_without_the_required_output() {
             result: "success",
             message: None,
             notices: &[],
+            no_handback: false,
+            class: None,
         },
         Case {
             name: "a limit reached during the reminder stops it",
@@ -2543,6 +2569,8 @@ fn a_turn_that_ends_without_the_required_output() {
             result: "budget",
             message: Some("used 100 of 100 model requests; cancelled"),
             notices: &["reminder"],
+            no_handback: false,
+            class: None,
         },
         Case {
             name: "near a limit during the reminder, the agent is asked to hand back",
@@ -2554,6 +2582,8 @@ fn a_turn_that_ends_without_the_required_output() {
             result: "budget",
             message: Some("model requests; cancelled"),
             notices: &["reminder", "hand back"],
+            no_handback: false,
+            class: None,
         },
     ];
     for c in cases {
@@ -2578,6 +2608,8 @@ fn a_turn_that_ends_without_the_required_output() {
         }
         let reminded = !c.notices.is_empty();
         assert_eq!(r.result["reminded"], reminded, "{name}");
+        assert_eq!(r.result["no_handback"], c.no_handback, "{name}");
+        assert_eq!(r.result["provider_error"], json!(c.class), "{name}");
         assert_eq!(r.notices(), c.notices, "{name}");
         if reminded {
             assert!(

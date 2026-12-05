@@ -129,6 +129,7 @@ refusal on the same host will fail again.
 | `budget` | The run went over its budget. | read the summary |
 | `stall` | A turn sent nothing for the stall timeout, twice. | read the summary |
 | `agent_exit` | The agent's process exited. | read the summary |
+| `no_handback` | The agent ended its turn without the output the run requires, was reminded once, and ended again without it. | no |
 | `inference_rate_limited` | The inference service rate-limited the run. | yes, after a wait |
 | `inference_overloaded` | The inference service was overloaded. | yes, after a wait |
 | `inference_unreachable` | The inference service could not be reached. | yes, after a wait |

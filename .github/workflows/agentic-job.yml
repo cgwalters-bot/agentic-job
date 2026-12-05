@@ -433,9 +433,11 @@ on:
       failure-class:
         description: >-
           What a run that did not end well ended on, as one of the run action's fixed failure
-          kinds: `timeout`, `budget`, `stall`, `agent_exit`, or a model provider's failure the
-          session could not get past, `inference_rate_limited`, `inference_overloaded`,
-          `inference_unreachable` (a wait may clear these three: a dispatcher may requeue the run),
+          kinds: `timeout`, `budget`, `stall`, `agent_exit`, `no_handback` (the agent, reminded
+          once, still left none of the output the run requires: do not requeue), or a model
+          provider's failure the session could not get past, `inference_rate_limited`,
+          `inference_overloaded`, `inference_unreachable` (a wait may clear these three: a
+          dispatcher may requeue the run),
           `inference_quota` or `inference_unauthorized` (it will not: do not), or
           `control_unreachable` (the host check before the run could not reach a host outside the
           runner after its retries, so the agent never started; a dispatcher may requeue the run a

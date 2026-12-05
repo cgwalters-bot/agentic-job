@@ -274,6 +274,10 @@ pub struct RunResult {
     /// requires, and was reminded once.
     #[serde(default)]
     pub reminded: bool,
+    /// The run failed because the agent, reminded, still left none of the
+    /// output the run requires (`no_handback` in the summary).
+    #[serde(default)]
+    pub no_handback: bool,
     /// How many times the task's turn stalled (`AgentSpec::stall_timeout`),
     /// and how many times it was sent again after one.
     #[serde(default)]
@@ -330,6 +334,7 @@ impl RunResult {
             limits,
             handed_back: false,
             reminded: false,
+            no_handback: false,
             stalls: 0,
             stall_retries: 0,
             provider_error: None,
@@ -756,6 +761,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         mut message,
         handed_back,
         reminded,
+        mut no_handback,
         mut class,
         ..
     } = ended;
@@ -769,12 +775,14 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         outcome = Outcome::Failure;
         message = Some(e);
         class = None;
+        no_handback = false;
     }
     // A bridge whose serve could not be revoked is left open: no result
     // of such a session stands.
     if let Err(e) = &revoked {
         outcome = Outcome::Failure;
         message = Some(format!("{e:#}"));
+        no_handback = false;
     }
     // Why it didn't succeed, unless the digest already said.
     if let (Outcome::Failure, Some(m)) = (outcome, &message)
@@ -797,6 +805,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         // A transcript that couldn't be written fails the run all the same.
         handed_back: handed_back && outcome != Outcome::Failure,
         reminded,
+        no_handback: no_handback && outcome == Outcome::Failure,
         stalls: stalls.seen.load(Ordering::Relaxed),
         stall_retries: stalls.retried.load(Ordering::Relaxed),
         // A run that ended well got past the provider's failure.
@@ -1001,6 +1010,8 @@ struct Ended {
     errored: bool,
     /// The agent was reminded of the output the run requires.
     reminded: bool,
+    /// The agent ended its reminder's turn still without that output.
+    no_handback: bool,
     /// The model provider's failure the turn ended on, by class; none
     /// when it ended on nothing of the kind.
     class: Option<Class>,
@@ -1016,6 +1027,7 @@ impl Ended {
             handed_back: false,
             errored: false,
             reminded: false,
+            no_handback: false,
             class: None,
         }
     }
@@ -1073,6 +1085,7 @@ impl Ended {
             .unwrap_or_default();
         Ended {
             class,
+            reminded: self.reminded,
             ..Ended::failure(format!(
                 "{AGENT_EXITED} ({status}){of}{last_words}{request}"
             ))
@@ -1090,6 +1103,7 @@ impl Ended {
             handed_back: false,
             errored: false,
             reminded: false,
+            no_handback: false,
             class: None,
         }
     }
@@ -1113,6 +1127,7 @@ impl Ended {
             handed_back,
             errored: false,
             reminded: false,
+            no_handback: false,
             class: None,
         }
     }
@@ -2054,6 +2069,7 @@ async fn remind(
         Ok(None) => reminded,
         Ok(Some(_)) => Ended {
             reminded: true,
+            no_handback: true,
             stop_reason: reminded.stop_reason,
             ..Ended::failure(NO_OUTPUT.to_owned())
         },
@@ -2511,6 +2527,7 @@ fn prompt_result(r: Result<PromptResponse, agent_client_protocol::Error>, tap: &
                 handed_back: false,
                 errored: false,
                 reminded: false,
+                no_handback: false,
                 class: None,
             };
             match tap.refusal().filter(|_| outcome == Outcome::Success) {
