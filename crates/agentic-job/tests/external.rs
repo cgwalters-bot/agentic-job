@@ -2,6 +2,9 @@
 //! live beside the correlation implementation; no external dispatch is made.
 #![allow(clippy::unwrap_used)]
 
+#[path = "support/doc.rs"]
+mod doc;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -490,14 +493,10 @@ fn check_stages_a_receipted_patch_and_log_or_refuses() {
 
 /// Run in GitLab caller pipeline PIPELINE, with no GitHub context.
 fn gitlab_command(dir: &Path, pipeline: &str, args: &[&str]) -> Output {
-    gitlab_caller_command(dir, pipeline)
+    gitlab_caller(BIN, dir, pipeline)
         .args(args)
         .output()
         .unwrap()
-}
-
-fn gitlab_caller_command(dir: &Path, pipeline: &str) -> Command {
-    gitlab_caller(BIN, dir, pipeline)
 }
 
 /// Run PROGRAM in GitLab caller pipeline PIPELINE, with no GitHub context.
@@ -561,7 +560,7 @@ fn gitlab_fetch_refuses_another_caller_pipeline_and_a_missing_token_before_any_r
     // A named authority file must hold one; an empty one is no fallback
     // to the built-in roots.
     std::fs::write(dir.join("empty.pem"), "").unwrap();
-    let output = gitlab_caller_command(dir, "5001")
+    let output = gitlab_caller(BIN, dir, "5001")
         .args(fetch)
         .env("GITLAB_READ_TOKEN", "read-only-fixture")
         .env("AGENTIC_JOB_GITLAB_CA_FILE", "empty.pem")
@@ -872,7 +871,7 @@ fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_
     )
     .unwrap();
     let publish = || {
-        gitlab_caller_command(dir, "5001")
+        gitlab_caller(BIN, dir, "5001")
             .args([
                 "apply",
                 "--forge",
@@ -937,24 +936,36 @@ fn documented_gitlab_draft_example_stages_under_its_own_bounds() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let spec = std::fs::read_to_string(root.join("specs/gitlab-caller.md")).unwrap();
     let guide = std::fs::read_to_string(root.join("docs/gitlab.md")).unwrap();
-    let blocks = |doc: &str, fence: &str| -> Vec<String> {
-        doc.split(fence)
-            .skip(1)
-            .map(|rest| rest.split("```").next().unwrap().to_owned())
-            .collect()
+    let [record] = doc::blocks(
+        doc::section(&spec, "## The caller-owned record"),
+        "```json\n",
+    )[..] else {
+        panic!("the record section should have one record example");
     };
-    let [record] = &blocks(&spec, "```json\n")[..] else {
-        panic!("the spec should have one record example");
+    let jobs = doc::section(&spec, "## Where re-check and apply run");
+    let [bounds] = doc::blocks(jobs, "```toml\n")[..] else {
+        panic!("the jobs section should have one bounds example");
     };
-    let [bounds] = &blocks(&spec, "```toml\n")[..] else {
-        panic!("the spec should have one bounds example");
+    let [commands] = doc::blocks(jobs, "```sh\n")[..] else {
+        panic!("the jobs section should have one command example");
     };
-    let [commands] = &blocks(&spec, "```sh\n")[..] else {
-        panic!("the spec should have one command example");
+    let [comment_only] = doc::blocks(doc::section(&guide, "## Bounds"), "```toml\n")[..] else {
+        panic!("the guide's bounds section should have one bounds example");
     };
-    let [_, comment_only] = &blocks(&guide, "```toml\n")[..] else {
-        panic!("docs/gitlab.md should have isolation and bounds examples");
+    let [pipeline] = doc::blocks(
+        doc::section(&guide, "## Minimal deterministic pipeline"),
+        "```yaml\n",
+    )[..] else {
+        panic!("the guide's pipeline section should have one pipeline");
     };
+    let pipeline = &yaml_rust2::YamlLoader::load_from_str(pipeline).unwrap()[0];
+    let guide_policy = pipeline[".agentic-job"]["before_script"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .filter_map(|line| line.as_str())
+        .find(|line| line.contains("agentic-job\" policy "))
+        .expect("the guide's jobs compile a policy");
     // The commands from the GROUP comment up to the next group's.
     let group = |name: &str| -> String {
         let start = commands
@@ -1027,11 +1038,30 @@ fn documented_gitlab_draft_example_stages_under_its_own_bounds() {
     );
 
     // With the guide's output flags, which alone decide this refusal.
-    const ONE_DRAFT: &str = "--outputs create_pull_request --max-outputs 1";
-    let policy = group("policy");
-    assert!(policy.contains(ONE_DRAFT), "{policy}");
+    const OUTPUT_FLAGS: [&str; 2] = ["--outputs", "--max-outputs"];
+    let words = |command: &str| -> Vec<String> {
+        command
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .flat_map(|line| line.trim_end_matches('\\').split_whitespace())
+            .map(str::to_owned)
+            .collect()
+    };
+    // Where the value of flag NAME is in WORDS.
+    let value = |words: &[String], name: &str| -> usize {
+        let at = words.iter().position(|word| word == name);
+        at.unwrap_or_else(|| panic!("no {name} in {words:?}")) + 1
+    };
+    let guide_policy = words(guide_policy);
+    let mut policy = words(&group("policy"));
+    for name in OUTPUT_FLAGS {
+        let guide_value = &guide_policy[value(&guide_policy, name)];
+        let at = value(&policy, name);
+        assert_ne!(&policy[at], guide_value, "{name}");
+        policy[at] = guide_value.clone();
+    }
     std::fs::write(aj.join("bounds.toml"), comment_only).unwrap();
-    let output = run(&policy.replace(ONE_DRAFT, "--outputs all --max-outputs max"));
+    let output = run(&policy.join(" "));
     status(&output, 2);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

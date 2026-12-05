@@ -1,6 +1,9 @@
 //! `agentic-job policy` as a caller runs it: the exit states, and what
 //! reaches standard output.
 
+#[path = "support/doc.rs"]
+mod doc;
+
 #[path = "support/probe.rs"]
 mod probe;
 
@@ -1124,13 +1127,8 @@ fn documented_gitlab_caller_fits_its_bounds() {
     use yaml_rust2::{Yaml, YamlLoader};
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let doc = std::fs::read_to_string(root.join("docs/gitlab.md")).unwrap();
-    let blocks = |fence: &str| -> Vec<&str> {
-        doc.split(fence)
-            .skip(1)
-            .map(|rest| rest.split("```").next().unwrap())
-            .collect()
-    };
+    let guide = std::fs::read_to_string(root.join("docs/gitlab.md")).unwrap();
+    let blocks = |fence: &str| doc::blocks(&guide, fence);
     let [isolation, bounds] = blocks("```toml\n")[..] else {
         panic!("docs/gitlab.md should have isolation and bounds examples");
     };
@@ -1167,7 +1165,7 @@ fn documented_gitlab_caller_fits_its_bounds() {
     let release = pipeline["variables"]["AGENTIC_JOB_RELEASE"]
         .as_str()
         .unwrap();
-    assert!(doc.contains(&format!("\ntag={release}\n")));
+    assert!(guide.contains(&format!("\ntag={release}\n")));
     assert!(
         pipeline["apply"]["script"]
             .as_vec()
