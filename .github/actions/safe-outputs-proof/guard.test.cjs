@@ -2,10 +2,11 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { inspect, BODY } = require('./guard.cjs');
 
+process.env.GITHUB_REPOSITORY = 'example-org/example';
 const proof = {
   id: 123,
   body: BODY,
-  html_url: 'https://github.com/cgwalters-forge/agentic-job/issues/64#issuecomment-123',
+  html_url: 'https://github.com/example-org/example/issues/64#issuecomment-123',
   user: { id: 41898282, type: 'Bot' },
   performed_via_github_app: { id: 15368 },
 };
@@ -34,6 +35,7 @@ test('incomplete, malformed, spoofed and ambiguous lookup results refuse', () =>
     [{ ...proof, performed_via_github_app: { id: 1 } }],
     [{ ...proof, body: `Quoted ${BODY}` }],
     [{ ...proof, html_url: 'https://example.invalid/' }],
+    [{ ...proof, html_url: proof.html_url.replace('example-org/', 'other-org/') }],
     [{ ...proof, id: -1 }],
   ]) assert.throws(() => inspect(read(value), '1'));
   assert.throws(() => inspect(() => '{', '1'));

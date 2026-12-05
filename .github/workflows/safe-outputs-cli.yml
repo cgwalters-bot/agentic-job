@@ -3,8 +3,13 @@
 # Only a scoped main push here or explicit main dispatch opts in; serialize the
 # fixed destination and refuse incomplete lookups and absent-proof reruns.
 # No caller-selected revision,
-# target, code artifact or credential is executed in apply. Issue 64 is the
-# existing e2e-full destination.
+# target, code artifact or credential is executed in apply. Issue 64 of this
+# repository is the existing e2e-full destination. The repository variable
+# SAFE_OUTPUTS_CLI_PROOF = true opts in, so that a copy of this repository
+# (a mirror, or a new one pushed from a clone), whose issue 64 is something
+# else, never posts the proof there; the repository follows a transfer.
+# cgwalters-forge/agentic-job stays admitted by name until it has the variable,
+# so the existing proof does not skip on rollout; drop that clause then.
 # check runs secure-host; apply is a trusted artifact consumer
 # (docs/workflows-check.md#trusted-artifact-consumers): it builds the CLI from
 # this run's commit outside its workspace and reads the artifact as data. That
@@ -32,7 +37,7 @@ concurrency:
 
 jobs:
   check:
-    if: ${{ github.repository == 'cgwalters-forge/agentic-job' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)) }}
+    if: ${{ (vars.SAFE_OUTPUTS_CLI_PROOF == 'true' || github.repository == 'cgwalters-forge/agentic-job') && github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -51,8 +56,9 @@ jobs:
       - name: Construct and check a non-agent request without a write credential
         run: |
           mkdir proposals
-          jq -nc '{type:"add_comment",repo:"cgwalters-forge/agentic-job",item_number:64,body:"Standalone safe-outputs deterministic CLI proof."}' > proposals/outputs.jsonl
-          target/debug/safe-outputs check --context .github/agentic-job/e2e/safe-outputs-context.json --input proposals/outputs.jsonl --checked proposals/checked.json
+          jq --arg repo "$GITHUB_REPOSITORY" '.repo = $repo' .github/agentic-job/e2e/safe-outputs-context.json > "$RUNNER_TEMP/context.json"
+          jq -nc --arg repo "$GITHUB_REPOSITORY" '{type:"add_comment",repo:$repo,item_number:64,body:"Standalone safe-outputs deterministic CLI proof."}' > proposals/outputs.jsonl
+          target/debug/safe-outputs check --context "$RUNNER_TEMP/context.json" --input proposals/outputs.jsonl --checked proposals/checked.json
       # A trusted consumer takes exactly one file, `artifact`, bound to
       # this job's output by its SHA-256.
       - name: Pack the request and its receipt as one file
@@ -71,7 +77,7 @@ jobs:
 
   apply:
     needs: check
-    if: ${{ github.repository == 'cgwalters-forge/agentic-job' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)) }}
+    if: ${{ (vars.SAFE_OUTPUTS_CLI_PROOF == 'true' || github.repository == 'cgwalters-forge/agentic-job') && github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     environment: agent-apply
@@ -99,7 +105,7 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           git init -q "$RUNNER_TEMP/src"
-          git -C "$RUNNER_TEMP/src" fetch -q --depth 1 https://github.com/cgwalters-forge/agentic-job "$SHA"
+          git -C "$RUNNER_TEMP/src" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$SHA"
           git -C "$RUNNER_TEMP/src" checkout -q FETCH_HEAD
           cargo build --locked --manifest-path "$RUNNER_TEMP/src/Cargo.toml" -p safe-outputs --bin safe-outputs
       - name: Unpack the request and its receipt as data
@@ -121,7 +127,8 @@ jobs:
           SAFE_OUTPUTS_TOKEN: ${{ github.token }}
         run: |
           src="$RUNNER_TEMP/src"
-          "$src/target/debug/safe-outputs" apply --context "$src/.github/agentic-job/e2e/safe-outputs-context.json" \
+          jq --arg repo "$GITHUB_REPOSITORY" '.repo = $repo' "$src/.github/agentic-job/e2e/safe-outputs-context.json" > "$RUNNER_TEMP/context.json"
+          "$src/target/debug/safe-outputs" apply --context "$RUNNER_TEMP/context.json" \
             --input "$RUNNER_TEMP/proposals/outputs.jsonl" --checked "$RUNNER_TEMP/proposals/checked.json"
       # A lost POST response fails apply: do not retry it. Inspect issue 64 and
       # the job logs; a rerun can reuse an existing comment but cannot post anew.

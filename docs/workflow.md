@@ -2,6 +2,10 @@
 
 > This text is LLM generated.
 
+Examples write the repository that publishes agentic-job as
+`UPSTREAM/agentic-job`; at the time of writing that is
+`cgwalters-forge/agentic-job`.
+
 Pin the reusable workflow to a published `vMAJOR.MINOR.PATCH` tag to use
 that release's static Linux binaries. Policy resolves the tag to its own
 workflow commit, verifies that the release manifest is attested by
@@ -151,7 +155,7 @@ proxy using the policy's configuration (`github-oidc` or `plain`, not
 `token-file` or `api-key`, which fail). That proxy must be reachable from the hosted detector runner.
 With `github-oidc`, the detector registers as `check.yml`, not `agentic-job.yml`.
 A `called_workflows` entry for the main register job does not cover it. With
-that policy, also admit `cgwalters-forge/agentic-job/.github/workflows/check.yml`
+that policy, also admit `UPSTREAM/agentic-job/.github/workflows/check.yml`
 at the exact pinned commit for the calling repository's numeric ID.
 The detector sends the task, checked outputs and patches as untrusted evidence to one
 OpenAI-compatible chat-completions request, capped at 2 MiB of evidence, 256
@@ -463,7 +467,7 @@ through a reusable workflow's call: such a caller calls
 ```yaml
 jobs:
   policy:
-    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@COMMIT
+    uses: UPSTREAM/agentic-job/.github/workflows/policy.yml@COMMIT
     permissions:
       contents: read
       actions: read
@@ -566,7 +570,7 @@ jobs:
       contents: read
       actions: read
       id-token: write
-    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@COMMIT
+    uses: UPSTREAM/agentic-job/.github/workflows/check.yml@COMMIT
     with:
       policy: ${{ toJSON(needs.policy.outputs) }}
       safe-outputs-artifact-id: ${{ needs.agent.outputs.safe-outputs-artifact-id }}
@@ -576,7 +580,7 @@ jobs:
   apply:
     needs: [policy, agent, check]
     if: ${{ always() && needs.policy.result == 'success' }}
-    uses: cgwalters-forge/agentic-job/.github/workflows/apply.yml@COMMIT
+    uses: UPSTREAM/agentic-job/.github/workflows/apply.yml@COMMIT
     permissions:
       contents: read
       issues: write
@@ -1083,7 +1087,7 @@ jobs:
           if-no-files-found: error
   apply:
     needs: proposals # uploads outputs.jsonl as board-proposals
-    uses: cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml@COMMIT
+    uses: UPSTREAM/agentic-job/.github/workflows/agentic-job.yml@COMMIT
     permissions:
       contents: read
       issues: write # apply may post the allowed comments
@@ -1137,7 +1141,7 @@ disposable self-hosted runner. Inputs are declared in the
 ```yaml
 jobs:
   run:
-    uses: cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml@COMMIT
+    uses: UPSTREAM/agentic-job/.github/workflows/agentic-job.yml@COMMIT
     permissions:
       contents: read
       issues: read
@@ -1199,7 +1203,7 @@ instead of copying the custom caller above. The broker must implement the
   [network step](review.md#configuration) mints a single-use join key in
   register and passes it as a secret to the agent job.
 - **Broker admission:** the broker operator must enable a `called_workflows`
-  policy entry for `cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml`,
+  policy entry for `UPSTREAM/agentic-job/.github/workflows/agentic-job.yml`,
   the exact commit pinned by the caller (`job_workflow_sha`), and the calling
   repository's numeric id (not just its name). If detection is enabled,
   `check.yml` needs its own entry at the same SHA and caller repository ID.
@@ -1511,7 +1515,7 @@ your repository:
   [another repository](review.md#another-repository).
 
 In each other caller, replace `uses: ./.github/workflows/agentic-job.yml` with
-`uses: cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml@COMMIT`,
+`uses: UPSTREAM/agentic-job/.github/workflows/agentic-job.yml@COMMIT`,
 using a reviewed commit. In its bounds file, set `repos` to your public
 repository and `bases` to the base branches you allow. Keep the caller's
 permissions and commit all its companion files to your default branch.
@@ -1857,7 +1861,7 @@ To set it up:
     ```yaml
     jobs:
       apply:
-        uses: cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml@COMMIT
+        uses: UPSTREAM/agentic-job/.github/workflows/agentic-job.yml@COMMIT
         permissions:
           contents: read
           issues: read
@@ -2855,7 +2859,7 @@ releases also predate the [prepare/image split](secure-host.md#the-agent-job);
 do not pass `--prepared` to an older image without that split.
 
 ```yaml
-    uses: cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml@v0.6.4
+    uses: UPSTREAM/agentic-job/.github/workflows/agentic-job.yml@v0.6.4
 ```
 
 and has Dependabot propose newer versions, daily:
@@ -2872,7 +2876,7 @@ updates:
       default-days: 7
     groups: # every piece on one version, in one pull request
       agentic-job:
-        patterns: ["cgwalters-forge/agentic-job*"]
+        patterns: ["UPSTREAM/agentic-job*"]
 ```
 
 A tag can be moved or deleted by anyone who can push tags unless the

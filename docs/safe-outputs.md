@@ -375,6 +375,11 @@ Transfer the exact input and fresh receipt through the trusted check job's artif
 channel. A receipt binds bytes, not provenance. Give only apply `SAFE_OUTPUTS_TOKEN`
 through CI secrets. Context and receipts are experimental.
 
+This repository's [proof workflow](../.github/workflows/safe-outputs-cli.yml)
+does this on main, posting one fixed comment on its own issue 64. A copy runs
+it only after setting the repository variable `SAFE_OUTPUTS_CLI_PROOF` to
+`true`, and only where its issue 64 is meant for that comment.
+
 | Forge | Apply support and context |
 | --- | --- |
 | GitHub (default) | New comments and reports only. Set `repo`, `item`, `max_outputs`, `outputs` and optionally `api_url`, as in this [caller context](../.github/agentic-job/e2e/safe-outputs-context.json). |

@@ -291,7 +291,8 @@ make it single-use, as anything still valid afterwards is the agent's.
 
 ## Another repository
 
-Call the workflow at a full commit SHA you have reviewed:
+Call the workflow at a full commit SHA you have reviewed (`UPSTREAM` as in
+[Running it on GitHub](workflow.md)):
 
 ```yaml
 name: review
@@ -306,7 +307,7 @@ jobs:
     if: >-
       github.event_name == 'pull_request_target' ||
       (github.event.issue.pull_request && startsWith(github.event.comment.body, '/review'))
-    uses: cgwalters-forge/agentic-job/.github/workflows/review.yml@COMMIT
+    uses: UPSTREAM/agentic-job/.github/workflows/review.yml@COMMIT
     permissions:
       contents: read
       issues: read

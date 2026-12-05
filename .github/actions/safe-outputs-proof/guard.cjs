@@ -3,10 +3,11 @@ const { execFileSync } = require('node:child_process');
 const { appendFileSync } = require('node:fs');
 
 const BODY = 'Standalone safe-outputs deterministic CLI proof.';
-const COMMENT_URL = 'https://github.com/cgwalters-forge/agentic-job/issues/64#issuecomment-';
 const LIMIT = 100;
 
-function inspect(read, attempt, verify = false) {
+// Issue 64 of the repository the workflow runs in.
+function inspect(read, attempt, verify = false, repo = process.env.GITHUB_REPOSITORY) {
+  const commentUrl = `https://github.com/${repo}/issues/64#issuecomment-`;
   // One page, byte cap and timeout; a full page is not evidence of absence.
   const comments = JSON.parse(read());
   if (!Array.isArray(comments) || comments.length >= LIMIT) {
@@ -21,7 +22,7 @@ function inspect(read, attempt, verify = false) {
     if (comment.body !== BODY || comment.user?.id !== 41898282 ||
         comment.user?.type !== 'Bot' || comment.performed_via_github_app?.id !== 15368 ||
         !Number.isSafeInteger(comment.id) || comment.id <= 0 ||
-        comment.html_url !== `${COMMENT_URL}${comment.id}`) {
+        comment.html_url !== `${commentUrl}${comment.id}`) {
       throw new Error('Ambiguous proof comment; inspect issue 64 before continuing.');
     }
     matches.push(comment.html_url);
@@ -37,7 +38,7 @@ function inspect(read, attempt, verify = false) {
 function readComments() {
   return execFileSync('gh', [
     'api', '--hostname', 'github.com',
-    'repos/cgwalters-forge/agentic-job/issues/64/comments?per_page=100&page=1',
+    `repos/${process.env.GITHUB_REPOSITORY}/issues/64/comments?per_page=100&page=1`,
   ], { encoding: 'utf8', timeout: 30_000, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 

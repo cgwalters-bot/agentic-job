@@ -75,7 +75,7 @@ jobs:
   # Another repository names each piece by the commit it has read, the
   # same for all three, which also pins the binary and the agent job's
   # actions (the policy call's source-repository and source-sha):
-  #   uses: cgwalters-forge/agentic-job/.github/workflows/NAME.yml@COMMIT
+  #   uses: UPSTREAM/agentic-job/.github/workflows/NAME.yml@COMMIT
   policy:
     needs: task
     uses: ./.github/workflows/policy.yml # zizmor: ignore[self-repository] Call the reusable workflow from this revision.

@@ -95,7 +95,7 @@ jobs:
   # environment holding SAFE_OUTPUTS_PAT, as policy refuses
   # create_pull_request without one. Another repository names it by the
   # commit it has read:
-  #   uses: cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml@COMMIT
+  #   uses: UPSTREAM/agentic-job/.github/workflows/agentic-job.yml@COMMIT
   apply:
     needs: fmt
     uses: ./.github/workflows/agentic-job.yml # zizmor: ignore[self-repository] Call the reusable workflow from this revision.

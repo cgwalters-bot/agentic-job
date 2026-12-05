@@ -5,7 +5,8 @@
 # installs this file as .github/workflows/private-digest.yml, and
 # replaces each placeholder:
 #
-#   AGENTIC_JOB_COMMIT  the cgwalters-forge/agentic-job commit it has read
+#   UPSTREAM            the owner that publishes agentic-job
+#   AGENTIC_JOB_COMMIT  the agentic-job commit it has read
 #   DIGEST_ISSUE        the number of the issue the digest is posted on
 #   OWNER/PRIVATE-REPO  the repository itself, in allow.toml
 #   the network step    the agent job's step that joins the inference
@@ -54,7 +55,7 @@ concurrency:
 
 jobs:
   policy:
-    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@AGENTIC_JOB_COMMIT
+    uses: UPSTREAM/agentic-job/.github/workflows/policy.yml@AGENTIC_JOB_COMMIT
     permissions:
       actions: read
       contents: read
@@ -175,7 +176,7 @@ jobs:
       contents: read
       actions: read
       id-token: write
-    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@AGENTIC_JOB_COMMIT
+    uses: UPSTREAM/agentic-job/.github/workflows/check.yml@AGENTIC_JOB_COMMIT
     with:
       policy: ${{ toJSON(needs.policy.outputs) }}
       safe-outputs-artifact-id: ${{ needs.agent.outputs.safe-outputs-artifact-id }}
@@ -186,7 +187,7 @@ jobs:
   apply:
     needs: [policy, agent, check]
     if: ${{ always() && needs.policy.result == 'success' }}
-    uses: cgwalters-forge/agentic-job/.github/workflows/apply.yml@AGENTIC_JOB_COMMIT
+    uses: UPSTREAM/agentic-job/.github/workflows/apply.yml@AGENTIC_JOB_COMMIT
     permissions:
       contents: read
       issues: write

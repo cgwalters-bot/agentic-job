@@ -757,7 +757,7 @@ fn the_workflow_composes_the_private_path() {
         assert_eq!(
             jobs[job]["uses"].as_str(),
             Some(&*format!(
-                "cgwalters-forge/agentic-job/.github/workflows/{file}@AGENTIC_JOB_COMMIT"
+                "UPSTREAM/agentic-job/.github/workflows/{file}@AGENTIC_JOB_COMMIT"
             ))
         );
         assert!(root().join(".github/workflows").join(file).is_file());

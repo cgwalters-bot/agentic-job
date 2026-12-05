@@ -630,14 +630,15 @@ fn standalone_proof_event_gates_and_duplicate_refusals() {
             .unwrap();
         // Exercise the actual Actions boolean expression, not a copied gate.
         let script = format!(
-            r#"for (const repository of ['cgwalters-forge/agentic-job', 'fork/agentic-job'])
+            r#"for (const SAFE_OUTPUTS_CLI_PROOF of ['true', 'false', '', undefined])
+            for (const repository of ['cgwalters-forge/agentic-job', 'fork/agentic-job'])
             for (const ref of ['refs/heads/main', 'refs/heads/topic', 'refs/pull/1/merge'])
             for (const event_name of ['push', 'workflow_dispatch', 'pull_request', 'pull_request_target', 'schedule', 'workflow_run'])
             for (const publish of [true, false, undefined]) {{
-                const github = {{repository, ref, event_name}}, inputs = {{publish}};
-                const expected = repository === 'cgwalters-forge/agentic-job' && ref === 'refs/heads/main' &&
+                const vars = {{SAFE_OUTPUTS_CLI_PROOF}}, github = {{repository, ref, event_name}}, inputs = {{publish}};
+                const expected = (SAFE_OUTPUTS_CLI_PROOF === 'true' || repository === 'cgwalters-forge/agentic-job') && ref === 'refs/heads/main' &&
                     (event_name === 'push' || (event_name === 'workflow_dispatch' && publish === true));
-                require('node:assert/strict').equal(Boolean({expression}), expected, JSON.stringify({{github, inputs}}));
+                require('node:assert/strict').equal(Boolean({expression}), expected, JSON.stringify({{vars, github, inputs}}));
             }}"#
         );
         let output = Command::new("node").args(["-e", &script]).output().unwrap();
