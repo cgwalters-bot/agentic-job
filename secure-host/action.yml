@@ -1,30 +1,38 @@
-# Forwards to cgwalters-forge/actions/secure-host, which runs the
-# attested, digest-pinned secure-host image (tracker#674). A caller that
-# names this path at a commit before the forward keeps the old action;
-# docs/secure-host.md says what changes at a later one.
+# Secures the machine a job runs on and takes root away from every later
+# step: README.md says what is claimed, what is not, and the shape of the
+# job around it. The work is done by the digest-pinned secure-host image
+# (Containerfile.pin), whose attestation is verified before it is pulled.
+# It moved here from cgwalters-forge/actions/secure-host (agentic-job#5323).
 #
-# The old action's other inputs have no counterpart there. A job that set
-# one asked for something (root kept, another runner user, a script run
-# by setup, a binary of its own) that the new action would not do, so it
+# Inputs of the action before tracker#674 have no counterpart. A job that
+# set one asked for something (root kept, another runner user, a script
+# run by setup, a binary of its own) that this action would not do, so it
 # fails here rather than running a host other than the one it asked for.
 #
 # Every input reaches a step through its environment and is never pasted
 # into a script.
 name: Secure the CI host
 description: >-
-  Forwards to cgwalters-forge/actions/secure-host, which runs the digest-pinned secure-host image:
-  no later step of the job has root or reaches the cloud metadata service, and a world-writable
-  file can be changed only by its owner
+  Run the digest-pinned secure-host image as root podman: no later step of the job has root or
+  reaches the cloud metadata service, and a world-writable file can be changed only by its owner
 
 inputs:
   config:
     description: >-
       A host configuration file (TOML: the `[sandbox]`, `[egress]` and `[setup]` tables). Empty for
-      this repository's os-release-selected default, with the egress proxy on
+      the action's os-release-selected default, with the egress proxy on
     default: ""
   check:
     description: Prove the result with `agentic-job sandbox check` before the step returns; `false` leaves that to the job
     default: "true"
+  egress:
+    description: >-
+      Empty for the configuration's egress.write-policy; off, or write-policy to refuse HTTP writes
+      except policy rules and runner endpoints, over the configuration's setting
+    default: ""
+  egress-policy:
+    description: 'A TOML file of [[write]] rules, replacing the image policy; needs egress: write-policy'
+    default: ""
   image-archive:
     description: >-
       An image archive (as `podman load` takes it) to run in place of the pinned image, for testing
@@ -34,13 +42,7 @@ inputs:
   lock:
     description: Removed; set nothing
     default: ""
-  egress:
-    description: Removed; set nothing
-    default: ""
   deny-runner-metadata:
-    description: Removed; set nothing
-    default: ""
-  egress-policy:
     description: Removed; set nothing
     default: ""
   stop-services:
@@ -69,9 +71,7 @@ runs:
       shell: bash
       env:
         LOCK: ${{ inputs.lock }}
-        EGRESS: ${{ inputs.egress }}
         DENY_RUNNER_METADATA: ${{ inputs.deny-runner-metadata }}
-        EGRESS_POLICY: ${{ inputs.egress-policy }}
         STOP_SERVICES: ${{ inputs.stop-services }}
         SANDBOX_USER: ${{ inputs.sandbox-user }}
         RUNNER_USER: ${{ inputs.runner-user }}
@@ -80,11 +80,11 @@ runs:
         BUILD: ${{ inputs.build }}
       run: |
         set=()
-        for name in LOCK EGRESS DENY_RUNNER_METADATA EGRESS_POLICY STOP_SERVICES SANDBOX_USER RUNNER_USER SCRIPT BINARY BUILD; do
+        for name in LOCK DENY_RUNNER_METADATA STOP_SERVICES SANDBOX_USER RUNNER_USER SCRIPT BINARY BUILD; do
           if [ -n "${!name}" ]; then name=${name,,}; set+=("${name//_/-}"); fi
         done
         if [ "${#set[@]}" != 0 ]; then
-          echo "::error::secure-host now forwards to cgwalters-forge/actions/secure-host, which takes only config, check and image-archive, not ${set[*]}: drop them, or name cgwalters-forge/agentic-job/secure-host at an earlier commit (docs/secure-host.md)"
+          echo "::error::secure-host takes only config, check, egress, egress-policy and image-archive, not ${set[*]}: drop them, or name cgwalters-forge/agentic-job/secure-host at an earlier commit (docs/secure-host.md)"
           exit 1
         fi
     - name: Select the host configuration
@@ -99,10 +99,9 @@ runs:
           CONFIG="$ACTION_PATH/$default"
         fi
         printf 'path=%s\n' "$CONFIG" >> "$GITHUB_OUTPUT"
-    # The new action sets egress.write-policy from its own `egress` input,
-    # over the file's value, so a configuration that asks for the policy
-    # would silently run without it (and a later step could POST the job's
-    # token anywhere). This is not a TOML parser: `write-policy = true`
+    # Without an `egress` input, the configuration's own write-policy
+    # decides, and "Write the configuration" passes it on with the proxy
+    # settings it needs. This is not a TOML parser: `write-policy = true`
     # anywhere but on a comment line turns it on, a trailing comment or a
     # string included, which can only ask for more (a stricter host, never
     # a looser one). A key can spell write-policy without those characters
@@ -113,30 +112,163 @@ runs:
     # refused rather than read as off.
     - name: Read whether the configuration asks for the write policy
       id: egress
+      if: ${{ inputs.egress == '' }}
       shell: bash
       env:
         CONFIG: ${{ steps.config.outputs.path }}
       run: |
         if grep -Eq "^[[:space:]]*([^#[:space:]].*)?\\\\|'''|\"\"\"" -- "$CONFIG"; then
-          echo "::error::$CONFIG has a backslash outside a comment or a multi-line string, so the forwarder cannot tell whether it sets egress.write-policy: write the file without them"
+          echo "::error::$CONFIG has a backslash outside a comment or a multi-line string, so secure-host cannot tell whether it sets egress.write-policy: write the file without them, or set the egress input"
           exit 1
         fi
         mode=off
         if grep -Eq "^[[:space:]]*([^#[:space:]].*)?write-policy[\"']?[[:space:]]*=[[:space:]]*true" -- "$CONFIG"; then mode=write-policy; fi
         echo "mode=$mode" >> "$GITHUB_OUTPUT"
-    # Without a config, this repository's host-specific default, as the old action
-    # had: the new action's own default turns the egress proxy off, so
-    # the runner's user, which every later step runs as (the standalone
-    # image makes no second user), would write anywhere. With
-    # `egress: write-policy` the new action also copies the proxy's
-    # trust-store variables from /etc/egress-proxy/runner.env into
-    # GITHUB_ENV, refusing any other name.
-    # Includes actions#190: :z relabels the config volume on SELinux hosts.
-    # Includes actions#180: refused methods/hosts are reported without signed URLs.
-    # The image installs no agent code: agent.yml runs `sandbox prepare` first.
-    - uses: cgwalters-forge/actions/secure-host@b5c7747cf89f6b2030090380cc672277366d07a2 # main, with secure-host:v0.6.17
-      with:
-        config: ${{ steps.config.outputs.path }}
-        check: ${{ inputs.check }}
-        egress: ${{ steps.egress.outputs.mode }}
-        image-archive: ${{ inputs.image-archive }}
+    # Containerfile.pin is one FROM line, so that Dependabot's docker updater
+    # moves its tag and digest together. Only a digest is run: a tag alone
+    # would let whoever can push to the package choose what runs as root.
+    # signer.json names who must have built the image: the attestation's
+    # signer, checked against the digest before anything is pulled. jq
+    # prints each value JSON-encoded, so a newline in one cannot match.
+    - name: Read the pin
+      id: pin
+      shell: bash
+      env:
+        ACTION: ${{ github.action_path }}
+      run: |
+        export LC_ALL=C
+        mapfile -t pins < <(grep -v '^[[:space:]]*$' "$ACTION/Containerfile.pin")
+        if [ "${#pins[@]}" != 1 ]; then
+          echo "::error::Containerfile.pin must hold exactly one FROM line"; exit 1
+        fi
+        from='^FROM ([a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+)(:[A-Za-z0-9_.-]{1,128})?@(sha256:[0-9a-f]{64})$'
+        if ! [[ "${pins[0]}" =~ $from ]]; then
+          echo "::error::Containerfile.pin is not FROM NAME[:TAG]@sha256:DIGEST: ${pins[0]}"; exit 1
+        fi
+        image="${BASH_REMATCH[1]}@${BASH_REMATCH[5]}"
+        declare -A pattern=(
+          [repository]='[A-Za-z0-9-]+/[A-Za-z0-9._-]+'
+          [workflow]='\.github/workflows/[A-Za-z0-9._-]+\.ya?ml'
+          [ref]='refs/(heads|tags)/[A-Za-z0-9._/-]+'
+        )
+        declare -A signer
+        for key in repository workflow ref; do
+          json=$(jq --arg key "$key" '.[$key]? | strings' "$ACTION/signer.json")
+          if ! [[ "$json" =~ ^\"(${pattern[$key]})\"$ ]]; then
+            echo "::error::signer.json: $key is missing or malformed"; exit 1
+          fi
+          signer[$key]=${BASH_REMATCH[1]}
+        done
+        {
+          echo "image=$image"
+          echo "repository=${signer[repository]}"
+          echo "cert-identity=https://github.com/${signer[repository]}/${signer[workflow]}@${signer[ref]}"
+          echo "source-ref=${signer[ref]}"
+        } >> "$GITHUB_OUTPUT"
+    - name: Install podman where the runner lacks it
+      shell: bash
+      run: |
+        command -v podman > /dev/null && exit 0
+        sudo apt-get -o Acquire::Retries=3 update -q
+        sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends podman
+    # Against the digest, before the pull, so that the bytes run as root are
+    # those the signer's workflow built. Not for an archive: there is no
+    # attestation for an image that was never released.
+    - name: Verify the image attestation
+      if: ${{ inputs.image-archive == '' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        IMAGE: ${{ steps.pin.outputs.image }}
+        REPOSITORY: ${{ steps.pin.outputs.repository }}
+        CERT_IDENTITY: ${{ steps.pin.outputs.cert-identity }}
+        SOURCE_REF: ${{ steps.pin.outputs.source-ref }}
+      run: >-
+        gh attestation verify "oci://$IMAGE" --repo "$REPOSITORY" --cert-identity "$CERT_IDENTITY"
+        --source-ref "$SOURCE_REF" --deny-self-hosted-runners
+    - name: Get the image
+      id: image
+      shell: bash
+      env:
+        IMAGE: ${{ steps.pin.outputs.image }}
+        ARCHIVE: ${{ inputs.image-archive }}
+      run: |
+        if [ -n "$ARCHIVE" ]; then
+          echo "::warning::secure-host runs the unverified image archive $ARCHIVE"
+          IMAGE=$(sudo podman load --quiet --input "$ARCHIVE" | sed -n 's/^Loaded image: //p')
+          # One image, or which one would run is a guess.
+          if [ -z "$IMAGE" ] || [ "$(wc -l <<< "$IMAGE")" != 1 ]; then
+            echo "::error::$ARCHIVE must hold exactly one image"; exit 1
+          fi
+        else
+          sudo podman pull --quiet "$IMAGE" > /dev/null
+        fi
+        id=$(sudo podman image inspect --format '{{.Id}}' "$IMAGE")
+        [[ "$id" =~ ^[0-9a-f]{64}$ ]]
+        echo "id=$id" >> "$GITHUB_OUTPUT"
+    # By the image's own `agentic-job config --host`, which checks the file
+    # and adds the runner's user: sudo's SUDO_USER does not reach into the
+    # container. Copied first so that no path of the caller's becomes a
+    # podman volume argument. write-policy stops a later step POSTing to an
+    # arbitrary destination; reads and the runner's built-in write endpoints
+    # remain open, so it is not a data diode. Its policy file is read by
+    # setup on the host, not inside the configuration container, and an
+    # unreadable one fails here, before root runs anything.
+    - name: Write the configuration
+      shell: bash
+      env:
+        CONFIG: ${{ steps.config.outputs.path }}
+        EGRESS: ${{ inputs.egress || steps.egress.outputs.mode }}
+        EGRESS_POLICY: ${{ inputs.egress-policy }}
+        ID: ${{ steps.image.outputs.id }}
+      run: |
+        mode=$EGRESS
+        if [ "$mode" != off ] && [ "$mode" != write-policy ]; then
+          echo "::error::egress must be off or write-policy"; exit 1
+        fi
+        if [ -n "$EGRESS_POLICY" ] && [ "$mode" != write-policy ]; then
+          echo "::error::egress-policy needs egress: write-policy"; exit 1
+        fi
+        dir=$RUNNER_TEMP/secure-host
+        mkdir -p "$dir/in"
+        cp -- "$CONFIG" "$dir/in/config.toml"
+        settings=(--string "sandbox.runner-user=$(id -un)")
+        if [ "$mode" = write-policy ]; then
+          settings+=(--boolean egress.write-policy=true --boolean egress.proxy=true --boolean egress.rust-proxy=true)
+          if [ -n "$EGRESS_POLICY" ]; then
+            cp -- "$EGRESS_POLICY" "$dir/policy.toml"
+            settings+=(--string "egress.policy=$dir/policy.toml")
+          fi
+        else
+          settings+=(--boolean egress.write-policy=false)
+        fi
+        if ! err=$(sudo podman run --rm --network=none --entrypoint /agentic-job -v "$dir/in:/in:ro,z" "$ID" \
+          config --host --from /in/config.toml "${settings[@]}" 2>&1 > "$dir/config.out"); then
+          echo "::error::host configuration refused: $err"; exit 1
+        fi
+        mv "$dir/config.out" "$dir/config.toml"
+    # The last thing in the job that has root. The image installs its binary
+    # on the host and sets the host up through the host's `nsenter -t 1`; the
+    # world-write policy and the rules outlive the container. No container
+    # network: setup runs in the host's. The image installs no agent code:
+    # agent.yml runs `sandbox prepare` first.
+    - name: Secure the host
+      shell: bash
+      env:
+        ID: ${{ steps.image.outputs.id }}
+      run: sudo podman run --rm --privileged --pid=host --network=none -v /:/host "$ID" "$RUNNER_TEMP/secure-host/config.toml"
+    - name: Trust the per-job proxy in later JavaScript and Python steps
+      if: ${{ (inputs.egress || steps.egress.outputs.mode) == 'write-policy' }}
+      shell: bash
+      env:
+        ACTION: ${{ github.action_path }}
+        PROXY_ENV: /etc/egress-proxy/runner.env
+      # Copies only the CA variables of the image's root-owned runner.env:
+      # trust stores, as paths under the proxy's root-owned directory.
+      # Anything else in the file is refused rather than passed on, so
+      # GITHUB_ENV gains no other variable, and nothing unless all passes.
+      run: bash "$ACTION/runner-env.sh"
+    - name: Prove it
+      if: ${{ inputs.check != 'false' }}
+      shell: bash
+      run: agentic-job sandbox check

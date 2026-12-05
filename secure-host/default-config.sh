@@ -1,4 +1,4 @@
-# Bootstrap before the forwarded action installs a binary. Read os-release as
+# Bootstrap before the image installs a binary. Read os-release as
 # data, never source it. crates/agentic-job/tests/default_config.rs holds this
 # selector to host admission.
 set -euo pipefail

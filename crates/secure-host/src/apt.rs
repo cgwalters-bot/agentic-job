@@ -8,7 +8,7 @@
 //! fallback alone did not prevent either, so those endpoints are replaced
 //! rather than reordered (which mirror+file would pick at random); suites,
 //! components, signing and the other mirrors are left as they are
-//! (cgwalters-forge/actions's secure-host/docs/setup.md). A host without
+//! (secure-host/docs/setup.md). A host without
 //! `/etc/apt`, a dnf one, is left
 //! alone.
 

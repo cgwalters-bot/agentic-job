@@ -13,7 +13,7 @@ on:
         required: true
         type: string
       check-forwarder-image:
-        description: After publication, fail if the forwarder image tag differs from the newest v tag
+        description: After publication, fail if secure-host's pinned image tag differs from the newest v tag
         type: boolean
         default: false
 
@@ -127,7 +127,7 @@ jobs:
           ref: refs/heads/main
           persist-credentials: false
           fetch-depth: 0
-      - name: Compare the forwarder image with the newest release tag
+      - name: Compare secure-host's pinned image with the newest release tag
         run: git tag --list 'v*' | cargo run --quiet --locked -p agentic-job --bin release-check -- --forwarder-image "$IMAGE"
 
   # The built executables' checksums and versions, read-only: the

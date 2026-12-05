@@ -190,7 +190,7 @@ effective `session.listen` is true, including one inherited from the file.
 `[host]` was called `[sandbox]` before #2071. `[sandbox]`, and a `sandbox.KEY`
 setting of `config`, are still read with a warning, and a file with both
 tables is refused. The alias stays at least until the release after the first
-one whose image the secure-host forwarder pins and which reads `[host]`
+one whose image the secure-host action pins and which reads `[host]`
 (#2656). Until then `config --host` without `[host.prepared]` writes
 `[sandbox]`. Removing the alias will be listed as a breaking change in the
 release notes first.

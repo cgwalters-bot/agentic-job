@@ -3573,6 +3573,8 @@ fn agent_credentials_stay_in_their_deterministic_jobs_and_steps() {
             "agent.yml: The caller's network step: ${{ secrets.NETWORK_SECRET }}",
             "agent.yml: run: ${{ inputs.github-reads && github.token || '' }}",
             "agent.yml: run: ${{ secrets.INFERENCE_RUN_TOKEN }}",
+            // `gh attestation verify`, before the image is pulled.
+            "secure-host/action.yml: Verify the image attestation: ${{ github.token }}",
             "run/action.yml: Refuse a GitHub token that can write: ${{ inputs.github-token }}",
             "run/action.yml: Run the agent: ${{ inputs.github-token }}",
             "run/action.yml: Check again that the repositories are public: ${{ github.token }}",
@@ -9018,10 +9020,11 @@ fn confined_uses_only_its_local_actions_and_cleanup_finds_it() {
     assert_eq!(name, doc["jobs"]["confined"]["name"].as_str());
 }
 
-/// The pinned action creates $RUNNER_TEMP/secure-host/in for its config,
-/// and #2642's confined job failed with ENOTDIR when a binary staged at
-/// $RUNNER_TEMP/secure-host took that path first. No workflow or action
-/// of this repository may use the path, as a file or a directory; names
+/// The secure-host action creates $RUNNER_TEMP/secure-host/in for its
+/// config, and #2642's confined job failed with ENOTDIR when a binary
+/// staged at $RUNNER_TEMP/secure-host took that path first. No other
+/// workflow or action of this repository may use the path, as a file or a
+/// directory; names
 /// that only start with it (`secure-host-bin`, `secure-host-image`) are
 /// other paths.
 #[test]
@@ -9034,21 +9037,16 @@ fn nothing_occupies_the_actions_config_directory() {
         .map(|entry| entry.unwrap().path())
         .collect();
     files.extend(
-        [
-            "secure-host",
-            "prepare",
-            "run",
-            ".github/actions/confine-probe",
-        ]
-        .iter()
-        .map(|dir| root().join(dir).join("action.yml")),
+        ["prepare", "run", ".github/actions/confine-probe"]
+            .iter()
+            .map(|dir| root().join(dir).join("action.yml")),
     );
     for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
         for (number, line) in text.lines().enumerate() {
             assert!(
                 !taken.is_match(line),
-                "{}:{}: $RUNNER_TEMP/secure-host is the pinned action's directory: {line}",
+                "{}:{}: $RUNNER_TEMP/secure-host is the secure-host action's directory: {line}",
                 path.display(),
                 number + 1
             );
@@ -9180,26 +9178,16 @@ fn image_source_follows_the_build_repository() {
 #[test]
 fn published_path_requires_the_effective_deployments_executables_and_compatibility() {
     const STEP: &str = "Published executable and action compatibility";
-    const LEGACY: &str = "466a490e983ff07e6fb076fa4bd8b4d5f918fcd6";
     let ci = definition("ci.yml");
     let step = named_step(&ci, STEP);
-    let forwarder = definition("secure-host/action.yml");
-    let selected = steps(&forwarder)
-        .into_iter()
-        .find_map(|s| s["uses"].as_str())
-        .unwrap();
-    assert_eq!(
-        selected,
-        format!(
-            "cgwalters-forge/actions/secure-host@{}",
-            step["env"]["ACTION"].as_str().unwrap()
-        )
+    let pin = workflow("secure-host/Containerfile.pin");
+    assert!(
+        pin.contains(&format!(
+            "/secure-host:v{}@sha256:",
+            step["env"]["VERSION"].as_str().unwrap()
+        )),
+        "{pin}"
     );
-    let text = workflow("secure-host/action.yml");
-    assert!(text.contains(&format!(
-        "# main, with secure-host:v{}\n",
-        step["env"]["VERSION"].as_str().unwrap()
-    )));
     assert!(step["if"].is_badvalue());
     assert!(step["continue-on-error"].is_badvalue());
     assert_eq!(step["env"]["BIN_DIR"].as_str(), Some("/usr/local/bin"));
@@ -9211,47 +9199,26 @@ fn published_path_requires_the_effective_deployments_executables_and_compatibili
     let host = &job["steps"][0];
     assert!(host["with"]["image-archive"].is_badvalue());
     assert!(host["with"]["check"].is_badvalue());
-    // No legacy deployment is excused, not even the former pin: the
-    // pinned image must prove the split. The legacy image's single binary
-    // answers as agentic-job; an image behind the pin answers with an
-    // older version.
-    let pinned = step["env"]["ACTION"].as_str().unwrap();
+    // No legacy deployment is excused: the pinned image must prove the
+    // split. The legacy image's single binary answers as agentic-job; an
+    // image behind the pin answers with an older version.
     let expected = step["env"]["VERSION"].as_str().unwrap();
     // The record of the deployed pin moves with it.
     let docs = std::fs::read_to_string(root().join("docs/secure-host.md")).unwrap();
     for fact in [
-        format!("commit `{pinned}`"),
         format!("releases/tag/v{expected})"),
         format!("`secure-host {expected}`"),
     ] {
         assert!(docs.contains(&fact), "docs/secure-host.md lacks {fact}");
     }
-    for (action, reported, identity, missing, different_bytes, failed_call, ok) in [
-        (LEGACY, "0.6.9", "agentic-job", false, false, "", false),
-        (LEGACY, "0.6.9", "secure-host", false, false, "", false),
-        (pinned, expected, "agentic-job", false, false, "", false),
-        (pinned, "0.0.0", "secure-host", false, false, "", false),
-        (pinned, expected, "secure-host", false, false, "", true),
-        (pinned, expected, "secure-host", true, false, "", false),
-        (pinned, expected, "secure-host", false, true, "", false),
-        (
-            pinned,
-            expected,
-            "secure-host",
-            false,
-            false,
-            "config",
-            false,
-        ),
-        (
-            pinned,
-            expected,
-            "secure-host",
-            false,
-            false,
-            "sandbox",
-            false,
-        ),
+    for (reported, identity, missing, different_bytes, failed_call, ok) in [
+        (expected, "agentic-job", false, false, "", false),
+        ("0.0.0", "secure-host", false, false, "", false),
+        (expected, "secure-host", false, false, "", true),
+        (expected, "secure-host", true, false, "", false),
+        (expected, "secure-host", false, true, "", false),
+        (expected, "secure-host", false, false, "config", false),
+        (expected, "secure-host", false, false, "sandbox", false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let script = format!(
@@ -9273,7 +9240,6 @@ fn published_path_requires_the_effective_deployments_executables_and_compatibili
             STEP,
             dir.path(),
             &[
-                ("ACTION", action),
                 ("VERSION", expected),
                 ("BIN_DIR", path(dir.path())),
                 ("GITHUB_STEP_SUMMARY", path(&summary)),
@@ -9282,35 +9248,38 @@ fn published_path_requires_the_effective_deployments_executables_and_compatibili
         assert_eq!(
             result.status.success(),
             ok,
-            "{action} {reported} {identity} {missing} {different_bytes} {failed_call}: {result:?}"
+            "{reported} {identity} {missing} {different_bytes} {failed_call}: {result:?}"
         );
         let summary = std::fs::read_to_string(summary).unwrap_or_default();
         assert_eq!(
-            summary.contains(&format!(
-                "secure-host v{expected}, expected from actions {pinned}"
-            )),
+            summary.contains(&format!("passed for secure-host v{expected}.")),
             ok,
             "{summary}"
         );
     }
 }
 
-/// Every caller, agentic-job's own jobs included, gets the new action's
+/// Every caller, agentic-job's own jobs included, gets the action's
 /// contract, under which every step after it is the runner's user's: the
-/// public secure-host forwards to the one pinned new action, and refuses
-/// every input of the old one, which asked for another host.
+/// public secure-host runs the one pinned image, and refuses every input
+/// of the action before tracker#674, which asked for another host.
 #[test]
-fn the_public_secure_host_forwards_to_the_pinned_action_and_refuses_old_inputs() {
+fn the_public_secure_host_runs_the_pinned_image_and_refuses_old_inputs() {
     const ACTION: &str = "secure-host/action.yml";
-    const FORWARDED: [&str; 3] = ["config", "check", "image-archive"];
-    let text = workflow(ACTION);
+    const INPUTS: [&str; 5] = [
+        "config",
+        "check",
+        "egress",
+        "egress-policy",
+        "image-archive",
+    ];
     let doc = definition(ACTION);
     let old: Vec<&str> = doc["inputs"]
         .as_hash()
         .unwrap()
         .keys()
         .map(|name| name.as_str().unwrap())
-        .filter(|name| !FORWARDED.contains(name))
+        .filter(|name| !INPUTS.contains(name))
         .collect();
     let mut sorted = old.clone();
     sorted.sort_unstable();
@@ -9321,8 +9290,6 @@ fn the_public_secure_host_forwards_to_the_pinned_action_and_refuses_old_inputs()
             "binary",
             "build",
             "deny-runner-metadata",
-            "egress",
-            "egress-policy",
             "lock",
             "runner-user",
             "sandbox-user",
@@ -9331,25 +9298,18 @@ fn the_public_secure_host_forwards_to_the_pinned_action_and_refuses_old_inputs()
         ]
     );
     assert!(doc["outputs"].is_badvalue());
-    // One pin, by commit, whose comment names the image tag that commit
-    // runs. site.yml (plain CI, no forwarder) takes the same one, so this
-    // repository's agent job is never secured by an older image than its
-    // CI. The tag is a release of this repository, at most the workspace's
-    // version: Dependabot moves the commit, and a reviewer reads the comment.
-    let uses: Vec<&str> = steps(&doc)
-        .into_iter()
-        .filter_map(|step| step["uses"].as_str())
-        .collect();
-    assert_eq!(uses.len(), 1, "{uses:?}");
-    let pin = Regex::new(r"(?m)^ {4,6}- uses: cgwalters-forge/actions/secure-host@[0-9a-f]{40} # main, with secure-host:v(\d+)\.(\d+)\.(\d+)$").unwrap();
-    let found = pin.captures(&text).unwrap_or_else(|| panic!("{}", uses[0]));
-    let line = found.get(0).unwrap().as_str();
-    let site = workflow("site.yml");
-    let used: Vec<&str> = pin
-        .find_iter(&site)
-        .map(|used| used.as_str().trim())
-        .collect();
-    assert_eq!(used, [line.trim()]);
+    // No other action runs: the image is the one Containerfile.pin names.
+    // Its tag is a release of this repository, at most the workspace's
+    // version: Dependabot moves tag and digest, and a reviewer reads them.
+    assert!(steps(&doc).iter().all(|step| step["uses"].is_badvalue()));
+    let pin = workflow("secure-host/Containerfile.pin");
+    let found = Regex::new(
+        r"^FROM ghcr\.io/[\w-]+/secure-host:v(\d+)\.(\d+)\.(\d+)@sha256:[0-9a-f]{64}\n$",
+    )
+    .unwrap()
+    .captures(&pin)
+    .unwrap_or_else(|| panic!("{pin}"));
+    let line = pin.trim();
     let version =
         |found: &regex::Captures| -> [u64; 3] { [1, 2, 3].map(|i| found[i].parse().unwrap()) };
     // From v0.6.17 the image is standalone and makes no second user, and
@@ -9369,26 +9329,30 @@ fn the_public_secure_host_forwards_to_the_pinned_action_and_refuses_old_inputs()
         "{line} is newer than the workspace's {}",
         &workspace[0]
     );
-    // The new action is last, with the selected host config (proxy on),
-    // not its default, which turns it off; its trust-store step runs under
-    // egress: write-policy.
-    let last = [
-        line,
-        "\n      with:\n",
-        "        config: ${{ steps.config.outputs.path }}\n",
-        "        check: ${{ inputs.check }}\n",
-        "        egress: ${{ steps.egress.outputs.mode }}\n",
-        "        image-archive: ${{ inputs.image-archive }}\n",
-    ]
-    .concat();
-    assert!(text.ends_with(&last), "{text}");
-    // The new action overrides the file's egress.write-policy with its
-    // input: a configuration that asks for it, in any key form, gets it,
-    // without replacing its egress.policy or creating a policy override.
-    assert!(
-        steps(&doc)
-            .iter()
-            .all(|step| step["with"]["egress-policy"].is_badvalue())
+    // The configuration written is the selected one (proxy on by default),
+    // and the egress mode, with its trust-store step, is the input's or,
+    // without one, the file's.
+    const MODE: &str = "${{ inputs.egress || steps.egress.outputs.mode }}";
+    let write = named_step(&doc, "Write the configuration");
+    assert_eq!(
+        write["env"]["CONFIG"].as_str(),
+        Some("${{ steps.config.outputs.path }}")
+    );
+    assert_eq!(write["env"]["EGRESS"].as_str(), Some(MODE));
+    assert_eq!(
+        named_step(
+            &doc,
+            "Trust the per-job proxy in later JavaScript and Python steps"
+        )["if"]
+            .as_str(),
+        Some("${{ (inputs.egress || steps.egress.outputs.mode) == 'write-policy' }}")
+    );
+    // Without an input, a configuration that asks for the write policy,
+    // in any key form, gets it, without replacing its egress.policy.
+    const READ: &str = "Read whether the configuration asks for the write policy";
+    assert_eq!(
+        named_step(&doc, READ)["if"].as_str(),
+        Some("${{ inputs.egress == '' }}")
     );
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
@@ -9459,7 +9423,7 @@ fn the_public_secure_host_forwards_to_the_pinned_action_and_refuses_old_inputs()
         std::fs::write(&output, "").unwrap();
         let result = run_step(
             ACTION,
-            "Read whether the configuration asks for the write policy",
+            READ,
             dir.path(),
             &[
                 ("CONFIG", path(&config)),
@@ -9516,7 +9480,7 @@ fn the_public_secure_host_forwards_to_the_pinned_action_and_refuses_old_inputs()
         let result = refuse(&[name]);
         assert_eq!(result.status.code(), Some(1), "{name}: {result:?}");
         let refusal = Regex::new(&format!(
-            r"^::error::.*cgwalters-forge/actions/secure-host.* not {}: ",
+            r"^::error::secure-host takes only .* not {}: ",
             regex::escape(name)
         ))
         .unwrap();

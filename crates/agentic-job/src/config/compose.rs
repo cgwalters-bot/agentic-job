@@ -207,7 +207,7 @@ fn inference_address(table: &mut Table, address: &str) -> Result<()> {
 /// Turns `egress.write-policy` on for a run whose file leaves it unset
 /// and keeps the proxy: the agent is the runner's user (#2989), whom
 /// only the write policy holds to the proxy. Written out, so that the
-/// secure-host forwarder, which reads the file for it, passes it on.
+/// secure-host action, which reads the file for it, passes it on.
 fn hold_the_agent(table: &mut Table) -> Result<()> {
     if table
         .get(HOST_TABLE)
@@ -1135,7 +1135,7 @@ mod tests {
     }
 
     /// A run's file holds its agent, the runner's user, to the egress
-    /// proxy unless it has none, in the text the secure-host forwarder
+    /// proxy unless it has none, in the text the secure-host action
     /// reads for `egress: write-policy`; a host's file is left alone.
     #[test]
     fn a_run_holds_its_agent_to_the_proxy() {

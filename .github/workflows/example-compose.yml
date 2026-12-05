@@ -188,8 +188,8 @@ jobs:
       - name: agentic-job's part of the host's setup
         # By path: sudo's secure_path on RHEL leaves out /usr/local/bin.
         run: sudo /usr/local/bin/agentic-job sandbox prepare --config "$RUNNER_TEMP/agentic-job-host.toml"
-      # cgwalters-forge/actions/secure-host, through the forwarder of the
-      # policy job's commit, which pins it: the last step with root.
+      # secure-host at the policy job's commit, which pins its image: the
+      # last step with root.
       - uses: ./.agentic-job-source/secure-host # zizmor: ignore[self-repository] Execute the policy-selected source checkout, not the caller repository.
         with:
           config: ${{ runner.temp }}/agentic-job-host.toml

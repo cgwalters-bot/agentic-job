@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: cgwalters-forge/actions/secure-host@COMMIT
+      - uses: cgwalters-forge/agentic-job/secure-host@COMMIT
         with:
           egress: write-policy
       - run: make check

@@ -549,8 +549,7 @@ pub struct Egress {
     /// Whether every process of the runner's user (and its subordinate
     /// uids), each later step and action of the job and the runner
     /// itself, is held to the proxy's write rules too, with the runner's
-    /// own writes added (cgwalters-forge/actions's
-    /// secure-host/docs/egress.md): a step can then read from
+    /// own writes added (secure-host/docs/egress.md): a step can then read from
     /// anywhere but send a job's secrets or sources only where a rule
     /// allows. Off by default; needs the Rust proxy and
     /// `host.lock-runner`, without which the runner's user could

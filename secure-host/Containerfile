@@ -6,13 +6,13 @@
 #   podman build --file secure-host/Containerfile dist
 #
 # and run by root podman with the host's root at /host
-# (cgwalters-forge/actions's secure-host/docs/setup.md):
+# (docs/setup.md):
 #
 #   sudo podman run --rm --privileged --pid=host --network=none -v /:/host IMAGE@sha256:... CONFIG
 #
-# /agentic-job is the same binary by its old name, which the pinned
-# action's `--entrypoint /agentic-job ... config --host` runs: for one
-# release, until that action pins an image built so.
+# /agentic-job is the same binary by its old name, which action.yml's
+# `--entrypoint /agentic-job ... config --host` runs: for one release,
+# until it calls the binary by its new name.
 FROM scratch
 COPY --chmod=0755 secure-host-x86_64-unknown-linux-musl /secure-host
 COPY --chmod=0755 secure-host-x86_64-unknown-linux-musl /agentic-job

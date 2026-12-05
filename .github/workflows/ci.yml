@@ -744,7 +744,7 @@ jobs:
       # runs as, and the test puts each protection back as root: a shell
       # behind a socket only this user's group may connect to, started as
       # a service of its own before setup. It is this test's and nothing
-      # a job should have (cgwalters-forge/actions/secure-host's docs/evidence.md
+      # a job should have (secure-host/docs/evidence.md
       # says what it stands for).
       - name: Start the root service the test puts protections back through
         run: |
@@ -787,7 +787,7 @@ jobs:
     with:
       image-artifact: secure-host-image
 
-  # The same step, through the forwarder and this revision's image, with
+  # The same step, with this revision's action and image, with
   # a configuration that turns its switches the other way: root kept and
   # no egress proxy. What the lock takes is still there.
   secure-host-options:
@@ -815,7 +815,7 @@ jobs:
           "$RUNNER_TEMP/secure-host-bin" config --from secure-host/hosted.toml \
             --boolean host.lock-runner=false --boolean egress.proxy=false > "$RUNNER_TEMP/options.toml"
       - name: Secure the host from the image archive
-        uses: ./secure-host # zizmor: ignore[self-repository] Exercise the checked-out forwarder under test.
+        uses: ./secure-host # zizmor: ignore[self-repository] Exercise the checked-out action under test.
         with:
           config: ${{ runner.temp }}/options.toml
           image-archive: ${{ runner.temp }}/image/secure-host.tar
@@ -827,8 +827,7 @@ jobs:
 
   # The action as another repository names it, which a pull request
   # cannot do for its own commit: after a push to main, from main. The
-  # runner fetches it as an archive without git; it forwards to
-  # cgwalters-forge/actions/secure-host, which verifies and runs the
+  # runner fetches it as an archive without git; it verifies and runs the
   # pinned, released image and proves the host before it returns.
   secure-host-published:
     if: ${{ github.event_name == 'push' }}
@@ -838,11 +837,9 @@ jobs:
       - id: host
         uses: cgwalters-forge/agentic-job/secure-host@main # zizmor: ignore[unpinned-uses] Deliberately test the public main-branch action in this fresh-runner integration job.
       # Prevent a green old-image job from masquerading as split acceptance.
-      # Keep these reviewed deployment facts in sync with both action pins;
-      # workflows.rs binds them to the forwarder's SHA and image-version comment.
+      # workflows.rs binds VERSION to secure-host/Containerfile.pin's tag.
       - name: Published executable and action compatibility
         env:
-          ACTION: b5c7747cf89f6b2030090380cc672277366d07a2
           VERSION: 0.6.17
           BIN_DIR: /usr/local/bin
         run: |
@@ -852,7 +849,7 @@ jobs:
           cmp "$BIN_DIR/secure-host" "$BIN_DIR/agentic-job"
           "$BIN_DIR/agentic-job" config --host --string sandbox.runner-user="$(id -un)" > /dev/null
           "$BIN_DIR/agentic-job" sandbox check
-          echo "Standalone published executable identity and action compatibility passed for secure-host v$VERSION, expected from actions $ACTION." >> "$GITHUB_STEP_SUMMARY"
+          echo "Standalone published executable identity and action compatibility passed for secure-host v$VERSION." >> "$GITHUB_STEP_SUMMARY"
       - name: No later step has root
         run: |
           if sudo -n true; then echo "::error::the runner's user still has sudo"; exit 1; fi
@@ -2065,7 +2062,7 @@ jobs:
         run: just world-write-evidence "$RUNNER_TEMP/world-write"
 
   # The policy as a caller's job gets it: loaded by this revision's image
-  # through the forwarder, then tested after the action has exited, as the
+  # through the action, then tested after the action has exited, as the
   # runner's user. setup refuses a host without the four links, and the
   # refused write below fails the job if the policy is switched off; there
   # is no step that passes without it.
@@ -2085,7 +2082,7 @@ jobs:
           name: secure-host-image
           path: ${{ runner.temp }}/image
       - name: Secure the host from the image archive
-        uses: ./secure-host # zizmor: ignore[self-repository] Exercise the checked-out forwarder and this revision's object.
+        uses: ./secure-host # zizmor: ignore[self-repository] Exercise the checked-out action and this revision's object.
         with:
           image-archive: ${{ runner.temp }}/image/secure-host.tar
       # setup's probe file: root's, mode 0666, on the root filesystem, so
@@ -2111,8 +2108,8 @@ jobs:
           grep -qx control "$HOME/owned"
 
   # The secure-host image as release.yml pushes it, from the archive the
-  # static job saved, run through the public action, which forwards to
-  # cgwalters-forge/actions/secure-host with `image-archive`: root podman
+  # static job saved, run through the public action with
+  # `image-archive`: root podman
   # runs it, and it installs its binary on the host and sets the host up
   # through nsenter. The setup must outlive the container: after it has
   # exited, the runner's user has no sudo, docker is stopped, and the
@@ -2154,11 +2151,10 @@ jobs:
       # image and by the neutral build's loader before they change it.
       - name: A prepared host is refused before anything changes
         run: cargo test --locked -p secure-host --test fresh_host -- --ignored --nocapture
-      # No config: the forwarder's default is this repository's hosted
-      # configuration, not the new action's, which has egress off; the
-      # proxy from the image is what the next step tests.
+      # No config: the action's default, hosted.toml, has the egress proxy
+      # on; the proxy from the image is what the next step tests.
       - name: Secure the host from the image archive
-        uses: ./secure-host # zizmor: ignore[self-repository] Exercise the checked-out forwarder under test.
+        uses: ./secure-host # zizmor: ignore[self-repository] Exercise the checked-out action under test.
         with:
           image-archive: ${{ runner.temp }}/image/secure-host.tar
       # Setup ran the proxy from the same image in root podman; the
@@ -2217,7 +2213,7 @@ jobs:
         run: |
           { cat secure-host/hosted.toml; printf '\n[egress]\nwrite-policy = true\n'; } > "$RUNNER_TEMP/write-policy.toml"
       - name: Secure the host from the image archive
-        uses: ./secure-host # zizmor: ignore[self-repository] Exercise the checked-out forwarder under test.
+        uses: ./secure-host # zizmor: ignore[self-repository] Exercise the checked-out action under test.
         with:
           config: ${{ runner.temp }}/write-policy.toml
           image-archive: ${{ runner.temp }}/image/secure-host.tar
@@ -2328,7 +2324,7 @@ jobs:
       # policy with the runner-read rule, exempting the one Worker on the
       # host, which its loader under conmon does not descend from.
       - name: Secure the host from the image archive
-        uses: ./secure-host # zizmor: ignore[self-repository] Exercise the checked-out forwarder under test.
+        uses: ./secure-host # zizmor: ignore[self-repository] Exercise the checked-out action under test.
         with:
           image-archive: ${{ runner.temp }}/image/secure-host.tar
       - name: The image's binary proves it again by its own name (the action's by agentic-job's)

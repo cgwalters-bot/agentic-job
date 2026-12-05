@@ -47,12 +47,12 @@ git grep -n -E 'secrets\.|vars\.' -- .github
 
 ### Dependencies that stay behind
 
-Pinned external actions (the secure-host forwarder, hardening and network
-wrappers, the Renovate preset) keep their old owner until those maintainers
-publish a reviewed pin for the new image namespace. Then update the forwarder
-pin and its compatibility test in `tests/workflows.rs` together. The release
-checker takes the upstream repository from that pin and the image name from
-the release workflow's owner, so it follows without a code change; until
+Pinned external actions (hardening and network wrappers) keep their old
+owner until those maintainers publish a reviewed pin for the new image
+namespace. secure-host's own [`Containerfile.pin`](../secure-host/Containerfile.pin)
+and [`signer.json`](../secure-host/signer.json) name the old owner's image and
+release workflow until a release from the new owner moves them. The release
+checker takes the image name from the release workflow's owner, so until
 the pin moves, its opt-in `forwarder-image` job fails naming the old image.
 Sandboxes and secondary targets that CI checks
 out must stay readable from the new owner, and writable where a test publishes

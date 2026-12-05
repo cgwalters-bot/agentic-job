@@ -56,9 +56,9 @@ jobs:
         with:
           persist-credentials: false
       # Another repository names the action by the commit it has read:
-      #   uses: cgwalters-forge/actions/secure-host@COMMIT
+      #   uses: cgwalters-forge/agentic-job/secure-host@COMMIT
       - name: Secure the host
-        uses: ./secure-host # zizmor: ignore[self-repository] Exercise the checked-out forwarder under test.
+        uses: ./secure-host # zizmor: ignore[self-repository] Exercise the checked-out action under test.
       - name: Leave one line unformatted (CI)
         if: ${{ inputs.scripted }}
         run: |

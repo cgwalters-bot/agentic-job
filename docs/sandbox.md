@@ -79,7 +79,7 @@ pinned package that replaces or shadows the caller's executable. See
 The proxy cannot reach private or local networks, even when an allowed name
 resolves there. An allowlist entry does not make a private-network forge
 reachable. Managed setup does not configure Podman networking or trust. See
-the [full Podman recipe](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/setup.md#containers)
+the [full Podman recipe](../secure-host/docs/setup.md#containers)
 for network flags, CA bundle paths and proxy variables. Keep TLS verification enabled.
 
 ## What is tested

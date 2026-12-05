@@ -11,7 +11,7 @@ check fails the step if a probe fails; a pass is evidence for the case
 probed, not proof that the runner image meets that prerequisite.
 
 On GitHub, the step is the action
-[`cgwalters-forge/actions/secure-host`](https://github.com/cgwalters-forge/actions/blob/main/secure-host/README.md),
+[`cgwalters-forge/agentic-job/secure-host`](../secure-host/README.md),
 which runs the attested, digest-pinned image this repository builds. Its
 documents are the reference for what setup does to the host
 ([further reading](#further-reading)). This page covers using it, and
@@ -34,16 +34,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: cgwalters-forge/actions/secure-host@COMMIT
+      - uses: cgwalters-forge/agentic-job/secure-host@COMMIT
         with:
           egress: write-policy
       - run: make check
 ```
 
-The direct action's `egress` input overrides `egress.write-policy` in a
-custom TOML file. Use `egress: write-policy` as shown to enable write
-filtering; the default `off` disables it even if the file sets it to `true`.
-The [forwarder](#inputs-and-outputs) takes that setting from TOML instead.
+`egress: write-policy` enables write filtering, as does
+`egress.write-policy = true` in the TOML file when the input is unset
+([inputs](#inputs-and-outputs)).
 
 Later steps run as the runner's user, which is also the agent's user.
 Losing root does not hide the job's tokens from them, so keep write
@@ -62,7 +61,7 @@ privileged helpers. A passing check does not establish that prerequisite.
 | A world-writable file or non-sticky directory on the root filesystem changes only by its owner. Other filesystems, such as a tmpfs, are outside the policy | |
 | A process of the runner's user cannot read the environment of another (`/proc/PID/environ`), the Worker among them, unless it is that process's ancestor or the Worker itself. Command lines and `status` stay readable | `host.deny-runner-reads = false`, or off the image, the loader ran without `--deny-runner-reads` ([below](#on-a-host-without-a-github-actions-runner)) |
 | The Worker's diagnostic socket is unlinked | `host.unlink-worker-diagnostics = false`; independent of the row above |
-| HTTP(S) requests of the runner's user go through the egress proxy and its write rules | Write filtering is off by default; enable it through the interface you call ([direct action](#example-harden-a-deterministic-job), [forwarder](#inputs-and-outputs)) |
+| HTTP(S) requests of the runner's user go through the egress proxy and its write rules | Write filtering is off by default ([inputs](#inputs-and-outputs)) |
 
 The write policy is not exfiltration prevention. Reads (GET, HEAD,
 OPTIONS) pass to most hosts and can carry data in their URLs, the
@@ -80,27 +79,43 @@ that one.
 
 Every later step shares one uid and one trust level, so each can read
 what another left in the workspace, the environment or the job's tokens
-([threat model](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/threat-model.md#what-a-later-step-can-count-on-and-what-it-cannot)).
+([threat model](../secure-host/docs/threat-model.md#what-a-later-step-can-count-on-and-what-it-cannot)).
 
 ## Inputs and outputs
 
-This repository's own action, [`secure-host/action.yml`](../secure-host/action.yml),
-forwards to a pinned commit of that action with these inputs, all optional.
-Set `egress.write-policy = true` in its TOML configuration to enable write
-filtering. The forwarder translates that setting to the direct action's
-`egress: write-policy` input; it does not expose a separate `egress` input.
+The action, [`secure-host/action.yml`](../secure-host/action.yml), runs the
+image [`Containerfile.pin`](../secure-host/Containerfile.pin) names, with
+these inputs, all optional:
 
 | Input | Default | What it sets |
 | --- | --- | --- |
 | `config` | [hosted.toml](../secure-host/hosted.toml) on Ubuntu 26.04, [rhel-cloud.toml](../secure-host/rhel-cloud.toml) on RHEL 10 | A TOML file with the `[host]`, `[egress]` and `[setup]` tables. Your file replaces the default whole. `[sandbox]`, `[host]`'s deprecated name, is still read; images before v0.6.13 read only that name |
-| `check` | `true` | `false` skips `sandbox check` after setup. The pinned action does not pass `--record`, so either choice leaves no [check record](sandbox-check.md) for a later check to reuse |
+| `check` | `true` | `false` skips `sandbox check` after setup. The action does not pass `--record`, so either choice leaves no [check record](sandbox-check.md) for a later check to reuse |
+| `egress` | the file's `egress.write-policy` | `write-policy` turns write filtering on, with the proxy; `off` turns it off |
+| `egress-policy` | none | A TOML file of `[[write]]` rules replacing the image's policy; needs `egress: write-policy` |
 | `image-archive` | none | An image archive, as `podman load` takes it, run unverified in place of the pinned image: for a job that built it |
 
-It has no outputs. The inputs it had before forwarding, such as `lock` or
-`sandbox-user`, now fail the step rather than set up another host than
-the one asked for. The forwarder also refuses a `config` with a backslash
+It has no outputs. Inputs of the action before tracker#674, such as `lock`
+or `sandbox-user`, fail the step rather than set up another host than the
+one asked for. Without `egress`, it refuses a `config` with a backslash
 outside a comment or a multi-line string, which could set
 `egress.write-policy` in a way it does not read.
+
+### Moving from cgwalters-forge/actions
+
+The action lived in `cgwalters-forge/actions/secure-host` until
+agentic-job#5323. A job that names it there can name
+`cgwalters-forge/agentic-job/secure-host@COMMIT` instead, with the same
+inputs. Two defaults differ: without `config` the egress proxy is on, as in
+[hosted.toml](../secure-host/hosted.toml), where the old action's own file
+turned it off; and without `egress` the file's `egress.write-policy`
+applies, where the old action's `off` overrode it. These are separate
+switches: to keep the old behavior, pass a `config` with `[egress]`
+`proxy = false` to turn the proxy off, and `egress: off` to turn the write
+policy off; `egress: off` alone leaves the proxy on.
+The image is the one this repository's callers had, v0.6.17
+([below](#the-pinned-image)); the old action at its main pinned a later
+release.
 
 ## Supported hosts
 
@@ -112,13 +127,12 @@ evidence; RHEL admission is not proof that every control works there.
 
 ### The pinned image
 
-The forwarder and [site.yml](../.github/workflows/site.yml) pin actions
-commit `b5c7747cf89f6b2030090380cc672277366d07a2`, whose `Containerfile.pin`
-names the
+[`Containerfile.pin`](../secure-host/Containerfile.pin) names the
 [v0.6.17](https://github.com/cgwalters-forge/agentic-job/releases/tag/v0.6.17)
 image, digest
-`sha256:6436465a81a7140c7c0d0b8334cbe04b9dfa87d9e9dac3450b16a9ebdc6d64c3`.
-Its provenance names source `00a246d79f3ef01cc3be1f22b7b330801965c50f`,
+`sha256:6436465a81a7140c7c0d0b8334cbe04b9dfa87d9e9dac3450b16a9ebdc6d64c3`,
+the one actions commit `b5c7747cf89f6b2030090380cc672277366d07a2` pinned
+before the move. Its provenance names source `00a246d79f3ef01cc3be1f22b7b330801965c50f`,
 the `v0.6.17` tag, built by this repository's `release.yml` on
 `refs/heads/main`, which the action verifies before pulling it. The image
 is standalone: it makes no second user and installs no agent code
@@ -147,7 +161,7 @@ Follow the [release manifest verification recipe](gitlab.md#pinned-release-binar
 then check `secure-host-x86_64-unknown-linux-musl` against `.sha256["secure-host"]`
 and `world_write.bpf.o` against `.sha256["world_write.bpf.o"]` from the same
 verified manifest before installing either asset. Check the
-[loader prerequisites](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/world-write.md#loading).
+[loader prerequisites](../secure-host/docs/world-write.md#loading).
 
 Save this as `host.toml`, replacing `runner` with the existing non-root job user:
 
@@ -208,7 +222,7 @@ before v0.6.13 reject the prepared configuration.
 ### The egress write policy for an agent job
 
 Without the
-[egress write policy](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/egress.md#egress-write-policy-opt-in),
+[egress write policy](../secure-host/docs/egress.md#egress-write-policy-opt-in),
 the runner's user can write anywhere but the metadata service. An agent
 run with the egress proxy on requires it: `agentic-job config` turns it on
 when unset and refuses an explicit `false`. The workflow's
@@ -278,11 +292,11 @@ The action's documents describe the host in full:
 
 | Topic | Document |
 | --- | --- |
-| The contract and its caveats | [README](https://github.com/cgwalters-forge/actions/blob/main/secure-host/README.md) |
-| What a later step can count on | [threat model](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/threat-model.md) |
-| What setup changes, the lock, containers | [setup](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/setup.md) |
-| The egress proxy and write policy | [egress](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/egress.md) |
-| The world-write policy and its loader | [world-write](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/world-write.md) |
-| Reads between the runner's processes | [runner reads](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/runner-reads.md) |
-| What `sandbox check` proves | [probes](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/probes.md) |
-| Where each probe has been seen to fail, timings | [evidence](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/evidence.md) |
+| The contract and its caveats | [README](../secure-host/README.md) |
+| What a later step can count on | [threat model](../secure-host/docs/threat-model.md) |
+| What setup changes, the lock, containers | [setup](../secure-host/docs/setup.md) |
+| The egress proxy and write policy | [egress](../secure-host/docs/egress.md) |
+| The world-write policy and its loader | [world-write](../secure-host/docs/world-write.md) |
+| Reads between the runner's processes | [runner reads](../secure-host/docs/runner-reads.md) |
+| What `sandbox check` proves | [probes](../secure-host/docs/probes.md) |
+| Where each probe has been seen to fail, timings | [evidence](../secure-host/docs/evidence.md) |

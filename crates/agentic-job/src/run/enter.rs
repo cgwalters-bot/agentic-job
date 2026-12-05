@@ -2,7 +2,7 @@
 //! own user, the only agent user since agentic-job#2989, through
 //! `env -i` in the home `run --runner-home` gives, with the variables
 //! `[host] env` adds. The job is the unit of trust
-//! (cgwalters-forge/actions/secure-host): the agent can read whatever the
+//! (secure-host/README.md): the agent can read whatever the
 //! runner's user can anyway.
 //!
 //! This adds what `run` needs on top: a limit on what a command may

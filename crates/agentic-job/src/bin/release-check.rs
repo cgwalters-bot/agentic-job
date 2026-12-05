@@ -17,17 +17,17 @@
 //! It reads names only and runs nothing it is given.
 //!
 //! Post-release only: `git tag --list 'v*' | release-check --forwarder-image [IMAGE]`
-//! compares the local forwarder's pinned upstream image with the newest tag.
-//! The upstream repository is the one the forwarder's reviewed
-//! `OWNER/REPO/secure-host@COMMIT` pin names, so no deployment's names are
-//! built in. IMAGE is the name the release pushed, without tag or digest;
-//! it defaults to `ghcr.io/OWNER/secure-host` with that pin's OWNER.
-//! It fetches only Containerfile.pin at that full commit; it does not run
-//! the image or compare with the unreleased workspace version.
+//! compares the image the local secure-host action pins
+//! (`secure-host/Containerfile.pin`) with the newest tag. The flag keeps
+//! the name it had when that pin was a forwarder's upstream. IMAGE is the
+//! name the release pushed, without tag or digest, so no deployment's
+//! names are built in. Without IMAGE it is `ghcr.io/OWNER/secure-host`,
+//! where OWNER owns the repository `secure-host/signer.json` names, not
+//! taken from the pin being checked. It does not run the image or compare
+//! with the unreleased workspace version.
 
 use anyhow::{Context, Result, bail, ensure};
 use std::io::Read;
-use std::time::Duration;
 
 const WORKSPACE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Tag names are short; this bounds what is read, not what is expected.
@@ -91,8 +91,14 @@ fn newest_tag(tags: &str) -> Result<Option<(Version, &str)>> {
     Ok(newest)
 }
 
-/// An owner or repository name, safe to put in a URL path: GitHub's
-/// characters, and not `.` or `..`.
+/// The action's pinned image, beside it.
+const CONTAINERFILE_PIN: &str = "secure-host/Containerfile.pin";
+
+/// The action's expected signer, whose repository owns the image by default.
+const SIGNER: &str = "secure-host/signer.json";
+
+/// An owner name, safe to put in an image name: GitHub's characters, and
+/// not `.` or `..`.
 fn is_name(s: &str) -> bool {
     !s.is_empty()
         && s != "."
@@ -101,49 +107,18 @@ fn is_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-/// The forwarder's pinned upstream action.
-#[derive(Debug, PartialEq)]
-struct Pin {
-    owner: String,
-    repo: String,
-    commit: String,
-}
-
-/// The forwarder's one `OWNER/REPO/secure-host@COMMIT` step. Other steps,
-/// Docker references and nested paths ending in `secure-host` included,
-/// are not candidates.
-fn forwarder_pin(action: &str) -> Result<Pin> {
-    let docs = yaml_rust2::YamlLoader::load_from_str(action)?;
-    ensure!(docs.len() == 1, "expected one forwarder YAML document");
-    let steps = docs[0]["runs"]["steps"]
-        .as_vec()
-        .context("forwarder has no steps")?;
-    let pins: Vec<_> = steps
-        .iter()
-        .filter_map(|step| step["uses"].as_str()?.split_once('@'))
-        .filter_map(
-            |(path, commit)| match path.split('/').collect::<Vec<_>>()[..] {
-                [owner, repo, "secure-host"] => Some((owner, repo, commit)),
-                _ => None,
-            },
-        )
-        .collect();
-    let [(owner, repo, commit)] = pins.as_slice() else {
-        bail!("expected exactly one OWNER/REPO/secure-host forwarder pin");
+/// `ghcr.io/OWNER/secure-host` for the `OWNER/REPO` the signer names.
+fn default_image(signer: &str) -> Result<String> {
+    let signer: serde_json::Value =
+        serde_json::from_str(signer).with_context(|| format!("parsing {SIGNER}"))?;
+    let repository = signer["repository"]
+        .as_str()
+        .with_context(|| format!("{SIGNER} has no repository"))?;
+    let owner = match repository.split('/').collect::<Vec<_>>()[..] {
+        [owner, repo] if is_name(owner) && is_name(repo) => owner,
+        _ => bail!("{SIGNER} repository {repository:?} is not a plain OWNER/REPO"),
     };
-    ensure!(
-        is_name(owner) && is_name(repo),
-        "forwarder pin {owner:?}/{repo:?} is not a plain OWNER/REPO"
-    );
-    ensure!(
-        commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
-        "forwarder must pin a full {owner}/{repo}/secure-host commit"
-    );
-    Ok(Pin {
-        owner: (*owner).to_owned(),
-        repo: (*repo).to_owned(),
-        commit: (*commit).to_owned(),
-    })
+    Ok(format!("ghcr.io/{owner}/secure-host"))
 }
 
 /// An image name without tag or digest; a registry may have a port.
@@ -179,61 +154,21 @@ fn check_image(image: &str, pin: &str, tags: &str) -> Result<String> {
     );
     ensure!(
         tag == newest,
-        "forwarder's image tag {tag} differs from newest release tag {newest}; update the forwarder after release"
+        "{CONTAINERFILE_PIN}'s image tag {tag} differs from newest release tag {newest}; update the pin after release"
     );
     Ok(tag.to_owned())
-}
-
-/// Checks the forwarder in `action` against `tags`, reading the pinned
-/// Containerfile.pin through `fetch(url)`.
-fn check_forwarder(
-    image: Option<&str>,
-    action: &str,
-    tags: &str,
-    fetch: impl FnOnce(&str) -> Result<String>,
-) -> Result<String> {
-    let pin = forwarder_pin(action)?;
-    let image = match image {
-        Some(image) => image.to_owned(),
-        None => format!("ghcr.io/{}/secure-host", pin.owner),
-    };
-    check_image_name(&image)?;
-    let Pin {
-        owner,
-        repo,
-        commit,
-    } = &pin;
-    let containerfile = fetch(&format!(
-        "https://raw.githubusercontent.com/{owner}/{repo}/{commit}/secure-host/Containerfile.pin"
-    ))?;
-    check_image(&image, &containerfile, tags)
-}
-
-fn fetch(url: &str) -> Result<String> {
-    // One fixed-host, commit-addressed read; no checkout or image execution.
-    // Bound time and bytes so a stalled or oversized response stops the check.
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
-        .max_redirects(0)
-        .build()
-        .into();
-    let mut response = agent
-        .get(url)
-        .call()
-        .context("fetching forwarder's Containerfile.pin")?;
-    read_tags(response.body_mut().as_reader())
 }
 
 #[derive(Debug, PartialEq)]
 enum Mode<'a> {
     Release(&'a str),
-    Forwarder(Option<&'a str>),
+    Pinned(Option<&'a str>),
 }
 
 fn parse_args(args: &[String]) -> Result<Mode<'_>> {
     Ok(match args {
-        [flag] if flag == "--forwarder-image" => Mode::Forwarder(None),
-        [flag, image] if flag == "--forwarder-image" => Mode::Forwarder(Some(image)),
+        [flag] if flag == "--forwarder-image" => Mode::Pinned(None),
+        [flag, image] if flag == "--forwarder-image" => Mode::Pinned(Some(image)),
         [version] => Mode::Release(version),
         _ => bail!("usage: git tag --list 'v*' | release-check VERSION|--forwarder-image [IMAGE]"),
     })
@@ -244,9 +179,15 @@ fn main() -> Result<()> {
     let mode = parse_args(&args)?;
     let tags = read_tags(std::io::stdin())?;
     match mode {
-        Mode::Forwarder(image) => {
-            let action = read_tags(std::fs::File::open("secure-host/action.yml")?)?;
-            println!("{}", check_forwarder(image, &action, &tags, fetch)?);
+        Mode::Pinned(image) => {
+            let read = |path: &str| {
+                read_tags(std::fs::File::open(path).with_context(|| format!("opening {path}"))?)
+            };
+            let image = match image {
+                Some(image) => image.to_owned(),
+                None => default_image(&read(SIGNER)?)?,
+            };
+            println!("{}", check_image(&image, &read(CONTAINERFILE_PIN)?, &tags)?);
         }
         Mode::Release(version) => {
             let newest = check(version, WORKSPACE_VERSION, &tags)?;
@@ -369,48 +310,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_single_full_forwarder_commit_is_accepted() {
-        let uses = format!("example-org/example-actions/secure-host@{}", "a".repeat(40));
-        let action =
-            format!("runs:\n  steps:\n    - uses: example-org/other@v1\n    - uses: {uses}\n");
-        let want = Pin {
-            owner: "example-org".to_owned(),
-            repo: "example-actions".to_owned(),
-            commit: "a".repeat(40),
-        };
-        assert_eq!(forwarder_pin(&action).unwrap(), want);
-        // Not candidates, so they do not make the one pin ambiguous.
-        for other in [
-            "docker://registry.example/example-org/secure-host@sha256:abc",
-            "example-org/example-actions/sub/secure-host@v1",
-            "./secure-host",
-        ] {
-            let action = format!("{action}    - uses: {other}\n");
-            assert_eq!(forwarder_pin(&action).unwrap(), want, "{other}");
-        }
-        for invalid in [
-            action.replace(&"a".repeat(40), "main"),
-            action.replace(&"a".repeat(40), "a/b?ref=main"),
-            action.replace("example-org/example-actions", "example-org"),
-            action.replace("example-org/example-actions", "a/b/c"),
-            action.replace("example-org/example-actions", "../example-actions"),
-            action.replace("example-org/example-actions", "example-org/a?b"),
-            format!("{action}    - uses: {uses}\n"),
-            "runs: {}".to_owned(),
-        ] {
-            assert!(forwarder_pin(&invalid).is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn forwarder_image_argument_is_optional() {
+    fn the_pinned_image_argument_is_optional() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let image = args(&["--forwarder-image"]);
-        assert_eq!(parse_args(&image).unwrap(), Mode::Forwarder(None));
+        assert_eq!(parse_args(&image).unwrap(), Mode::Pinned(None));
         let named = args(&["--forwarder-image", "registry.example/o/secure-host"]);
         assert_eq!(
             parse_args(&named).unwrap(),
-            Mode::Forwarder(Some("registry.example/o/secure-host"))
+            Mode::Pinned(Some("registry.example/o/secure-host"))
         );
         let version = args(&["0.6.17"]);
         assert_eq!(parse_args(&version).unwrap(), Mode::Release("0.6.17"));
@@ -420,51 +327,38 @@ mod tests {
     }
 
     #[test]
-    fn forwarder_reads_the_pinned_upstream_for_the_image() {
-        let commit = "b".repeat(40);
-        let action =
-            format!("runs:\n  steps:\n    - uses: renamed-org/acts/secure-host@{commit}\n");
-        let digest = "c".repeat(64);
-        let want_url = format!(
-            "https://raw.githubusercontent.com/renamed-org/acts/{commit}/secure-host/Containerfile.pin"
+    fn the_default_image_follows_the_signer_owner() {
+        let signer = |repository: &str| format!(r#"{{"repository": "{repository}"}}"#);
+        assert_eq!(
+            default_image(&signer("renamed-org/acts")).unwrap(),
+            "ghcr.io/renamed-org/secure-host"
         );
-        for (image, from, tags, ok) in [
-            // The default image follows the pin's owner.
-            (None, "ghcr.io/renamed-org/secure-host", "v0.6.10", true),
-            (None, "ghcr.io/renamed-org/secure-host", "v0.6.11", false),
-            (None, "ghcr.io/other-org/secure-host", "v0.6.10", false),
-            (
-                Some("registry.example/x/secure-host"),
-                "registry.example/x/secure-host",
-                "v0.6.10",
-                true,
-            ),
-            (
-                Some("registry.example/x/secure-host"),
-                "ghcr.io/renamed-org/secure-host",
-                "v0.6.10",
-                false,
-            ),
+        for invalid in [
+            signer("renamed-org"),
+            signer("a/b/c"),
+            signer("../acts"),
+            signer("a?b/acts"),
+            "{}".to_owned(),
+            "[".to_owned(),
         ] {
-            let containerfile = format!("FROM {from}:v0.6.10@sha256:{digest}\n");
-            let result = check_forwarder(image, &action, tags, |url| {
-                assert_eq!(url, want_url);
-                Ok(containerfile.clone())
-            });
-            assert_eq!(result.is_ok(), ok, "{image:?} {from} {tags}: {result:?}");
+            assert!(default_image(&invalid).is_err(), "{invalid}");
         }
-        // A bad name is refused before anything is fetched.
-        let result = check_forwarder(Some("x:v1"), &action, "v0.6.10", |_| {
-            panic!("fetched for a bad image name")
-        });
-        assert!(result.is_err());
     }
 
+    /// The shipped pin is one the post-release check can read without an
+    /// image argument: the signer's image name, a version tag and a digest.
     #[test]
-    fn the_shipped_forwarder_has_one_full_pin() {
+    fn the_shipped_pin_names_a_released_image() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let action = std::fs::read_to_string(root.join("secure-host/action.yml")).unwrap();
-        forwarder_pin(&action).unwrap();
+        let pin = std::fs::read_to_string(root.join(CONTAINERFILE_PIN)).unwrap();
+        let signer = std::fs::read_to_string(root.join(SIGNER)).unwrap();
+        let tag = pin
+            .split_once(":v")
+            .and_then(|(_, rest)| rest.split_once('@'))
+            .map(|(version, _)| format!("v{version}"))
+            .unwrap();
+        let image = default_image(&signer).unwrap();
+        assert_eq!(check_image(&image, &pin, &tag).unwrap(), tag);
     }
 
     #[test]

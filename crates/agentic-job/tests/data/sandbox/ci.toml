@@ -24,7 +24,7 @@ stop-services = [
 ]
 # systemd-resolved, which the whole runner resolves names with, resolves
 # them for any user, around the egress proxy: setup leaves it to root and
-# the runner's user (cgwalters-forge/actions's secure-host/docs/egress.md).
+# the runner's user (secure-host/docs/egress.md).
 close-resolved = true
 
 [host.check]

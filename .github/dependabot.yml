@@ -18,3 +18,10 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+  # secure-host/Containerfile.pin, the image the action runs: Dependabot
+  # moves its tag and digest together. The image is this repository's
+  # release, so it is not held back.
+  - package-ecosystem: docker
+    directory: /secure-host
+    schedule:
+      interval: daily
