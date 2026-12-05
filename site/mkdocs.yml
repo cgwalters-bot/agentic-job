@@ -43,6 +43,7 @@ nav:
       - docs/background-ghaw.md
       - docs/compiler.md
       - docs/related-projects.md
+      - docs/fullsend.md
       - docs/hive.md
   - Contributing:
       - Contributor guide: docs/contributing.md

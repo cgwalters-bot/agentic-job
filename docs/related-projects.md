@@ -52,7 +52,8 @@ A [proposal](https://github.com/fullsend-ai/fullsend/pull/6614) there
 suggests adopting the safe-outputs model in place of privileged
 post-scripts. agentic-job aims to be usable as an ordinary CI step, such
 as a Forgejo Actions job or a Tekton step, not only a GitHub Actions
-workflow.
+workflow. [Donating agentic-job to fullsend](fullsend.md) collects the
+plan to move this repository into the fullsend-ai organization.
 
 ## agentic-ci
 
