@@ -497,7 +497,12 @@ fn gitlab_command(dir: &Path, pipeline: &str, args: &[&str]) -> Output {
 }
 
 fn gitlab_caller_command(dir: &Path, pipeline: &str) -> Command {
-    let mut command = Command::new(BIN);
+    gitlab_caller(BIN, dir, pipeline)
+}
+
+/// Run PROGRAM in GitLab caller pipeline PIPELINE, with no GitHub context.
+fn gitlab_caller(program: &str, dir: &Path, pipeline: &str) -> Command {
+    let mut command = Command::new(program);
     command
         .current_dir(dir)
         .env_remove("GITHUB_REPOSITORY")
@@ -921,5 +926,116 @@ fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_
         requests.try_recv().is_ok(),
         "the original patch did not reach the publisher: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Run the spec's draft merge request commands, policy through staged
+/// check, with its own bounds and record, a local receipt and a fixture
+/// patch. The guide's comment-only bounds stay refused there.
+#[test]
+fn documented_gitlab_draft_example_stages_under_its_own_bounds() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let spec = std::fs::read_to_string(root.join("specs/gitlab-caller.md")).unwrap();
+    let guide = std::fs::read_to_string(root.join("docs/gitlab.md")).unwrap();
+    let blocks = |doc: &str, fence: &str| -> Vec<String> {
+        doc.split(fence)
+            .skip(1)
+            .map(|rest| rest.split("```").next().unwrap().to_owned())
+            .collect()
+    };
+    let [record] = &blocks(&spec, "```json\n")[..] else {
+        panic!("the spec should have one record example");
+    };
+    let [bounds] = &blocks(&spec, "```toml\n")[..] else {
+        panic!("the spec should have one bounds example");
+    };
+    let [commands] = &blocks(&spec, "```sh\n")[..] else {
+        panic!("the spec should have one command example");
+    };
+    let [_, comment_only] = &blocks(&guide, "```toml\n")[..] else {
+        panic!("docs/gitlab.md should have isolation and bounds examples");
+    };
+    // The commands from the GROUP comment up to the next group's.
+    let group = |name: &str| -> String {
+        let start = commands
+            .find(&format!("# {name}"))
+            .unwrap_or_else(|| panic!("no {name} commands"));
+        let rest = &commands[start..];
+        let end = rest[1..].find("\n# ").map_or(rest.len(), |end| end + 2);
+        rest[..end].to_owned()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let aj = dir.join("aj");
+    std::fs::create_dir(&aj).unwrap();
+    std::fs::copy(BIN, aj.join("agentic-job")).unwrap();
+    let record: Value = serde_json::from_str(record).unwrap();
+    let target = record["target_repository"].as_str().unwrap();
+    let base = record["target_branch"].as_str().unwrap();
+    let commit = record["base_commit"].as_str().unwrap();
+    let branch = format!("agent-run-{}", record["pipeline_id"]);
+    let patch_name = format!("aw-{branch}.patch");
+    let patch = mail_patch(commit);
+    let item =
+        json!({"type": "create_pull_request", "title": "Change", "body": "Why.", "branch": branch});
+    let files = [
+        ("outputs.jsonl", format!("{item}\n")),
+        (patch_name.as_str(), patch.clone()),
+        (
+            "base.json",
+            json!({"repo": target, "ref": base, "commit": commit}).to_string(),
+        ),
+    ];
+    std::fs::create_dir(dir.join("raw")).unwrap();
+    for (name, content) in &files {
+        std::fs::write(dir.join("raw").join(name), content).unwrap();
+    }
+    let receipt = json!({
+        "record": record, "agent_job_id": 201, "check_job_id": 202, "detect_job_id": 203,
+        "raw": {"size": 100, "digest": format!("sha256:{}", "6".repeat(64))},
+        "files": files
+            .iter()
+            .map(|(name, content)| (name.to_string(), json!(sha256(content.as_bytes()))))
+            .collect::<serde_json::Map<_, _>>()
+    });
+    std::fs::write(dir.join("receipt.json"), receipt.to_string()).unwrap();
+    let pipeline = record["caller_pipeline_id"].to_string();
+    let run = |script: &str| {
+        gitlab_caller("sh", dir, &pipeline)
+            .args(["-eu", "-c", script])
+            .env("AJ", &aj)
+            .env("TARGET", target)
+            .env("BASE", base)
+            .output()
+            .unwrap()
+    };
+
+    std::fs::write(aj.join("bounds.toml"), bounds).unwrap();
+    let output = run(&format!("{}{}", group("policy"), group("check")));
+    status(&output, 0);
+    let policy: Value =
+        serde_json::from_slice(&std::fs::read(aj.join("policy.json")).unwrap()).unwrap();
+    assert_eq!(policy["max_outputs"], 1, "{policy}");
+    assert_eq!(policy["safe_outputs"]["create_pull_request"]["draft"], true);
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("checked/report.json")).unwrap()).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("checked").join(&patch_name)).unwrap(),
+        patch
+    );
+
+    // With the guide's output flags, which alone decide this refusal.
+    const ONE_DRAFT: &str = "--outputs create_pull_request --max-outputs 1";
+    let policy = group("policy");
+    assert!(policy.contains(ONE_DRAFT), "{policy}");
+    std::fs::write(aj.join("bounds.toml"), comment_only).unwrap();
+    let output = run(&policy.replace(ONE_DRAFT, "--outputs all --max-outputs max"));
+    status(&output, 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("one draft-only GitLab implement target"),
+        "{stderr}"
     );
 }

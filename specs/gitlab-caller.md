@@ -293,11 +293,40 @@ Only caller jobs, on caller runners, under the caller's bounds:
    The publisher token is scoped to apply's environment
    ([secrets](../docs/gitlab.md#publisher-secrets-and-lifecycle)).
 
+The guide's pipeline is comment-only, and its
+[bounds](../docs/gitlab.md#bounds) admit no draft: given fetch's receipt,
+the guide's policy command refuses those bounds as not
+`one draft-only GitLab implement target`. This one-draft merge request
+example needs its own caller-owned bounds instead, granting only one
+`create_pull_request` with the patch budgets and the fork, saved as
+`$AJ/bounds.toml`:
+
+```toml
+hosts = ["gitlab.example.com"]
+repos = ["group/project"]
+bases = ["main"]
+max_outputs = 1
+max_patch_bytes = 1048576
+max_patch_files = 50
+
+[gitlab]
+push_repo = "agentic-bot/project"
+
+[gitlab.outputs]
+create_pull_request = { max = 1 }
+```
+
+`$AJ` also holds a verified binary that supports `check --stage`; the
+guide's literal pin predates it, so choose a newer release and verify it
+as there (the paragraph after the
+[guide's pipeline](../docs/gitlab.md#minimal-deterministic-pipeline);
+[pinned release binaries](../docs/gitlab.md#pinned-release-binaries)).
+
 The commands, one group per job, with every required flag. They are not a
 pipeline: the jobs' `needs:`, artifacts, tags and environments follow the
-[guide's pipeline](../docs/gitlab.md#minimal-deterministic-pipeline), and
-`$AJ` holds the verified binary and the bounds as there. `record.json` is
-the dispatch job's artifact, and fetch's `raw/` and `receipt.json` reach
+[guide's pipeline](../docs/gitlab.md#minimal-deterministic-pipeline).
+`record.json` is the dispatch job's artifact, and fetch's `raw/` and
+`receipt.json` reach
 check and apply through `needs:`. `TARGET`, `BASE` and `FORK` are the
 record's `target_repository`, its `target_branch` and the bounds'
 `push_repo`; `detect.toml`, `task.md` and `MODEL` are the caller's detector
@@ -313,7 +342,7 @@ registration for it
 # policy: first in both check and apply
 "$AJ/agentic-job" policy --allow "$AJ/bounds.toml" \
   --repo "$TARGET" --clone-url "$CI_SERVER_URL/$TARGET.git" --base "$BASE" \
-  --kind branch --outputs all --max-outputs max \
+  --kind branch --outputs create_pull_request --max-outputs 1 \
   --external-receipt receipt.json --output-repo "$TARGET" > "$AJ/policy.json"
 # check: --stage takes an existing private directory
 mkdir -m 700 checked
