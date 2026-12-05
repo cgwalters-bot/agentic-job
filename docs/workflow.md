@@ -1611,7 +1611,8 @@ secrets:
   PUBLICATION_TOKEN: ${{ secrets.PUBLICATION_TOKEN }}
 ```
 
-These are existing, caller-minted tokens, not private keys. Explicitly forward
+These are existing, caller-minted tokens, not private keys, unless apply
+mints them ([App installation tokens](#app-installation-tokens)). Explicitly forward
 the secrets even when an apply environment provides their same-name values.
 Status notify/conclude receive the status token; review, push and publication
 tokens go only to apply. No role token is forwarded to agent or check. Policy's
@@ -1619,7 +1620,7 @@ read-only job does not receive the status token either. Checkout uses the push
 credential, while upstream API steps use publication. Fork Actions remain off.
 This stops missing comment secrets borrowing a code-writing token; sharing
 secrets deliberately removes that benefit. The mapping is limited to four
-roles and 4096 bytes, with bounded API reads and no minting/refresh sidecar.
+roles and 4096 bytes, with bounded API reads and no refresh sidecar.
 
 Route all writing types through `native_handlers` in the caller bounds; legacy
 handlers and replacement-series pushes are refused in role mode before a fork
@@ -1631,6 +1632,56 @@ Off GitHub, a caller's own apply job sets `APPLY_ROLE_BINDINGS` and the four
 tokens for `agentic-job apply --forge`, with the same JSON minus `app_id`,
 which refuses there ([Forgejo and GitLab roles](safe-outputs.md#forgejo-and-gitlab-roles)).
 Live App proof is not established here.
+
+#### App installation tokens
+
+Off by default, apply can mint the `review` and `publication` tokens from
+GitHub Apps itself instead of taking them as secrets. Add the App's
+`client_id` to the role's binding, beside its bot's `actor_id` and the
+`app_id` its token is checked against, and pass the App's private key as
+`REVIEW_APP_KEY` or `PUBLICATION_APP_KEY` in place of the role's token:
+
+```yaml
+with:
+  role-bindings: >-
+    {"status":{"actor_id":101},
+     "review":{"actor_id":102,"app_id":202,"client_id":"Iv23liExample0"},
+     "fork_push":{"actor_id":103},
+     "publication":{"actor_id":104}}
+secrets:
+  STATUS_TOKEN: ${{ secrets.STATUS_TOKEN }}
+  REVIEW_APP_KEY: ${{ secrets.REVIEW_APP_KEY }}
+  PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
+  PUBLICATION_TOKEN: ${{ secrets.PUBLICATION_TOKEN }}
+```
+
+A caller cannot mint in a job of its own and pass the token on, as GitHub
+drops masked job outputs. Apply mints with gh-aw's pinned
+`actions/create-github-app-token` step after the agent ended and before
+its first step that uses the role tokens. The token lasts an hour, longer
+than apply's 15-minute timeout. Nothing re-mints it, and the action
+revokes it when the job ends. Only the mint steps get the keys, and no
+other job does. `agentic-job app-token-scope` names each token's owner,
+repositories and permissions, from the checked outputs and a table taken
+from gh-aw's handler permissions. Review gets the item's repository.
+Publication gets the output repository, a stacked run's base repository
+when it opens a pull request, and the run's `repo` when it labels or
+closes items there. Every token asks for `metadata: read` and what its
+role's outputs need, never `*` or all of an installation. A run whose
+repositories have more than one owner is refused, as are types without an
+entry (such as `document`, whose gist needs a user). Before any write,
+`check-apply-token` checks the identities as for any role. It also
+requires `GET /installation/repositories` to list exactly the minted
+repositories, and refuses a publication App with a secondary pull
+request, which is opened from the publication user's fork.
+
+`fork_push` stays a user token. It pushes to a fork of the user that
+`GET /user` names, and an installation has no such user. A pull request's
+head is in that fork, which the publication App's token can't see; with a
+private output repository the fork is private, so opening the pull
+request may fail after the push. `status` stays a caller token too, as
+policy's notify job and conclude write it without a mint. A `client_id`
+on either is refused. No caller in this repository sets one.
 
 ### The apply job and its token
 
@@ -1898,13 +1949,11 @@ environment precedence over a same-name repository secret; unset-secret fallback
 and required-reviewer/branch protection gates. These require a trusted caller
 and real environment setup, not credentials in the proposal producer.
 
-GitHub App token minting is **not implemented yet**. An App can avoid a
-long-lived PAT (its private key still needs protected storage), but the
-workflow must first narrow an installation token to the checked destinations
-and admitted permissions. In particular, PR creation can need both target and
-fork access, issue actions use `repo` rather than `output-repo`, and organization
-Projects require another permission. Do not substitute an unrestricted
-installation token or claim App support from the PAT alias alone.
+`SAFE_OUTPUTS_PAT` cannot be an App. Apply mints narrowed installation
+tokens only for the review and publication roles
+([App installation tokens](#app-installation-tokens)), and role mode has no
+`update_project`, which would need an organization permission. Do not
+substitute an unrestricted installation token for the PAT.
 
 For `update_project`, use that same environment secret, not an additional token:
 the selected apply credential must have organization **Projects: Read and write**

@@ -16,6 +16,7 @@
 //! from the environment, and gives the library agentic-job's footer,
 //! commit status context and committer ([`PROVENANCE`]).
 
+pub mod app_token;
 pub mod applied;
 pub mod github;
 pub mod issue_reference;

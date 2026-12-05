@@ -59,6 +59,8 @@ pub enum Command {
     Detect(crate::detect::Args),
     /// Publish checked outputs, and the caller's commit status, to a Forgejo repository
     Apply(crate::apply::Args),
+    /// Print, as step outputs, the repositories and permissions of the App installation token apply mints for each role bound to an App
+    AppTokenScope(crate::apply::app_token::Args),
     /// Link checked pull requests to the caller's issue before publication
     LinkIssue(crate::apply::issue_reference::Args),
     /// Hold checked test evidence to the tree apply's trial made of the patch, and count its outcomes in the pull request
@@ -133,6 +135,7 @@ impl Command {
             Self::ReplayTrial(args) => check::replay::run(args),
             Self::Detect(args) => crate::detect::run(args),
             Self::Apply(args) => crate::apply::run(args),
+            Self::AppTokenScope(args) => crate::apply::app_token::run(args),
             Self::LinkIssue(args) => crate::apply::issue_reference::run(args),
             Self::TestEvidence(args) => crate::apply::test_evidence::run(args),
             Self::Applied(args) => crate::apply::applied::run(args),

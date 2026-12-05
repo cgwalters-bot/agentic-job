@@ -49,6 +49,14 @@ impl Role {
         }
     }
 
+    /// Whether apply may mint this role's token from an App. Fork-push
+    /// pushes to a fork of the user `GET /user` names, which an
+    /// installation has none of; status is written from jobs that do
+    /// not mint (policy's notify and apply's conclude).
+    pub fn mints(self) -> bool {
+        matches!(self, Self::Review | Self::Publication)
+    }
+
     /// OP's role, by its kind alone, as [`Self::output`] routes requests.
     pub fn op(op: &Op) -> Self {
         match op {
@@ -67,7 +75,15 @@ pub struct Identity {
     pub actor_id: u64,
     /// Trusted minting caller's App ID; used for REST object provenance.
     pub app_id: Option<u64>,
+    /// The App's client ID, for apply to mint this role's installation
+    /// token itself (docs/workflow.md#app-installation-tokens); without
+    /// one the caller passes the role's token.
+    #[serde(default)]
+    pub client_id: Option<String>,
 }
+
+/// The longest client ID taken; GitHub's are 20 characters.
+const MAX_CLIENT_ID: usize = 64;
 
 impl Identity {
     pub fn owns(&self, object: &Value) -> bool {
@@ -101,6 +117,24 @@ pub fn read(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<BTreeMap<Role
             identity.actor_id > 0 && identity.app_id != Some(0),
             "role identity IDs must be positive"
         );
+        if let Some(client_id) = &identity.client_id {
+            ensure!(
+                role.mints(),
+                "role {role:?} cannot have a client_id: only review and publication tokens are minted"
+            );
+            ensure!(
+                identity.app_id.is_some(),
+                "role {role:?} has a client_id without the app_id its token is checked against"
+            );
+            ensure!(
+                !client_id.is_empty()
+                    && client_id.len() <= MAX_CLIENT_ID
+                    && client_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.'),
+                "role {role:?} has a client_id that is not 1 to {MAX_CLIENT_ID} ASCII letters, digits and dots"
+            );
+        }
         credentials.insert(
             role,
             Credential {
@@ -352,6 +386,7 @@ mod tests {
                 let identity = Identity {
                     actor_id,
                     app_id: None,
+                    client_id: None,
                 };
                 let token = ["fake", role.token_env(), "credential"].join("-");
                 (role, Credential { identity, token })
@@ -620,6 +655,51 @@ mod tests {
                 false,
             ),
             (" ".repeat(4097), false),
+            (
+                mapping.to_string().replace(
+                    "\"review\":{\"actor_id\":2}",
+                    "\"review\":{\"actor_id\":2,\"app_id\":12,\"client_id\":\"Iv23liExample0\"}",
+                ),
+                true,
+            ),
+            // An older App's client ID.
+            (
+                mapping.to_string().replace(
+                    "\"review\":{\"actor_id\":2}",
+                    "\"review\":{\"actor_id\":2,\"app_id\":12,\"client_id\":\"Iv1.0123456789abcdef\"}",
+                ),
+                true,
+            ),
+            // Only review and publication are minted.
+            (
+                mapping.to_string().replace(
+                    "\"app_id\":11",
+                    "\"app_id\":11,\"client_id\":\"Iv23liExample0\"",
+                ),
+                false,
+            ),
+            // A minted token is checked against its App.
+            (
+                mapping.to_string().replace(
+                    "\"review\":{\"actor_id\":2}",
+                    "\"review\":{\"actor_id\":2,\"client_id\":\"Iv23liExample0\"}",
+                ),
+                false,
+            ),
+            (
+                mapping.to_string().replace(
+                    "\"review\":{\"actor_id\":2}",
+                    "\"review\":{\"actor_id\":2,\"app_id\":12,\"client_id\":\"x y\"}",
+                ),
+                false,
+            ),
+            (
+                mapping.to_string().replace(
+                    "\"review\":{\"actor_id\":2}",
+                    "\"review\":{\"actor_id\":2,\"app_id\":12,\"client_id\":\"\"}",
+                ),
+                false,
+            ),
         ] {
             let result = read(&|key| (key == BINDINGS_ENV).then(|| text.clone()));
             assert_eq!(result.is_ok(), accepted, "{text}");
@@ -631,6 +711,7 @@ mod tests {
         let identity = Identity {
             actor_id: 7,
             app_id: Some(42),
+            client_id: None,
         };
         for (actor, app, accepted) in [
             (7, Some(42), true),

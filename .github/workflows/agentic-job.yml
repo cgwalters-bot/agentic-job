@@ -397,6 +397,12 @@ on:
       PUBLICATION_TOKEN:
         description: Upstream publication role token, apply only
         required: false
+      REVIEW_APP_KEY:
+        description: Private key of the review role's App, for a review binding with a client_id; apply's mint step only
+        required: false
+      PUBLICATION_APP_KEY:
+        description: Private key of the publication role's App, for a publication binding with a client_id; apply's mint step only
+        required: false
       # Explicit optional credential for apply and status comments. Never use inherit.
       # Callers must pass this name even for an environment secret;
       # the environment's same-name value takes precedence (docs/workflow.md).
@@ -659,6 +665,8 @@ jobs:
       REVIEW_TOKEN: ${{ secrets.REVIEW_TOKEN }}
       PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
       PUBLICATION_TOKEN: ${{ secrets.PUBLICATION_TOKEN }}
+      REVIEW_APP_KEY: ${{ secrets.REVIEW_APP_KEY }}
+      PUBLICATION_APP_KEY: ${{ secrets.PUBLICATION_APP_KEY }}
     with:
       role-bindings: ${{ inputs.role-bindings }}
       policy: ${{ toJSON(needs.policy.outputs) }}

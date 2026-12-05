@@ -28,7 +28,7 @@ on:
         type: string
         default: ""
       role-bindings:
-        description: Caller-only JSON binding status, review, fork_push and publication to numeric actor_id and optional app_id; empty keeps legacy token selection
+        description: Caller-only JSON binding status, review, fork_push and publication to numeric actor_id and optional app_id, and review and publication to an optional App client_id whose token apply mints; empty keeps legacy token selection
         type: string
         default: ""
       policy:
@@ -55,6 +55,14 @@ on:
         required: false
       PUBLICATION_TOKEN:
         description: Upstream pull request and metadata publication credential
+        required: false
+      # The private keys of the Apps role-bindings gives a client_id; only
+      # the apply job's mint steps read them.
+      REVIEW_APP_KEY:
+        description: Private key of the review role's App, for a review binding with a client_id
+        required: false
+      PUBLICATION_APP_KEY:
+        description: Private key of the publication role's App, for a publication binding with a client_id
         required: false
       # Explicit optional credential for apply and status comments. Never use inherit.
       # Callers must pass this name even for an environment secret;
@@ -282,15 +290,68 @@ jobs:
             chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
             "$RUNNER_TEMP/apply-binary/agentic-job" external-release --policy "$GH_AW_TMP/policy.json" --report "$REPORT" --detection-result "$DETECTION"
           fi
+      # A review or publication binding with a client_id has its token
+      # minted here (docs/workflow.md#app-installation-tokens), after the
+      # agent ended and before the first step that uses it, well inside the
+      # token's hour with this job's timeout; the action's post step
+      # revokes it. Policy's binary names each token's repositories and
+      # permissions from the checked outputs, never all of an installation:
+      # an empty `repositories` or no `permission-*` input would ask for
+      # that, so a step without repositories is skipped and every step asks
+      # for `metadata`. Only these steps get the App keys.
+      - name: Scope the App tokens of the roles
+        id: app-scope
+        if: ${{ inputs.role-bindings != '' && fromJSON(inputs.policy).apply-staged != 'true' }}
+        run: |
+          chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
+          "$RUNNER_TEMP/apply-binary/agentic-job" app-token-scope --outputs "$GH_AW_TMP/agent_output.json" --output-repo "$OUTPUT_REPO" \
+            --item-repo "$ITEM_REPO" --repo "$REPO" --stack-repo "$STACK_REPO" >> "$GITHUB_OUTPUT"
+      - name: Mint the review role's App token
+        id: review-app
+        if: ${{ fromJSON(inputs.policy).apply-staged != 'true' && steps.app-scope.outputs.review-client-id != '' && steps.app-scope.outputs.review-repositories != '' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ steps.app-scope.outputs.review-client-id }}
+          private-key: ${{ secrets.REVIEW_APP_KEY }}
+          skip-token-revoke: false
+          owner: ${{ steps.app-scope.outputs.review-owner }}
+          repositories: ${{ steps.app-scope.outputs.review-repositories }}
+          github-api-url: ${{ github.api_url }}
+          permission-contents: ${{ steps.app-scope.outputs.review-permission-contents }}
+          permission-issues: ${{ steps.app-scope.outputs.review-permission-issues }}
+          permission-metadata: read
+          permission-pull-requests: ${{ steps.app-scope.outputs.review-permission-pull-requests }}
+      - name: Mint the publication role's App token
+        id: publication-app
+        if: ${{ fromJSON(inputs.policy).apply-staged != 'true' && steps.app-scope.outputs.publication-client-id != '' && steps.app-scope.outputs.publication-repositories != '' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ steps.app-scope.outputs.publication-client-id }}
+          private-key: ${{ secrets.PUBLICATION_APP_KEY }}
+          skip-token-revoke: false
+          owner: ${{ steps.app-scope.outputs.publication-owner }}
+          repositories: ${{ steps.app-scope.outputs.publication-repositories }}
+          github-api-url: ${{ github.api_url }}
+          permission-contents: ${{ steps.app-scope.outputs.publication-permission-contents }}
+          permission-issues: ${{ steps.app-scope.outputs.publication-permission-issues }}
+          permission-metadata: read
+          permission-pull-requests: ${{ steps.app-scope.outputs.publication-permission-pull-requests }}
       # Prevent a missing/misbound role from borrowing the legacy PAT. Reject
       # legacy handlers and replacement pushes before the first fork write.
+      # A minted token must cover exactly the repositories it was minted for.
+      # Each step that reads the role tokens takes a minted one over the
+      # caller's secret, as the job's env cannot name a step's output.
       - name: Check caller role credentials and routing
         if: ${{ inputs.role-bindings != '' && fromJSON(inputs.policy).apply-staged != 'true' }}
+        env:
+          REVIEW_TOKEN: ${{ steps.review-app.outputs.token || secrets.REVIEW_TOKEN }}
+          PUBLICATION_TOKEN: ${{ steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
         run: |
           test "$(jq -r '.patch.commit_files == null' "$REPORT")" = true
           chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
           "$RUNNER_TEMP/apply-binary/agentic-job" check-apply-token --output-repo "$OUTPUT_REPO" \
-            --role-policy "$GH_AW_TMP/policy.json" --outputs "$GH_AW_TMP/agent_output.json"
+            --role-policy "$GH_AW_TMP/policy.json" --outputs "$GH_AW_TMP/agent_output.json" \
+            --item-repo "$ITEM_REPO" --repo "$REPO" --stack-repo "$STACK_REPO"
       # A pull request is opened from a fork of the output repository owned
       # by whoever the token names, not from a branch of the output
       # repository (but for the two cases below): its CI then runs the agent's commit as a fork's, with a
@@ -342,6 +403,8 @@ jobs:
         if: ${{ fromJSON(inputs.check).outputs.has-patch == 'true' && fromJSON(inputs.policy).apply-staged != 'true' }}
         env:
           GH_TOKEN: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || secrets.PUSH_TOKEN }}
+          REVIEW_TOKEN: ${{ steps.review-app.outputs.token || secrets.REVIEW_TOKEN }}
+          PUBLICATION_TOKEN: ${{ steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
           REPLACEMENT: ${{ steps.replacement.outputs.enabled }}
           BRANCH_PREFIX: ${{ fromJSON(inputs.policy).branch-prefix }}
         run: |
@@ -694,7 +757,9 @@ jobs:
         id: applied
         if: ${{ fromJSON(inputs.policy).apply-staged != 'true' }}
         env:
-          GH_TOKEN: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || secrets.PUBLICATION_TOKEN }}
+          GH_TOKEN: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
+          REVIEW_TOKEN: ${{ steps.review-app.outputs.token || secrets.REVIEW_TOKEN }}
+          PUBLICATION_TOKEN: ${{ steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
           COMMENT_TARGET: ${{ fromJSON(inputs.policy).comment-target }}
           BRANCH_PREFIX: ${{ fromJSON(inputs.policy).branch-prefix }}
           ARTIFACT_PREFIX: ${{ fromJSON(inputs.policy).artifact-prefix }}
@@ -723,7 +788,7 @@ jobs:
         continue-on-error: true
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          github-token: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || secrets.PUBLICATION_TOKEN }}
+          github-token: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
           script: |
             // The pinned handler otherwise reports success for skipped values.
             const pending = new Map();
@@ -814,7 +879,9 @@ jobs:
         env:
           GUARDED_PUSH: ${{ steps.applied.outputs.guarded-push }}
           GUARDED_PUSH_MADE: ${{ steps.applied.outputs.guarded-push-made }}
-          GH_TOKEN: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || secrets.PUBLICATION_TOKEN }}
+          GH_TOKEN: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
+          REVIEW_TOKEN: ${{ steps.review-app.outputs.token || secrets.REVIEW_TOKEN }}
+          PUBLICATION_TOKEN: ${{ steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
           GH_AW_WORKFLOW_ID: agentic-job
           GH_AW_JOB_CHECK_RUN_ID: ${{ job.check_run_id }}
           GH_AW_WORKFLOW_NAME: ${{ github.workflow }}
@@ -851,7 +918,7 @@ jobs:
           PROJECT_CHECKED: ${{ steps.project.outcome }}
         with:
           # Use the checkout's credential selection for API writes too.
-          github-token: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || secrets.PUBLICATION_TOKEN }}
+          github-token: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
           script: |
             const dir = `${process.env.RUNNER_TEMP}/gh-aw/actions`;
             // The footer names the workflow twice; handback check allows for
@@ -1107,6 +1174,8 @@ jobs:
         if: ${{ fromJSON(inputs.policy).apply-staged != 'true' }}
         env:
           SAFE_OUTPUTS_PAT: ${{ secrets.SAFE_OUTPUTS_PAT }}
+          REVIEW_TOKEN: ${{ steps.review-app.outputs.token || secrets.REVIEW_TOKEN }}
+          PUBLICATION_TOKEN: ${{ steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           jq -e --slurpfile policy "$GH_AW_TMP/policy.json" '($policy[0].secondary_pull_request.repo // null) as $repo |
@@ -1128,7 +1197,9 @@ jobs:
       - name: Mark a continued pull request ready, or a draft at a checkpoint
         if: ${{ fromJSON(inputs.policy).apply-staged != 'true' }}
         env:
-          GH_TOKEN: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || secrets.PUBLICATION_TOKEN }}
+          GH_TOKEN: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
+          REVIEW_TOKEN: ${{ steps.review-app.outputs.token || secrets.REVIEW_TOKEN }}
+          PUBLICATION_TOKEN: ${{ steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
           READY: ${{ steps.complete.outputs.ready }}
         run: |
           "$RUNNER_TEMP/apply-binary/agentic-job" push finish --dir "$GH_AW_TMP" --repo "$OUTPUT_REPO" --ready "$READY"

@@ -732,7 +732,10 @@ fn role_and_legacy_workflow_credential_expressions() {
         }
     }
     for (expression, role) in expressions {
-        for configured in [false, true] {
+        // Publication's App token, minted only in role mode, comes first.
+        let minting = expression.contains("steps.publication-app.outputs.token");
+        assert_eq!(minting, role == "PUBLICATION_TOKEN", "{expression}");
+        for (configured, minted) in [(false, ""), (true, ""), (true, "minted-credential")] {
             for pat in [None, Some(""), Some("legacy-credential")] {
                 for selected in ["", "role-credential"] {
                     // Evaluate the actual Actions boolean selection, not a
@@ -742,20 +745,24 @@ fn role_and_legacy_workflow_credential_expressions() {
                         .unwrap()
                         .strip_suffix(" }}")
                         .unwrap()
-                        .replace("inputs.role-bindings", "inputs.bindings");
+                        .replace("inputs.role-bindings", "inputs.bindings")
+                        .replace("steps.publication-app", "steps.publication_app");
                     let data = serde_json::json!({
                         "bindings": if configured { "configured" } else { "" },
                         "secrets": {"SAFE_OUTPUTS_PAT": pat, role: selected},
+                        "steps": {"publication_app": {"outputs": {"token": minted}}},
                     });
                     let script = format!(
-                        "const d=JSON.parse(process.argv[1]); const inputs=d, secrets=d.secrets, github={{token:'job-token'}}; process.stdout.write(JSON.stringify({expression}));"
+                        "const d=JSON.parse(process.argv[1]); const inputs=d, secrets=d.secrets, steps=d.steps, github={{token:'job-token'}}; process.stdout.write(JSON.stringify({expression}));"
                     );
                     let result = Command::new("node")
                         .args(["-e", &script, &data.to_string()])
                         .output()
                         .unwrap();
                     assert!(result.status.success(), "{result:?}");
-                    let expected = if configured {
+                    let expected = if configured && minting && !minted.is_empty() {
+                        minted
+                    } else if configured {
                         selected
                     } else if role == "STATUS_TOKEN" {
                         pat.unwrap_or("")
@@ -841,6 +848,121 @@ fn caller_role_credentials_stay_out_of_agent_and_check_jobs() {
             Some("${{ inputs.role-bindings }}")
         );
     }
+}
+
+/// The App keys reach apply's mint steps alone, which ask for named
+/// repositories and permissions with gh-aw's pinned action before the
+/// role credentials are checked, and every later step that reads a role
+/// token takes the minted one first.
+#[test]
+fn app_tokens_are_minted_in_apply_alone() {
+    use agentic_job::apply::app_token::PERMISSIONS;
+    // gh-aw's pin of actions/create-github-app-token v3.4.0 at the commit cited on #5338.
+    const ACTION: &str = "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc";
+    let wrapper = definition("agentic-job.yml");
+    let wrapper_text = workflow("agentic-job.yml");
+    let apply = definition("apply.yml");
+    let apply_text = workflow("apply.yml");
+    let steps = apply["jobs"]["apply"]["steps"].as_vec().unwrap();
+    let position = |id: &str| {
+        steps
+            .iter()
+            .position(|step| step["id"].as_str().or(step["name"].as_str()) == Some(id))
+            .unwrap_or_else(|| panic!("no step {id}"))
+    };
+    let check = position("Check caller role credentials and routing");
+    for (prefix, secret) in [
+        ("review", "REVIEW_APP_KEY"),
+        ("publication", "PUBLICATION_APP_KEY"),
+    ] {
+        let reference = format!("${{{{ secrets.{secret} }}}}");
+        assert_eq!(
+            wrapper["jobs"]["apply"]["secrets"][secret].as_str(),
+            Some(reference.as_str())
+        );
+        assert_eq!(wrapper_text.matches(&reference).count(), 1, "{secret}");
+        assert_eq!(
+            apply["on"]["workflow_call"]["secrets"][secret]["required"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(apply_text.matches(&reference).count(), 1, "{secret}");
+        let id = format!("{prefix}-app");
+        let mint = &steps[position(&id)];
+        assert!(position("app-scope") < position(&id) && position(&id) < check);
+        assert_eq!(mint["uses"].as_str(), Some(ACTION));
+        let scope = |output: &str| format!("${{{{ steps.app-scope.outputs.{prefix}-{output} }}}}");
+        assert_eq!(
+            mint["if"].as_str().unwrap(),
+            format!(
+                "${{{{ fromJSON(inputs.policy).apply-staged != 'true' && steps.app-scope.outputs.{prefix}-client-id != '' && steps.app-scope.outputs.{prefix}-repositories != '' }}}}"
+            )
+        );
+        let mut expected = vec![
+            ("client-id".to_owned(), scope("client-id")),
+            ("private-key".to_owned(), reference.clone()),
+            ("skip-token-revoke".to_owned(), "false".to_owned()),
+            ("owner".to_owned(), scope("owner")),
+            ("repositories".to_owned(), scope("repositories")),
+            (
+                "github-api-url".to_owned(),
+                "${{ github.api_url }}".to_owned(),
+            ),
+        ];
+        for name in PERMISSIONS {
+            let value = if *name == "metadata" {
+                "read".to_owned()
+            } else {
+                scope(&format!("permission-{name}"))
+            };
+            expected.push((format!("permission-{name}"), value));
+        }
+        let with: Vec<(String, String)> = mint["with"]
+            .as_hash()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| {
+                let value = value
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| value.as_bool().map(|b| b.to_string()));
+                (key.as_str().unwrap().to_owned(), value.unwrap())
+            })
+            .collect();
+        assert_eq!(with, expected, "{id}");
+    }
+    // Each step after the mints that reads the role tokens takes the
+    // minted one over the caller's secret.
+    let reads = Regex::new(
+        r#"agentic-job" (check-apply-token|push target|applied|publish|secondary-pull-request|push finish) "#,
+    )
+    .unwrap();
+    let mut readers = 0;
+    for step in &steps[check..] {
+        if !step["run"].as_str().is_some_and(|run| reads.is_match(run)) {
+            continue;
+        }
+        readers += 1;
+        for (role, app) in [
+            ("REVIEW_TOKEN", "review"),
+            ("PUBLICATION_TOKEN", "publication"),
+        ] {
+            assert_eq!(
+                step["env"][role].as_str(),
+                Some(
+                    format!("${{{{ steps.{app}-app.outputs.token || secrets.{role} }}}}").as_str()
+                ),
+                "{:?}",
+                step["name"]
+            );
+        }
+    }
+    assert_eq!(readers, 6);
+    assert!(
+        named_step(&apply, "Check caller role credentials and routing")["run"]
+            .as_str()
+            .unwrap()
+            .contains(r#"--item-repo "$ITEM_REPO" --repo "$REPO" --stack-repo "$STACK_REPO""#)
+    );
 }
 
 /// Runs the actual workflow or composite step, without job credentials or

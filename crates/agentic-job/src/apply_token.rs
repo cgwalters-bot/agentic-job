@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
+use crate::apply::app_token;
 use crate::exit::Exit;
 use crate::policy::Load;
 
@@ -35,6 +36,9 @@ pub struct Args {
     /// Apply's checked request file
     #[arg(long, requires = "role_policy")]
     pub outputs: Option<std::path::PathBuf>,
+    /// Where roles bound to an App write, to hold their minted tokens to
+    #[command(flatten)]
+    pub places: app_token::Places,
 }
 
 /// What the forge answered a GET: its status, its `x-oauth-scopes`
@@ -56,21 +60,30 @@ pub fn run(args: &Args) -> Result<Exit> {
             .outputs
             .as_deref()
             .context("role mode requires --outputs")?;
-        let bytes = crate::files::read_regular(path, 4 << 20)?;
-        let outputs: Value = serde_json::from_slice(&bytes)?;
-        let items = outputs["items"]
-            .as_array()
-            .context("checked outputs have no items")?;
-        for item in items {
-            let output = item["type"].as_str().context("output has no type")?;
+        let items = app_token::read_items(path)?;
+        for output in &items {
             ensure!(
-                ["noop", "missing_data", "missing_tool"].contains(&output)
+                ["noop", "missing_data", "missing_tool"].contains(&output.as_str())
                     || (policy.native_handlers.iter().any(|native| native == output)
                         && crate::apply::publish::handler(output).is_some()),
                 "role credentials require every writing output to use a native handler"
             );
         }
-        crate::apply::github::from_env("GH_TOKEN")?;
+        let github = crate::apply::github::from_env("GH_TOKEN")?;
+        let credentials =
+            crate::apply::roles::read(&|key| std::env::var(key).ok())?.context("role bindings")?;
+        let scopes = app_token::scopes(&credentials, &items, &args.output_repo, &args.places)?;
+        // It opens its pull request from the fork of the user the
+        // publication token names, after everything else is published.
+        ensure!(
+            !scopes.contains_key(&crate::apply::roles::Role::Publication)
+                || policy.secondary_pull_request.is_none(),
+            "a secondary pull request needs a user's publication token, not an App's"
+        );
+        for (role, scope) in &scopes {
+            let minted = github.for_role(*role)?;
+            app_token::check_repositories(*role, scope, &|path| minted.get(path))?;
+        }
         return Ok(Exit::Success);
     }
     // A secret the caller did not pass reads as empty in Actions, like an

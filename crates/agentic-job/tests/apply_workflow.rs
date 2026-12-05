@@ -194,7 +194,7 @@ fn apply_guard_wiring_uses_policy_binary_after_partial_mark() {
     for (key, value) in [
         (
             "GH_TOKEN",
-            "${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || secrets.PUBLICATION_TOKEN }}",
+            "${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}",
         ),
         ("TOKEN_IS_PAT", "${{ secrets.SAFE_OUTPUTS_PAT != '' }}"),
         ("REPLACEMENT_HEAD", "${{ steps.trial.outputs.head }}"),

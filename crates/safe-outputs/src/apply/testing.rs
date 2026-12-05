@@ -59,6 +59,7 @@ pub fn bound(github: Github) -> Github {
                             identity: Identity {
                                 actor_id: 7,
                                 app_id: None,
+                                client_id: None,
                             },
                             token: ["fake", role.token_env(), "credential"].join("-"),
                         },

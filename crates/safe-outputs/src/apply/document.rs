@@ -245,6 +245,7 @@ mod tests {
                     identity: Identity {
                         actor_id: 7,
                         app_id: None,
+                        client_id: None,
                     },
                     token: String::new(),
                 },
