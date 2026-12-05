@@ -5,8 +5,9 @@
 //! check set, and the head is the one policy admitted.
 //!
 //! With AGENT_REAL_REVIEWS, submit posts the verdict once, as an
-//! `APPROVED` or `CHANGES_REQUESTED` review bound to `commit_id`, with the
-//! job's own token, and apply posts no comment. The body is check's
+//! `APPROVED` or `CHANGES_REQUESTED` review (or `COMMENTED` for a draft
+//! classifier) bound to `commit_id`, with the job's own token. For ordinary
+//! reviews, apply posts no comment if submit succeeds. The body is check's
 //! accepted request, read from check's upload in this run rather than back
 //! from the forge, then a footer linking the agent job and gh-aw's run
 //! marker. Inline findings are the review's own comments when their path
@@ -15,12 +16,14 @@
 //! submitted (a noop, a stopped run, a moved head, a failed submission),
 //! apply's comment carries the verdict instead; a 422 refusal (a locked
 //! conversation, for example) is posted here as that comment, saying why.
+//! A classifier requires a commit-bound review and has no comment fallback.
 //! A refusal is logged from the response body only, never its headers or
 //! URL, which hold the credential. A re-run of failed jobs posts nothing
 //! twice: it submits nothing where this run already has an applied comment,
 //! and reuses an identical review at the same head.
 //!
-//! The status is set only when the triggering pull request is the one open
+//! Classifiers do not set the `review` status. Otherwise, the status is set
+//! only when the triggering pull request is the one open
 //! pull request at the head. A status belongs to the commit and the pull
 //! request's text reaches the agent, so otherwise anyone could open a
 //! second pull request at someone else's head and talk its review into
@@ -321,6 +324,13 @@ fn review_status(env: &dyn Fn(&str) -> String, run: &Run, open: &[u64]) -> Resul
 /// Sets the status `review` on the head, after listing the open pull
 /// requests there.
 pub fn report_status(env: &dyn Fn(&str) -> String, api: &dyn Api) -> Result<()> {
+    if classifier::enabled(env)? {
+        annotate(
+            "notice",
+            "Draft classifier runs do not set the review status",
+        );
+        return Ok(());
+    }
     // Validated before the head goes into any request.
     let run = Run::read(env)?;
     let pulls = api.list(&format!("repos/{}/pulls?state=open", run.repo))?;
@@ -736,8 +746,11 @@ pub fn submit(
         "A draft classifier review's body, with its footer and run marker, must be at most {} bytes",
         classifier::MAX_BODY_BYTES
     );
-    let (event, state) = match verdict {
-        Some(Verdict::Approve) => ("APPROVE", "APPROVED"),
+    // A classifier verdict routes a draft; it must not count toward a GitHub
+    // approval rule or request changes.
+    let (event, state) = match (classifier, verdict) {
+        (true, _) => ("COMMENT", "COMMENTED"),
+        (false, Some(Verdict::Approve)) => ("APPROVE", "APPROVED"),
         _ => ("REQUEST_CHANGES", "CHANGES_REQUESTED"),
     };
     // A re-run of failed jobs after a failed submission, whose verdict
@@ -812,7 +825,7 @@ pub fn submit(
         return Err(error);
     };
     annotate("error", &format!("Submitting the review failed: {refused}"));
-    if refused.status != 422 {
+    if classifier || refused.status != 422 {
         return Err(error);
     }
     // GitHub refused the submission (a locked conversation, for example):
@@ -939,11 +952,17 @@ mod tests {
                 && let Some((status, data, posted)) = self.refuse
             {
                 if posted {
+                    let state = match body["event"].as_str().unwrap() {
+                        "APPROVE" => "APPROVED",
+                        "REQUEST_CHANGES" => "CHANGES_REQUESTED",
+                        "COMMENT" => "COMMENTED",
+                        event => panic!("unexpected review event {event}"),
+                    };
                     self.reviews
                         .borrow_mut()
                         .push(json!({"user": {"login": BOT},
                         "html_url": "https://github.com/owner/repo/pull/12#pullrequestreview-6",
-                        "commit_id": HEAD, "state": "APPROVED", "body": body["body"]}));
+                        "commit_id": body["commit_id"], "state": state, "body": body["body"]}));
                 }
                 return Err(anyhow::Error::new(Refused::new(status, data)))
                     .context(format!("POST {path}"));
@@ -1073,9 +1092,21 @@ mod tests {
                 Some(fixture),
             )
         };
-        for (flag, path, changes, label) in [
-            ("--accepted", &accepted, &CLASSIFIER[..], "Checked policy"),
-            ("--policy", &carried_policy, &carried[..], "Carried policy"),
+        for (flag, path, changes, label, event) in [
+            (
+                "--accepted",
+                &accepted,
+                &CLASSIFIER[..],
+                "Checked policy",
+                "COMMENT",
+            ),
+            (
+                "--policy",
+                &carried_policy,
+                &carried[..],
+                "Carried policy",
+                "APPROVE",
+            ),
         ] {
             std::fs::write(&step_output, "").unwrap();
             let fixture = Fake::default();
@@ -1084,7 +1115,7 @@ mod tests {
             let [review] = posted.as_slice() else {
                 panic!("expected one review: {posted:?}")
             };
-            assert_eq!(review["event"], "APPROVE");
+            assert_eq!(review["event"], event);
             let body = review["body"].as_str().unwrap();
             assert!(
                 body.contains(&format!("\n\n> {label}: [run]({RUN})\n\n")),
@@ -1672,11 +1703,11 @@ mod tests {
 
     const CLASSIFIER: [(&str, &str); 2] = [("REVIEW_DRAFT_CLASSIFIER", "true"), ("BASE", "main")];
 
-    // Only a checked verdict is published, as the review's own state, and
-    // only while the draft is still the one its result names.
+    // Either checked verdict is published as a comment review, and only
+    // while the draft is still the one its result names.
     #[test]
     fn a_draft_classifier_result_is_published_only_as_checked_and_still_current() {
-        for (verdict, event) in [("APPROVE", "APPROVE"), ("CHANGES", "REQUEST_CHANGES")] {
+        for verdict in ["APPROVE", "CHANGES"] {
             let fake = Fake::default();
             let output = classified(verdict);
             let changes = [CLASSIFIER.as_slice(), &[("VERDICT", verdict)]].concat();
@@ -1684,25 +1715,37 @@ mod tests {
             let text = output["items"][0]["body"].as_str().unwrap();
             let body = format!("{text}\n\n{}", trailer());
             assert!(body.len() <= classifier::MAX_BODY_BYTES);
-            assert_eq!(body.matches("<!--").count(), 1);
+            assert_eq!(body.matches("```agent-board-draft-review").count(), 1);
+            assert_eq!(body.matches(MARKER).count(), 1);
             assert_eq!(
                 reviews(&fake),
-                [json!({"commit_id": HEAD, "event": event, "body": body})]
+                [json!({"commit_id": HEAD, "event": "COMMENT", "body": body})],
+                "{verdict}"
             );
-            // A re-run, or a lost response, posts it no second time.
-            let again = Fake {
-                reviews: RefCell::new(vec![json!({"user": {"login": BOT},
-                    "html_url": "https://github.com/owner/repo/pull/12#pullrequestreview-4",
-                    "commit_id": HEAD, "state": if verdict == "APPROVE" { "APPROVED" } else { "CHANGES_REQUESTED" },
-                    "body": body})]),
-                ..Default::default()
-            };
-            assert!(
-                run_submit(&again, &changes, &output)
-                    .unwrap()
-                    .ends_with("review-4")
-            );
-            assert!(reviews(&again).is_empty());
+            // Only the same comment review at this head is reused.
+            let old_url = "https://github.com/owner/repo/pull/12#pullrequestreview-4";
+            for (head, state, reused) in [
+                (HEAD, "COMMENTED", true),
+                (HEAD, "APPROVED", false),
+                (HEAD, "CHANGES_REQUESTED", false),
+                (
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "COMMENTED",
+                    false,
+                ),
+            ] {
+                let again = Fake {
+                    reviews: RefCell::new(vec![json!({"user": {"login": BOT},
+                        "html_url": old_url, "commit_id": head, "state": state, "body": body})]),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    run_submit(&again, &changes, &output).unwrap(),
+                    if reused { old_url } else { REVIEW_URL },
+                    "{verdict}, {head}, {state}"
+                );
+                assert_eq!(again.posted.borrow().len(), usize::from(!reused));
+            }
         }
 
         // The result carries the caller's footer and still fits the reader's budget.
@@ -1752,6 +1795,13 @@ mod tests {
                 .unwrap()
                 .ends_with("review-6")
         );
+
+        let refused = Fake {
+            refuse: Some((422, "", false)),
+            ..Default::default()
+        };
+        assert!(run_submit(&refused, &CLASSIFIER, &output).is_err());
+        assert!(refused.posted.borrow().is_empty());
 
         // Edited, retargeted, marked ready, closed or moved since: nothing.
         for (name, fake) in [
@@ -1883,6 +1933,25 @@ mod tests {
         let output = checked(&classifier::tests::body("APPROVE", &other.to_string()));
         assert_eq!(run_submit(&fake, &CLASSIFIER, &output).unwrap(), "");
         assert!(fake.posted.borrow().is_empty());
+    }
+
+    #[test]
+    fn draft_classifier_verdicts_do_not_set_review_status() {
+        for verdict in ["APPROVE", "CHANGES"] {
+            let changes = [
+                CLASSIFIER.as_slice(),
+                &[("VERDICT", verdict), ("REVIEW_URL", REVIEW_URL)],
+            ]
+            .concat();
+            let env = environment(&changes);
+            let env = |key: &str| env.get(key).cloned().unwrap_or_default();
+            let fake = Fake {
+                pulls: vec![json!({"number": 12, "head": {"sha": HEAD}})],
+                ..Default::default()
+            };
+            report_status(&env, &fake).unwrap();
+            assert!(fake.posted.borrow().is_empty(), "{verdict}");
+        }
     }
 
     #[test]

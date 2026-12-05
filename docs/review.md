@@ -225,8 +225,12 @@ together with the scheduler, or heads get two reviews or none.
 
 ## Draft classifier reviews
 
-A scheduler can sort drafts by a checked classification: an approval holding
-one `agent-board-draft-review` fence of schema `agent-board/draft-review/v1`.
+A scheduler can sort drafts by a checked classification: a GitHub review in
+state `COMMENTED` holding one `agent-board-draft-review` fence of schema
+`agent-board/draft-review/v1` and one workflow run marker. The review is tied
+to the reviewed head by `commit_id`. Neither checked verdict is a GitHub
+approval or request for changes. A classifier also leaves the `review` commit
+status untouched: read the review body for the classification, not the status.
 To stop agent prose or an ordinary review being passed off as one, this is
 off unless the trusted caller sets the `policy.yml` input
 `review-draft-classifier: true` on an exact-head dispatch with
@@ -260,9 +264,13 @@ with the environment of `review.yml`'s
 `CHECK_RESULT`, `AGENT_EXIT` and `VERDICT` from those jobs, or it posts
 nothing. Take `PULL`, `HEAD_SHA` and `BASE` from policy's `comment-target`,
 `review-head` and `base`, and `REVIEW_DRAFT_CLASSIFIER` from policy's
-`review-draft-classifier` output, never from dispatch input. Name that job
-`agent-board-review-result-v1`, only in this mode. The consumer should check
-the live pull request again before using the result.
+`review-draft-classifier` output, never from dispatch input. Submit compares
+the live draft with the checked result before posting a `COMMENT` review for
+either verdict. If GitHub refuses the review, submit does not fall back to a
+plain PR comment, which would not be bound to the reviewed commit. Name the
+submit job `agent-board-review-result-v1`, only in this mode, and do not run
+the ordinary commit status job for it. The consumer should check the live
+pull request again before using the result.
 
 ## Configuration
 
