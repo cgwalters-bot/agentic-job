@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -416,7 +418,10 @@ fn forgejo_dispatch_installs_only_the_pinned_binary() {
         &doc,
         "produce",
         temp.path(),
-        &[("AGENTIC_JOB_URL", &wrong.url), ("no_proxy", "127.0.0.1")],
+        &[
+            ("AGENTIC_JOB_URL", &wrong.mirror.url),
+            ("no_proxy", "127.0.0.1"),
+        ],
     );
     assert!(!output.status.success(), "{output:?}");
     assert!(
@@ -424,15 +429,15 @@ fn forgejo_dispatch_installs_only_the_pinned_binary() {
         "{output:?}"
     );
     assert_uninstalled(temp.path());
-    assert_eq!(wrong.downloads.load(Ordering::SeqCst), 1);
-    assert_eq!(wrong.executions.load(Ordering::SeqCst), 0);
+    assert_eq!(wrong.mirror.gets(), 1);
+    assert_eq!(wrong.marker.gets(), 0);
     // Positive control: run the script we served, not anything downloaded.
     let output = Command::new("sh")
         .args(["-c", &wrong.script])
         .output()
         .unwrap();
     assert_success("execution marker", &output);
-    assert_eq!(wrong.executions.load(Ordering::SeqCst), 1);
+    assert_eq!(wrong.marker.gets(), 1);
 }
 
 fn assert_uninstalled(temp: &Path) -> std::fs::Metadata {
@@ -458,21 +463,22 @@ fn forgejo_dispatch_caps_downloads_on_disk() {
         (&doc, format!("Content-Length: {}\r\n", body.len()), 0, 63),
         (&fallback, String::new(), CAP, 23),
     ] {
-        let (url, requests) = http_listener(Some(format!(
-            "HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\n{body}"
-        )));
+        let response = format!("HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\n{body}");
+        let mirror = Loopback::start(move |_, stream| {
+            let _ = stream.write_all(response.as_bytes());
+        });
         let temp = tempfile::tempdir().unwrap();
         let output = install(
             installer,
             "produce",
             temp.path(),
             &[
-                ("AGENTIC_JOB_URL", &url),
+                ("AGENTIC_JOB_URL", &mirror.url),
                 ("MAX_DOWNLOAD_KIB", "1"),
                 ("no_proxy", "127.0.0.1"),
             ],
         );
-        assert_eq!(requests.load(Ordering::SeqCst), 1, "{output:?}");
+        assert_eq!(mirror.gets(), 1, "{output:?}");
         assert_eq!(output.status.code(), Some(status), "{output:?}");
         assert_eq!(assert_uninstalled(temp.path()).len(), bytes, "{output:?}");
         // The file-size limit refuses the partial file before the digest check.
@@ -485,7 +491,7 @@ fn forgejo_dispatch_caps_downloads_on_disk() {
 #[test]
 fn forgejo_dispatch_backs_off_after_transient_failures() {
     let body = "#!/bin/sh\nexit 0\n";
-    let (url, requests) = http_fixture(move |attempt, stream| {
+    let mirror = Loopback::start(move |attempt, stream| {
         let response = match attempt {
             0 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n".to_owned(),
             // Longer than the two-second backoff it replaces.
@@ -502,17 +508,17 @@ fn forgejo_dispatch_backs_off_after_transient_failures() {
         "check",
         temp.path(),
         &[
-            ("AGENTIC_JOB_URL", &url),
+            ("AGENTIC_JOB_URL", &mirror.url),
             ("AGENTIC_JOB_SHA256", &sha256_hex(body.as_bytes())),
             ("no_proxy", "127.0.0.1"),
         ],
     );
     assert_success("install after two 503s", &output);
-    assert_eq!(requests.load(Ordering::SeqCst), 3, "{output:?}");
+    assert_eq!(mirror.gets(), 3, "{output:?}");
     assert!(start.elapsed() >= Duration::from_secs(4), "{output:?}");
     assert_downloaded(temp.path());
     // The deadline also interrupts a server-requested wait, without retrying.
-    let (url, requests) = http_fixture(|_, stream| {
+    let mirror = Loopback::start(|_, stream| {
         let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     });
     let short = temp.path().join("deadline");
@@ -523,7 +529,7 @@ fn forgejo_dispatch_backs_off_after_transient_failures() {
         "publish",
         &short,
         &[
-            ("AGENTIC_JOB_URL", &url),
+            ("AGENTIC_JOB_URL", &mirror.url),
             ("DOWNLOAD_DEADLINE", "2"),
             ("no_proxy", "127.0.0.1"),
         ],
@@ -533,14 +539,14 @@ fn forgejo_dispatch_backs_off_after_transient_failures() {
         "{output:?}"
     );
     assert!(start.elapsed() < Duration::from_secs(6), "{output:?}");
-    assert_eq!(requests.load(Ordering::SeqCst), 1, "{output:?}");
+    assert_eq!(mirror.gets(), 1, "{output:?}");
     assert_uninstalled(&short);
 }
 
 #[test]
 fn forgejo_dispatch_honors_http_date_retry_after() {
     let body = "#!/bin/sh\nexit 0\n";
-    let (url, requests) = http_fixture(move |attempt, stream| {
+    let mirror = Loopback::start(move |attempt, stream| {
         if attempt == 0 {
             let date = Command::new("date")
                 .env("LC_ALL", "C")
@@ -566,20 +572,20 @@ fn forgejo_dispatch_honors_http_date_retry_after() {
         "check",
         temp.path(),
         &[
-            ("AGENTIC_JOB_URL", &url),
+            ("AGENTIC_JOB_URL", &mirror.url),
             ("AGENTIC_JOB_SHA256", &sha256_hex(body.as_bytes())),
             ("no_proxy", "127.0.0.1"),
         ],
     );
     assert_success("install after HTTP-date Retry-After", &output);
-    assert_eq!(requests.load(Ordering::SeqCst), 2, "{output:?}");
+    assert_eq!(mirror.gets(), 2, "{output:?}");
     assert!(start.elapsed() >= Duration::from_secs(4), "{output:?}");
     assert_downloaded(temp.path());
 }
 
 #[test]
 fn forgejo_dispatch_deadline_stops_a_stalled_retry() {
-    let (url, requests) = http_fixture(|attempt, stream| {
+    let mirror = Loopback::start(|attempt, stream| {
         if attempt == 0 {
             let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         } else {
@@ -599,7 +605,7 @@ fn forgejo_dispatch_deadline_stops_a_stalled_retry() {
         "publish",
         temp.path(),
         &[
-            ("AGENTIC_JOB_URL", &url),
+            ("AGENTIC_JOB_URL", &mirror.url),
             ("DOWNLOAD_DEADLINE", "3"),
             ("no_proxy", "127.0.0.1"),
         ],
@@ -609,14 +615,14 @@ fn forgejo_dispatch_deadline_stops_a_stalled_retry() {
         matches!(output.status.code(), Some(124 | 137)),
         "{output:?}"
     );
-    assert_eq!(requests.load(Ordering::SeqCst), 2, "{output:?}");
+    assert_eq!(mirror.gets(), 2, "{output:?}");
     assert_uninstalled(temp.path());
 }
 
 #[test]
 fn forgejo_dispatch_discards_partial_download_before_retrying() {
     let body = "#!/bin/sh\nexit 0\n";
-    let (url, requests) = http_fixture(move |attempt, stream| {
+    let mirror = Loopback::start(move |attempt, stream| {
         let len = if attempt == 0 {
             body.len() + 2
         } else {
@@ -643,14 +649,14 @@ fn forgejo_dispatch_discards_partial_download_before_retrying() {
         "produce",
         temp.path(),
         &[
-            ("AGENTIC_JOB_URL", &url),
+            ("AGENTIC_JOB_URL", &mirror.url),
             ("AGENTIC_JOB_SHA256", &sha256_hex(body.as_bytes())),
             ("DOWNLOAD_TIMEOUT", "1"),
             ("no_proxy", "127.0.0.1"),
         ],
     );
     assert_success("install after timeout", &output);
-    assert_eq!(requests.load(Ordering::SeqCst), 2, "{output:?}");
+    assert_eq!(mirror.gets(), 2, "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("curl: (28)"));
     assert_downloaded(temp.path());
     let installed = temp.path().join("bin/agentic-job");
@@ -887,17 +893,17 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
 
     // The publisher sends its tokens to the issuing Forgejo alone, never
     // to the clone address, which bounds may admit over plain HTTP.
-    let (clone, cloned) = listener(None);
-    let (issuer, issued) = listener(Some((
+    let clone = Loopback::serve(None);
+    let issuer = Loopback::serve(Some((
         "application/json",
         Arc::from(br#"{"value":"inert-marker"}"#.as_slice()),
     )));
     let internal = "http://forge.internal:3000".to_owned();
     let needed = needs_env(&doc, "publish", "publish", &written);
     for (server, request, published) in [
-        (&internal, &issuer, false),
-        (&issuer, &clone, false),
-        (&issuer, &issuer, true),
+        (&internal, &issuer.url, false),
+        (&issuer.url, &clone.url, false),
+        (&issuer.url, &issuer.url, true),
     ] {
         let publish = temp.path().join("publish");
         std::fs::create_dir(&publish).unwrap();
@@ -905,7 +911,7 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
         let mut env = env.to_vec();
         env.extend(borrowed(&needed));
         env.extend([
-            ("FORGEJO_URL", clone.clone()),
+            ("FORGEJO_URL", clone.url.clone()),
             ("FORGEJO_SERVER_URL", server.clone()),
             (
                 "ACTIONS_ID_TOKEN_REQUEST_URL",
@@ -915,7 +921,7 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
             ("AUDIENCE", "inert-audience".to_owned()),
             ("FORGEJO_RUN_NUMBER", "1".to_owned()),
         ]);
-        let before = issued.load(Ordering::SeqCst);
+        let before = (issuer.connections(), issuer.gets());
         let (output, _) = run_step(&doc, "publish", "publish", &publish, &env);
         let stdout = String::from_utf8_lossy(&output.stdout);
         // Past the gate, apply fails on the mock's answers.
@@ -925,87 +931,228 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
             !published,
             "{server} {request}: {stdout}"
         );
-        assert_eq!(issued.load(Ordering::SeqCst) > before, published);
+        if published {
+            assert!(issuer.gets() > before.1);
+        } else {
+            assert_eq!(issuer.connections(), before.0);
+        }
         std::fs::remove_dir_all(&publish).unwrap();
     }
-    assert_eq!(cloned.load(Ordering::SeqCst), 0);
+    assert_eq!(clone.connections(), 0);
 }
 
-/// A loopback HTTP server that counts its connections and answers each
-/// request with ANSWER, or closes it unanswered; its URL and count.
-fn listener(answer: Option<(&'static str, Arc<[u8]>)>) -> (String, Arc<AtomicUsize>) {
-    http_fixture(move |_, stream| {
-        if let Some((content_type, body)) = &answer {
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .and_then(|()| stream.write_all(body));
-        }
-    })
+const HTTP_FIXTURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A loopback fixture that counts complete GET headers and owns its worker.
+struct Loopback {
+    url: String,
+    gets: Arc<AtomicUsize>,
+    connections: Arc<AtomicUsize>,
+    stop: Sender<()>,
+    worker: Option<JoinHandle<()>>,
 }
 
-/// A loopback HTTP server that counts its connections and answers each
-/// request with a raw response, or closes it unanswered; its URL and count.
-fn http_listener(answer: Option<String>) -> (String, Arc<AtomicUsize>) {
-    http_fixture(move |_, stream| {
-        if let Some(answer) = &answer {
-            let _ = stream.write_all(answer.as_bytes());
-        }
-    })
-}
+impl Loopback {
+    fn serve(answer: Option<(&'static str, Arc<[u8]>)>) -> Self {
+        Self::start(move |_, stream| {
+            if let Some((content_type, body)) = &answer {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .and_then(|()| stream.write_all(body));
+            }
+        })
+    }
 
-/// Calls `respond` after reading the request, with a zero-based request index.
-fn http_fixture(
-    respond: impl Fn(usize, &mut TcpStream) + Send + 'static,
-) -> (String, Arc<AtomicUsize>) {
-    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", socket.local_addr().unwrap());
-    let count = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&count);
-    std::thread::spawn(move || {
-        for mut stream in socket.incoming().map_while(Result::ok) {
-            let attempt = counted.fetch_add(1, Ordering::SeqCst);
-            let timeout = Some(Duration::from_secs(5));
-            stream.set_read_timeout(timeout).unwrap();
-            stream.set_write_timeout(timeout).unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0; 4096];
-            while request.len() < 8192 && !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                match stream.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => request.extend_from_slice(&buf[..n]),
+    /// Calls `reply` only for complete GETs, with a zero-based request index.
+    fn start(reply: impl Fn(usize, &mut TcpStream) + Send + 'static) -> Self {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let gets = Arc::new(AtomicUsize::new(0));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&gets);
+        let accepted = Arc::clone(&connections);
+        let (stop, shutdown) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            while shutdown.try_recv().is_err() {
+                match socket.accept() {
+                    Ok((mut stream, _)) => {
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                        if complete_get(&mut stream) {
+                            let index = counted.fetch_add(1, Ordering::SeqCst);
+                            stream
+                                .set_write_timeout(Some(HTTP_FIXTURE_TIMEOUT))
+                                .unwrap();
+                            reply(index, &mut stream);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if !matches!(
+                            shutdown.recv_timeout(Duration::from_millis(10)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            break;
+                        }
+                    }
+                    Err(err) => panic!("loopback accept: {err}"),
                 }
             }
-            respond(attempt, &mut stream);
+        });
+        Self {
+            url,
+            gets,
+            connections,
+            stop,
+            worker: Some(worker),
         }
-    });
-    (url, count)
+    }
+
+    fn gets(&self) -> usize {
+        self.gets.load(Ordering::SeqCst)
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        let result = self.worker.take().unwrap().join();
+        if !thread::panicking() {
+            result.unwrap();
+        }
+    }
+}
+
+fn complete_get(stream: &mut TcpStream) -> bool {
+    let deadline = Instant::now() + HTTP_FIXTURE_TIMEOUT;
+    let mut request = [0; 8192];
+    let mut len = 0;
+    while len < request.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        stream.set_read_timeout(Some(remaining)).unwrap();
+        match stream.read(&mut request[len..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => len += n,
+        }
+        let request = &request[..len];
+        if request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let line_end = request.windows(2).position(|w| w == b"\r\n").unwrap();
+            let line = &request[..line_end];
+            let mut fields = line.split(|&b| b == b' ');
+            return fields.next() == Some(b"GET")
+                && fields.next().is_some_and(|target| !target.is_empty())
+                && matches!(fields.next(), Some(b"HTTP/1.0" | b"HTTP/1.1"))
+                && fields.next().is_none();
+        }
+    }
+    false
 }
 
 const RELEASE_CONTENT_TYPE: &str = "application/octet-stream";
 
+fn fetch_mirror(
+    mut curl: Command,
+    url: &str,
+    max_bytes: &str,
+    timeout: &str,
+    digest: &str,
+) -> Arc<[u8]> {
+    // curl discards a failed attempt's bytes in an output file, but cannot
+    // rewind captured stdout before retrying.
+    let download = tempfile::NamedTempFile::new().unwrap();
+    let output = curl
+        .args([
+            "-fsSL",
+            "--retry",
+            "3",
+            "--max-time",
+            timeout,
+            "--max-filesize",
+            max_bytes,
+            "--output",
+        ])
+        .arg(download.path())
+        .args(["--", url])
+        .output()
+        .unwrap();
+    assert_success("fetch pinned release for loopback mirror", &output);
+    let bytes = std::fs::read(download.path()).unwrap();
+    assert_eq!(sha256_hex(&bytes), digest, "release digest for {url}");
+    bytes.into()
+}
+
+#[test]
+fn stock_mirror_discards_partial_download_on_retry() {
+    const HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
+    let origin = Loopback::start(move |attempt, stream| {
+        stream.write_all(HEADERS).unwrap();
+        if attempt == 0 {
+            stream.write_all(b"ab").unwrap();
+            // Keep the partial 200 open until curl times out and retries.
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        } else {
+            stream.write_all(b"abcd").unwrap();
+        }
+    });
+    let mut curl = Command::new("curl");
+    curl.args(["-q", "--noproxy", "*"]);
+    let bytes = fetch_mirror(curl, &origin.url, "4", "1", &sha256_hex(b"abcd"));
+    assert_eq!(&*bytes, b"abcd");
+    assert_eq!(origin.gets(), 2);
+}
+
+#[test]
+fn stock_mirror_counts_only_complete_gets_and_releases_socket() {
+    let mirror = Loopback::serve(Some((RELEASE_CONTENT_TYPE, Arc::from(b"test".as_slice()))));
+    let addr = mirror.url.strip_prefix("http://").unwrap().to_owned();
+    for (request, count) in [
+        ("", 0),
+        ("GET / HTTP/1.1\r\n", 0),
+        ("HEAD / HTTP/1.1\r\n\r\n", 0),
+        ("GET / HTTP/1.1\rX\r\n\r\n", 0),
+        ("GET / HTTP/1.1\r\n\r\n", 1),
+    ] {
+        let mut stream = TcpStream::connect(&addr).unwrap();
+        stream.set_read_timeout(Some(HTTP_FIXTURE_TIMEOUT)).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        assert_eq!(mirror.gets(), count, "{request:?}");
+        assert_eq!(response.ends_with(b"test"), count == 1, "{request:?}");
+    }
+    drop(mirror);
+    assert!(TcpStream::connect(&addr).is_err());
+}
+
 /// A mirror serving a script that records execution independently of runner logs.
 struct WrongRelease {
-    url: String,
     script: String,
-    downloads: Arc<AtomicUsize>,
-    executions: Arc<AtomicUsize>,
+    mirror: Loopback,
+    marker: Loopback,
 }
 
 impl WrongRelease {
     fn new() -> Self {
-        let (marker, executions) = listener(Some((RELEASE_CONTENT_TYPE, Arc::from([]))));
+        let marker = Loopback::serve(Some((RELEASE_CONTENT_TYPE, Arc::from([]))));
         let script = format!(
-            "#!/bin/sh\nexec curl -fsS --noproxy '*' --max-time 5 -o /dev/null -- '{marker}'\n"
+            "#!/bin/sh\nexec curl -fsS --noproxy '*' --max-time 5 -o /dev/null -- '{}'\n",
+            marker.url
         );
-        let (url, downloads) = listener(Some((RELEASE_CONTENT_TYPE, Arc::from(script.as_bytes()))));
+        let mirror = Loopback::serve(Some((RELEASE_CONTENT_TYPE, Arc::from(script.as_bytes()))));
         Self {
-            url,
             script,
-            downloads,
-            executions,
+            mirror,
+            marker,
         }
     }
 }
@@ -1821,7 +1968,114 @@ const STOCK_IMAGE: &str = "agentic-job-stock-trial:test";
 /// Where the job image holds the bounds, as docs/dispatch.md has it.
 const TRIAL_BOUNDS: &str = "/etc/agentic-job/bounds.toml";
 
-fn build_trial_image(dir: &Path, bounds: &[u8], tag: &str, image_binary: bool) {
+/// The stock trial needs a local daemon for the jobs' loopback networking.
+struct DockerSocket(String);
+
+impl DockerSocket {
+    fn selected(docker: &mut Command) -> Self {
+        // Let the CLI resolve DOCKER_CONTEXT, DOCKER_HOST and the active context.
+        let output = docker
+            .args([
+                "context",
+                "inspect",
+                "--format",
+                "{{.Endpoints.docker.Host}}",
+            ])
+            .output()
+            .unwrap();
+        assert_success("inspect selected Docker context", &output);
+        let host = String::from_utf8(output.stdout).unwrap();
+        let host = host.trim_end_matches(['\r', '\n']);
+        assert!(
+            host.strip_prefix("unix:///")
+                .is_some_and(|path| !path.is_empty()),
+            "the stock trial requires a local Unix Docker socket, got {host:?}"
+        );
+        Self(host.to_owned())
+    }
+
+    fn configure(&self, command: &mut Command) {
+        command
+            .env_remove("DOCKER_CONTEXT")
+            .env("DOCKER_HOST", &self.0);
+    }
+
+    fn configure_build(&self, command: &mut Command) {
+        self.configure(command);
+        // The stock tag must land in this daemon, not in a custom builder.
+        command.env_remove("BUILDX_BUILDER");
+    }
+}
+
+#[test]
+#[ignore = "requires the Docker CLI, not a daemon; CI's forgejo job runs it"]
+fn stock_trial_pins_context_selected_docker_socket() {
+    let config = tempfile::tempdir().unwrap();
+    let docker = || {
+        let mut docker = Command::new("docker");
+        docker
+            .arg("--config")
+            .arg(config.path())
+            .env_remove("DOCKER_CONTEXT")
+            .env_remove("DOCKER_HOST");
+        docker
+    };
+    let expected = "unix:///tmp/forgejo-stock-test.sock";
+    let competing = "unix:///tmp/forgejo-competing-test.sock";
+    for (name, socket) in [("stock", expected), ("competing", competing)] {
+        let output = docker()
+            .args([
+                "context",
+                "create",
+                name,
+                "--docker",
+                &format!("host={socket}"),
+            ])
+            .output()
+            .unwrap();
+        assert_success("create Docker context", &output);
+    }
+
+    let output = docker().args(["context", "use", "stock"]).output().unwrap();
+    assert_success("activate stock Docker context", &output);
+    assert_eq!(DockerSocket::selected(&mut docker()).0, expected);
+
+    let output = docker()
+        .args(["context", "use", "competing"])
+        .output()
+        .unwrap();
+    assert_success("activate competing Docker context", &output);
+    assert_eq!(DockerSocket::selected(&mut docker()).0, competing);
+    let selected = DockerSocket::selected(docker().env("DOCKER_CONTEXT", "stock"));
+    assert_eq!(selected.0, expected);
+
+    let mut build = docker();
+    build
+        .env("DOCKER_CONTEXT", "missing")
+        .env("BUILDX_BUILDER", "custom");
+    selected.configure_build(&mut build);
+    assert_eq!(DockerSocket::selected(&mut build).0, expected);
+    assert!(
+        build
+            .get_envs()
+            .any(|(key, value)| key == "BUILDX_BUILDER" && value.is_none())
+    );
+    let mut runner = Command::new("forgejo-runner");
+    selected.configure(runner.env_clear());
+    assert!(
+        runner
+            .get_envs()
+            .any(|(key, value)| key == "DOCKER_HOST" && value == Some(expected.as_ref()))
+    );
+}
+
+fn build_trial_image(
+    mut docker: Command,
+    dir: &Path,
+    bounds: &[u8],
+    tag: &str,
+    image_binary: bool,
+) {
     let image = dir.join("image");
     std::fs::create_dir_all(&image).unwrap();
     std::fs::write(image.join("bounds.toml"), bounds).unwrap();
@@ -1842,7 +2096,7 @@ fn build_trial_image(dir: &Path, bounds: &[u8], tag: &str, image_binary: bool) {
         ),
     )
     .unwrap();
-    let output = Command::new("docker")
+    let output = docker
         .args(["build", "--quiet", "--tag", tag, "--file"])
         .arg(image.join("Containerfile"))
         .arg(&image)
@@ -1872,7 +2126,7 @@ fn runner_dispatch(forge: &Forge, dir: &Path) {
     );
     let trial = dir.join("runner");
     let bounds = std::fs::read(dir.join("publishing.toml")).unwrap();
-    build_trial_image(&trial, &bounds, TRIAL_IMAGE, true);
+    build_trial_image(Command::new("docker"), &trial, &bounds, TRIAL_IMAGE, true);
     // Forgejo 15 leaves the run waiting on a job whose `runs-on` matches no
     // runner, as with `TRIAL_PUBLISHER` unset, even one its `if` skips:
     // this runner takes publish and skips it, so nothing publishes here.
@@ -2302,7 +2556,7 @@ impl Drop for Runner {
 
 /// Registers a runner for REPO's jobs labelled LABEL, with the throwaway
 /// server's registration SECRET, and starts it in a directory of its own
-/// in DIR. Without a stock image's bounds digest, use a host runner with
+/// in DIR. Without a stock image's bounds digest and socket, use a host runner with
 /// the checkout's binary on PATH, as an image's own.
 fn runner(
     forge: &Forge,
@@ -2310,7 +2564,7 @@ fn runner(
     repo: &str,
     label: &str,
     secret: &str,
-    stock_bounds_digest: Option<&str>,
+    stock: Option<(&str, &DockerSocket)>,
 ) -> Runner {
     let output = forge.cli(&[
         "forgejo-cli",
@@ -2355,10 +2609,10 @@ fn runner(
     .output()
     .unwrap();
     assert_success("forgejo-runner create-runner-file", &output);
-    let config = match stock_bounds_digest {
+    let config = match stock {
         // Host networking reaches the disposable forge on loopback. Keep
         // the runner's Docker socket out of the job container.
-        Some(pin) => format!(
+        Some((pin, _)) => format!(
             "  labels: [\"{label}:docker://{STOCK_IMAGE}\"]\n  envs:\n    AGENT_BOUNDS_SHA256: \"{pin}\"\n\
              container:\n  network: host\n  docker_host: '-'\n  force_pull: false\n"
         ),
@@ -2376,11 +2630,8 @@ fn runner(
     let file = std::fs::File::create(&log).unwrap();
     let mut daemon = command(&["daemon", "--config", "config.yml"]);
     // Use the same local daemon as the image build, without mounting its socket.
-    if stock_bounds_digest.is_some()
-        && let Some(socket) = std::env::var_os("DOCKER_HOST")
-        && socket.as_encoded_bytes().starts_with(b"unix://")
-    {
-        daemon.env("DOCKER_HOST", socket);
+    if let Some((_, socket)) = stock {
+        socket.configure(&mut daemon);
     }
     let child = daemon
         .stdout(file.try_clone().unwrap())
@@ -2881,46 +3132,36 @@ create_pull_request = {{ max = 1 }}
         * 1024;
     // Fetch once on the host; the job containers only need loopback. Bind
     // each job's mirror separately so one job cannot account for another's fetch.
-    let output = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--retry",
-            "3",
-            "--max-time",
-            "120",
-            "--max-filesize",
-            &max_bytes.to_string(),
-            "--",
-            url,
-        ])
-        .output()
-        .unwrap();
-    assert_success("fetch pinned release for loopback mirror", &output);
-    assert_eq!(
-        sha256_hex(&output.stdout),
+    let bytes = fetch_mirror(
+        Command::new("curl"),
+        url,
+        &max_bytes.to_string(),
+        "120",
         release["AGENTIC_JOB_SHA256"].as_str().unwrap(),
-        "release digest for {url}"
     );
-    let bytes: Arc<[u8]> = output.stdout.into();
-    let mirrors = JOBS.map(|_| listener(Some((RELEASE_CONTENT_TYPE, Arc::clone(&bytes)))));
+    let mirrors = JOBS.map(|_| Loopback::serve(Some((RELEASE_CONTENT_TYPE, Arc::clone(&bytes)))));
+    drop(bytes);
     let mut parts = source.split(url);
     let mut mirrored = parts.next().unwrap().to_owned();
-    for (mirror, _) in &mirrors {
-        mirrored.push_str(mirror);
+    for mirror in &mirrors {
+        mirrored.push_str(&mirror.url);
         mirrored.push_str(parts.next().expect("missing release URL"));
     }
     assert!(parts.next().is_none(), "extra release URL");
     let mirror_doc = dispatch(&mirrored);
-    for (job, (mirror, _)) in JOBS.into_iter().zip(&mirrors) {
+    for (job, mirror) in JOBS.into_iter().zip(&mirrors) {
         assert_eq!(
             step(&mirror_doc, job, "install")["env"]["AGENTIC_JOB_URL"].as_str(),
-            Some(mirror.as_str()),
+            Some(mirror.url.as_str()),
             "{job}"
         );
     }
     put_file(&forge, workflow, &mirrored, "main");
     let stock_bounds = std::fs::read(&bounds).unwrap();
-    build_trial_image(dir.path(), &stock_bounds, STOCK_IMAGE, false);
+    let socket = DockerSocket::selected(&mut Command::new("docker"));
+    let mut docker = Command::new("docker");
+    socket.configure_build(&mut docker);
+    build_trial_image(docker, dir.path(), &stock_bounds, STOCK_IMAGE, false);
     let digest = sha256_hex(&stock_bounds);
     let stock_runners = [
         ("stock", "123456789abcdef0123456789abcdef012345678"),
@@ -2936,7 +3177,7 @@ create_pull_request = {{ max = 1 }}
             &dispatch_repo,
             label,
             secret,
-            Some(&digest),
+            Some((&digest, &socket)),
         )
     });
     set("PUT", "AGENT_BOUNDS", TRIAL_BOUNDS);
@@ -2953,9 +3194,9 @@ create_pull_request = {{ max = 1 }}
             ("publish", "success"),
         ],
     );
-    for ((id, name, _), (_, downloads)) in jobs.iter().zip(&mirrors) {
+    for ((id, name, _), mirror) in jobs.iter().zip(&mirrors) {
         let log = job_log(&forge, *id);
-        assert_eq!(downloads.load(Ordering::SeqCst), 1, "{name}: {log}");
+        assert_eq!(mirror.gets(), 1, "{name}: {log}");
         assert!(
             !log.contains("instead of the pinned release"),
             "{name}: {log}"
@@ -2964,6 +3205,7 @@ create_pull_request = {{ max = 1 }}
             assert!(log.contains("Safe outputs: accepted"), "{log}");
         }
     }
+    drop(mirrors);
     let stock_branch = format!("agent-run-{run}");
     let published = pulls();
     let pulls_list = published.as_array().unwrap();
@@ -2987,7 +3229,12 @@ create_pull_request = {{ max = 1 }}
     // Only the producer should fetch the wrong bytes, and the script must
     // never call back, even if the runner drops its output.
     let wrong = WrongRelease::new();
-    put_file(&forge, workflow, &source.replace(url, &wrong.url), "main");
+    put_file(
+        &forge,
+        workflow,
+        &source.replace(url, &wrong.mirror.url),
+        "main",
+    );
     let (_, jobs) = dispatched(&forge, &stock_runners, "dispatch.yml", "main", &inputs);
     assert_jobs(
         &forge,
@@ -3000,10 +3247,34 @@ create_pull_request = {{ max = 1 }}
         ],
     );
     let log = job_log(&forge, jobs[0].0);
-    assert_eq!(wrong.downloads.load(Ordering::SeqCst), 1, "{log}");
-    assert_eq!(wrong.executions.load(Ordering::SeqCst), 0, "{log}");
+    assert_eq!(wrong.mirror.gets(), 1, "{log}");
+    assert_eq!(wrong.marker.gets(), 0, "{log}");
     assert!(log.contains("is not the pinned agentic-job"), "{log}");
     assert!(!log.contains("::set-output::"), "{log}");
+
+    // Run the fixture's script directly on the producer's stock runner,
+    // not from the host or from the downloaded file. A missing callback
+    // above is only meaningful if this job reaches the same listener.
+    put_file(
+        &forge,
+        ".forgejo/workflows/callback.yml",
+        &format!(
+            "on: workflow_dispatch\njobs:\n  callback:\n    runs-on: ${{{{ fromJSON(vars.TRIAL_RUNNER) }}}}\n    steps:\n      - run: |\n          {}\n",
+            wrong.script.trim_end().replace('\n', "\n          ")
+        ),
+        "main",
+    );
+    let (_, jobs) = dispatched(&forge, &stock_runners, "callback.yml", "main", &json!({}));
+    assert_jobs(
+        &forge,
+        "stock callback control",
+        &jobs,
+        &[("callback", "success")],
+    );
+    assert_eq!(wrong.marker.gets(), 1);
+    assert_eq!(wrong.mirror.gets(), 1);
+    drop(wrong);
+
     assert_eq!(pulls().as_array().unwrap().len(), 2);
     let mut expected_branches = [branch.as_str(), stock_branch.as_str(), "main"];
     expected_branches.sort_unstable();
