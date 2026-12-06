@@ -509,16 +509,42 @@ impl Gitlab {
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        self.request_as(method, path, body, &self.token)
+    }
+
+    /// As [`Self::request`], with an explicit BEARER token: the
+    /// fork-side calls of merge-request publication ride the fork's
+    /// token (`push_token` when the caller bound one), because on
+    /// gitlab.com a token that can create the fork's merge request
+    /// cannot read the repository the fork is of, and vice versa —
+    /// one role, two tokens, each used only on its side.
+    fn request_as(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        token: &str,
+    ) -> Result<Value> {
         let secrets = self.secrets();
         let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
         Api {
             http: &self.http,
             url: &self.api,
-            authorization: &format!("Bearer {}", self.token),
+            authorization: &format!("Bearer {token}"),
             secrets: &secrets,
         }
         .request(method, path, body)
         .map_err(|err| anyhow::anyhow!(super::git::shown(&secrets, &format!("{err:#}"))))
+    }
+
+    /// The token of the fork side: `push_token` when the caller bound
+    /// one, else the publisher's own (the single-token mode, where one
+    /// credential sees both the repository and its fork).
+    fn fork_token(&self) -> &str {
+        match self.push_token.as_deref() {
+            Some(token) if !token.is_empty() => token,
+            _ => self.token.as_str(),
+        }
     }
 
     /// What git fetches PROJECT from, or pushes to it at.
@@ -528,10 +554,10 @@ impl Gitlab {
 
     /// PATH, as GitLab answers for it: refused unless the answer is for
     /// that very path, not one it was renamed or moved to, and says what
-    /// is needed.
-    fn project(&self, path: &str) -> Result<Project> {
+    /// is needed. TOKEN is the bearer the answer is asked under.
+    fn project_with(&self, path: &str, token: &str) -> Result<Project> {
         let at = format!("/projects/{}", encoded(path));
-        let answer = self.request(GET, &at, None)?;
+        let answer = self.request_as(GET, &at, None, token)?;
         let missing = |what: &str| format!("GET {at}: the response has no {what}");
         let id = answer["id"].as_u64().with_context(|| missing("id"))?;
         let named = answer["path_with_namespace"]
@@ -564,6 +590,12 @@ impl Gitlab {
             forked_from,
             default_branch: answer["default_branch"].as_str().map(str::to_owned),
         })
+    }
+
+    /// PATH as [`Self::project_with`] answers for it under this
+    /// publisher's own token.
+    fn project(&self, path: &str) -> Result<Project> {
+        self.project_with(path, &self.token)
     }
 
     /// The repository's project and BRANCH's: a fork as
@@ -623,7 +655,7 @@ impl Gitlab {
     /// audience, as [`forgejo`]'s `check_fork` holds them.
     fn check_fork(&self, push_repo: &str, private_run: bool) -> Result<(Project, Project)> {
         let target = self.project(&self.repo)?;
-        let fork = self.project(push_repo)?;
+        let fork = self.project_with(push_repo, self.fork_token())?;
         ensure!(
             fork.forked_from == Some(target.id),
             "{push_repo} is not a fork of {}",
@@ -978,10 +1010,12 @@ impl Publisher for Gitlab {
             .with_context(pushing)?;
         let commit = self.push(pr).with_context(pushing)?;
         // Opened on the fork, the branch's project, for the repository,
-        // both by the IDs `branch_projects` read.
+        // both by the IDs `branch_projects` read — under the fork's
+        // token, the same one the push rode: on gitlab.com the
+        // repository's token cannot even see the fork.
         let path = format!("/projects/{}/merge_requests", fork.id);
         let opened = || -> Result<Made> {
-            let answer = self.request(
+            let answer = self.request_as(
                 POST,
                 &path,
                 Some(&json!({
@@ -991,6 +1025,7 @@ impl Publisher for Gitlab {
                     "title": pr.title,
                     "description": pr.body,
                 })),
+                self.fork_token(),
             )?;
             let url = answer["web_url"]
                 .as_str()
@@ -3084,21 +3119,33 @@ mod tests {
                 assert!(!err.contains(secret.as_str()), "{err}");
             }
         }
-        let lines: Vec<String> = requests
+        // The requests, once: the mock's channel drains a single time.
+        // The two-token routing this test exists to pin: the repository
+        // and the actor under the publication token, the fork's project
+        // read and the fork's merge-request creation under the fork's —
+        // on gitlab.com no single credential can do both sides.
+        let routed: Vec<(String, String)> = requests
             .try_iter()
-            .map(|request| {
-                assert_eq!(request.authorization, format!("Bearer {publication}"));
-                request.line
-            })
+            .map(|request| (request.authorization.clone(), request.line))
             .collect();
+        let bearer = |token: &str| format!("Bearer {token}");
         assert_eq!(
-            lines,
+            routed,
             [
-                "GET /api/v4/user HTTP/1.1",
-                "GET /api/v4/projects/owner%2Fname HTTP/1.1",
-                "GET /api/v4/projects/fork%2Fname HTTP/1.1",
-                "POST /api/v4/projects/2/merge_requests HTTP/1.1",
-                "GET /api/v4/user HTTP/1.1",
+                (bearer(&publication), "GET /api/v4/user HTTP/1.1".to_owned()),
+                (
+                    bearer(&publication),
+                    "GET /api/v4/projects/owner%2Fname HTTP/1.1".to_owned()
+                ),
+                (
+                    bearer(&push),
+                    "GET /api/v4/projects/fork%2Fname HTTP/1.1".to_owned()
+                ),
+                (
+                    bearer(&push),
+                    "POST /api/v4/projects/2/merge_requests HTTP/1.1".to_owned()
+                ),
+                (bearer(&publication), "GET /api/v4/user HTTP/1.1".to_owned()),
             ]
         );
         let fork = root.path().join("fork/name.git");
