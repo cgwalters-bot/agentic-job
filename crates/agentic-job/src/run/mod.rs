@@ -833,7 +833,11 @@ impl Plan {
                 !asks_watch,
                 "run --runner-gate: a hardened run does not allow session.watch-item"
             );
-            gate::check(&config, home)?;
+            gate::check(
+                &config,
+                endpoint.as_ref().map(|endpoint| &endpoint.mode),
+                home,
+            )?;
         }
         let exe = std::env::current_exe().context("finding this program's own path")?;
         let work = args.out.join(WORK_DIR);

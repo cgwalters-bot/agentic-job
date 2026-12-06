@@ -70,7 +70,9 @@ Copying it grants nothing, so it is neither redacted nor treated as a secret.
 This removes the run token from what the agent can read: `run` never holds
 one, writes none into the agent's configuration, and refuses to start when
 `AGENTIC_JOB_INFERENCE_RUN_TOKEN` is set. It does not inventory other
-credentials on the machine.
+credentials on the machine; the
+[runner-only launch gate](secure-host.md#the-runner-only-launch-gate) does,
+and refuses every other mode.
 
 Admission, the request cap and cleanup belong to a trusted owner off the
 runner. That owner registers the run before the agent starts and ends it

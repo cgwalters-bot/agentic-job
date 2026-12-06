@@ -1205,7 +1205,8 @@ fn a_run_as_its_own_user_in_the_home_given() {
     assert!(!job.path("home").exists());
 
     // `--runner-gate`: a GitHub token the agent could read, made now, is
-    // named and never shown; nor does this host, without the installed
+    // named and never shown, as is the run token `plain` would write into
+    // the agent's configuration; nor does this host, without the installed
     // write policy, hold the agent's network. Nothing is started.
     let job = Job::new("own-gate-refused");
     let token = format!("gate-fixture-{}", std::process::id());
@@ -1217,11 +1218,32 @@ fn a_run_as_its_own_user_in_the_home_given() {
     for want in [
         "run --runner-gate refuses",
         "GH_TOKEN",
+        "inference.register = \"plain\"",
         "egress.write-policy",
     ] {
         assert!(got.stderr.contains(want), "{want:?}: {}", got.all());
     }
     assert!(!got.all().contains(&token), "{}", got.all());
+    assert!(!job.path("home").exists());
+    // `external` gives the agent no token: the host is still refused, but
+    // not for inference.
+    let external = own_config(&format!(
+        "[inference]\nurl = \"{}\"\nregister = \"external\"\n",
+        proxy.url
+    ))
+    .replace("max-requests = 50", "budget = 100");
+    let got = Finished::of(
+        job.own_command(&external)
+            .arg("--runner-gate")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(got.code, Some(EXIT_ERROR), "{}", got.all());
+    assert!(
+        got.stderr.contains("run --runner-gate refuses") && !got.stderr.contains("inference."),
+        "{}",
+        got.all()
+    );
     assert!(!job.path("home").exists());
     // And only with --runner-home.
     let mut command = job.command(&config);
@@ -1916,8 +1938,15 @@ fn runner_gate_does_not_echo_process_names_or_discovered_filenames() {
 #[ignore = "needs a fresh secured host; never run in an existing sandbox"]
 fn runner_gate_starts_an_agent_only_without_credential_exposures() {
     let proxy = Proxy::start();
-    proxy.admit_unproven();
-    let config = own_config(&plain(&proxy)).replace(NO_PROXY, "[egress]\nwrite-policy = true\n");
+    // The gate admits only inference that writes no token for the agent;
+    // `external` refuses a request cap, so the limit is a budget.
+    let inference = format!(
+        "[inference]\nurl = \"{}\"\nregister = \"external\"\n",
+        proxy.url
+    );
+    let config = own_config(&inference)
+        .replace("max-requests = 50", "budget = 100")
+        .replace(NO_PROXY, "[egress]\nwrite-policy = true\n");
     // A passing baseline is required, not skipped when the host refuses.
     let job = Job::new("gate-success");
     job.own_repository();

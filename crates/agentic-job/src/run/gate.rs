@@ -14,6 +14,8 @@
 //!   (`GH_TOKEN`) among them, which no hardened run gives it until a
 //!   token can be put in from outside the uid; and an SSH agent's socket,
 //!   which signs for whoever connects;
+//! - inference: a registration that writes a bearer into the agent's
+//!   configuration, which is every one but `external`;
 //! - privileges: `sudo` or a group that is root by another name, with
 //!   which every other check is moot;
 //! - processes: a credential-named environment variable, the value of
@@ -69,7 +71,7 @@ use secure_host::host::{self, User};
 use secure_host::{network, setup, worker_diagnostics};
 
 use super::agent;
-use super::inference::RUN_TOKEN_VAR;
+use super::inference::Mode;
 use crate::config::Config;
 use crate::redact;
 
@@ -218,31 +220,20 @@ const CLOSED_SCOPES: &[&str] = &["2", "3"];
 /// A file the gate reads, with whether it is a credential store.
 type ToScan = (PathBuf, bool);
 
-/// The credentials `run` was started with, by variable name, and the
-/// values the agent may hold anyway (its own run token).
+/// The credentials `run` was started with, by variable name.
 #[derive(Debug, Default)]
 pub struct Known {
     credentials: Vec<(String, Vec<u8>)>,
-    allowed: Vec<Vec<u8>>,
 }
 
 impl Known {
-    /// The non-empty variables of ENV named like a credential, but
-    /// ALLOWED_VAR, whose value is the agent's.
-    pub fn from_env(
-        env: impl IntoIterator<Item = (OsString, OsString)>,
-        allowed_var: &str,
-    ) -> Self {
+    /// The non-empty variables of ENV named like a credential.
+    pub fn from_env(env: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
         let mut known = Self::default();
         for (name, value) in env {
             let value = value.as_bytes().to_vec();
             let name = name.to_string_lossy().into_owned();
-            if value.is_empty() {
-                continue;
-            }
-            if name == allowed_var {
-                known.allowed.push(value);
-            } else if credential_name(&name) {
+            if !value.is_empty() && credential_name(&name) {
                 known.credentials.push((name, value));
             }
         }
@@ -254,13 +245,11 @@ impl Known {
     fn one(name: &str, value: &str) -> Self {
         Self {
             credentials: vec![(name.to_owned(), value.as_bytes().to_vec())],
-            allowed: Vec::new(),
         }
     }
 
     /// What of a credential BYTES holds, said without its value: a known
-    /// value by its variable's name, else the first credential shape in
-    /// what is left once the allowed values are taken out.
+    /// value by its variable's name, else the first credential shape.
     fn find(&self, bytes: &[u8]) -> Option<String> {
         let found = self.credentials.iter().find(|(_, value)| {
             value.len() >= MIN_VALUE_BYTES && secure_host::check::contains(bytes, value)
@@ -272,18 +261,12 @@ impl Known {
                 _ => "a known credential value".to_owned(),
             });
         }
-        let rest = self
-            .allowed
-            .iter()
-            .filter(|value| value.len() >= MIN_VALUE_BYTES)
-            .fold(bytes.to_vec(), |rest, value| without(&rest, value));
-        redact::secret_shapes(&rest)
+        redact::secret_shapes(bytes)
             .first()
             .map(|shape| format!("a string shaped like a credential ({shape})"))
     }
 
-    /// Other processes may hold credentials run was never given. Only the
-    /// exact run token run knows is allowed, under its own variable name.
+    /// Other processes may hold credentials run was never given.
     fn find_environment(&self, bytes: &[u8]) -> Option<String> {
         for entry in bytes.split(|byte| *byte == 0) {
             let Some(at) = entry.iter().position(|byte| *byte == b'=') else {
@@ -291,11 +274,6 @@ impl Known {
             };
             let (name, value) = (&entry[..at], &entry[at + 1..]);
             if value.is_empty() {
-                continue;
-            }
-            if name == RUN_TOKEN_VAR.as_bytes()
-                && self.allowed.iter().any(|allowed| allowed == value)
-            {
                 continue;
             }
             let name = String::from_utf8_lossy(name);
@@ -315,28 +293,14 @@ fn credential_name(name: &str) -> bool {
             .any(|suffix| upper.ends_with(suffix))
 }
 
-/// BYTES with every NEEDLE taken out.
-fn without(bytes: &[u8], needle: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        if !needle.is_empty() && bytes[at..].starts_with(needle) {
-            at += needle.len();
-        } else {
-            out.push(bytes[at]);
-            at += 1;
-        }
-    }
-    out
-}
-
 /// Refuses to start the agent as this user unless every check of the
 /// module passes, naming each control that is missing.
-pub fn check(config: &Config, agent_home: &Path) -> Result<()> {
-    let known = Known::from_env(std::env::vars_os(), RUN_TOKEN_VAR);
+pub fn check(config: &Config, inference: Option<&Mode>, agent_home: &Path) -> Result<()> {
+    let known = Known::from_env(std::env::vars_os());
     let user = User::current()?;
     let proc = Path::new(PROC);
     let mut missing = environment(&known, std::process::id());
+    missing.extend(inference_credential(inference));
     missing.extend(configured_environment(config));
     if std::env::var_os(SSH_AGENT_VAR).is_some_and(|socket| !socket.is_empty()) {
         missing.push(format!(
@@ -392,6 +356,19 @@ pub fn check(config: &Config, agent_home: &Path) -> Result<()> {
         user.name,
         missing.join("; ")
     )
+}
+
+/// Every registration but `external` writes a bearer into the agent's
+/// configuration (a broker's run token, or `api-key`'s local proxy token),
+/// which the agent could copy and spend outside the run's accounting (the
+/// proxy token from any process of the uid) until the run ends.
+fn inference_credential(mode: Option<&Mode>) -> Option<String> {
+    let register = mode.filter(|mode| **mode != Mode::External)?.register();
+    Some(format!(
+        "inference.register = \"{}\" gives the agent a bearer it could copy: a hardened run uses \
+         \"external\", or no inference",
+        register.as_str()
+    ))
 }
 
 /// `Sandbox::own` applies host.env after its fixed environment. Check those
@@ -1391,6 +1368,7 @@ fn file_control() -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::inference::RUN_TOKEN_VAR;
     use super::*;
 
     /// A credential made at run time, nothing like one in the source.
@@ -1408,14 +1386,43 @@ mod tests {
     }
 
     fn known(value: &str) -> Known {
-        Known {
-            credentials: vec![("GH_TOKEN".to_owned(), value.as_bytes().to_vec())],
-            allowed: Vec::new(),
+        Known::one("GH_TOKEN", value)
+    }
+
+    #[test]
+    fn only_a_credentialless_inference_mode_passes() {
+        let token_file = Mode::TokenFile {
+            path: PathBuf::from("/run/token"),
+        };
+        let oidc = Mode::GithubOidc {
+            audience: "example".to_owned(),
+            identity_proxy: None,
+        };
+        let api_key = Mode::ApiKey {
+            provider: crate::config::Provider::Anthropic,
+        };
+        for (mode, refused) in [
+            (None, None),
+            (Some(&Mode::External), None),
+            (Some(&Mode::Plain), Some("plain")),
+            (Some(&token_file), Some("token-file")),
+            (Some(&oidc), Some("github-oidc")),
+            (Some(&api_key), Some("api-key")),
+        ] {
+            let finding = inference_credential(mode);
+            assert_eq!(
+                finding.is_some(),
+                refused.is_some(),
+                "{mode:?}: {finding:?}"
+            );
+            if let (Some(finding), Some(register)) = (finding, refused) {
+                assert!(finding.contains(&format!("\"{register}\"")), "{finding}");
+            }
         }
     }
 
     #[test]
-    fn credentials_by_name_and_the_agents_own_allowed() {
+    fn credentials_by_name() {
         let value = credential();
         let run_token = credential();
         let env = [
@@ -1431,13 +1438,14 @@ mod tests {
             ("EMPTY_TOKEN", ""),
         ]
         .map(|(name, value)| (OsString::from(name), OsString::from(value)));
-        let known = Known::from_env(env, RUN_TOKEN_VAR);
+        let known = Known::from_env(env);
         let names: Vec<&str> = known.credentials.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
             names,
             [
                 "ACTIONS_RUNTIME_TOKEN",
                 "AGENTIC_JOB_INFERENCE_KEY",
+                RUN_TOKEN_VAR,
                 "DEPLOY_PASSWORD",
                 "DOCKER_AUTH_CONFIG",
                 "GH_TOKEN",
@@ -1445,14 +1453,17 @@ mod tests {
                 "github_token",
             ]
         );
-        // The agent's run token is no finding, in a shape or not.
-        assert_eq!(known.find(format!("x={run_token}").as_bytes()), None);
+        // The run token is a credential like any other.
+        assert_eq!(
+            known.find(format!("x={run_token}").as_bytes()).as_deref(),
+            Some("a known credential value")
+        );
         let found = known.find(format!("A=1\0B={value}\0").as_bytes()).unwrap();
         assert_eq!(found, "the value of GH_TOKEN");
         let findings = environment(&known, 42);
-        assert_eq!(findings.len(), 7);
+        assert_eq!(findings.len(), 8);
         assert!(
-            findings[4].contains("the agent's GitHub token"),
+            findings[5].contains("the agent's GitHub token"),
             "{findings:?}"
         );
         for finding in &findings {
@@ -1461,33 +1472,28 @@ mod tests {
     }
 
     /// The shape scan is a backstop: a credential run does not know of is
-    /// found by its shape, and the agent's own run token is not.
+    /// found by its shape.
     #[test]
     fn shapes_are_the_backstop() {
         let shaped = format!("ghs_{}", "a".repeat(36));
-        let mut known = Known::default();
+        let known = Known::default();
         assert!(known.find(shaped.as_bytes()).unwrap().contains("shaped"));
-        known.allowed.push(shaped.clone().into_bytes());
-        assert_eq!(known.find(format!("T={shaped}").as_bytes()), None);
         assert_eq!(known.find(b"nothing to see"), None);
     }
 
     #[test]
-    fn process_environment_checks_names_and_only_the_known_run_token_is_allowed() {
+    fn process_environment_checks_names() {
         let value = "opaque-value";
-        let known = Known::from_env(
-            [(OsString::from(RUN_TOKEN_VAR), OsString::from(value))],
-            RUN_TOKEN_VAR,
-        );
+        let known = Known::from_env([(OsString::from(RUN_TOKEN_VAR), OsString::from(value))]);
         for (entry, refused) in [
             ("DEPLOY_PASSWORD=opaque", true),
             ("deploy_password=x", true),
             ("DEPLOY_PASSWORD=", false),
             ("SSH_AUTH_SOCK=/tmp/socket", true),
             ("PATH=/usr/bin", false),
-            (&format!("{RUN_TOKEN_VAR}={value}"), false),
+            (&format!("{RUN_TOKEN_VAR}={value}"), true),
             (&format!("{RUN_TOKEN_VAR}=someone-elses-token"), true),
-            (&format!("DEPLOY_PASSWORD={value}"), true),
+            (&format!("UNRELATED={value}"), true),
         ] {
             assert_eq!(
                 known

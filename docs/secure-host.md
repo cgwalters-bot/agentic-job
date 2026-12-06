@@ -245,14 +245,17 @@ Because the agent shares the runner's uid, it can read whatever another
 process of that uid holds. The run action's `runner-gate: true`
 (`run --runner-gate`, off by default) checks the host as that uid before
 starting the agent: credentials in environments, command lines and known
-files, sudo and root-equivalent groups, memory reads, the Worker's
+files, an inference mode that hands the agent a bearer, sudo and root-equivalent groups, memory reads, the Worker's
 diagnostic socket and egress around the proxy. It refuses to start the
 agent if any check fails, naming each missing control in the job log
 without printing a value. A refusal is not worth retrying on the same
 host: `run` exits 2 before writing any output, so the run action's `exit`
 is 2 with no `failure-class` or summary ([outputs](stable-interfaces.md)).
 
-To pass, a job needs `egress.write-policy`, no `github-token`,
+To pass, a job needs `egress.write-policy`, no `github-token`, no inference
+or [`external` inference](inference-praxis.md#credentialless-runs) (every
+other mode writes a run token or local proxy token into the agent's
+configuration),
 `persist-credentials: false` on checkout, the lock's defaults, Yama scope 3
 (irreversible until reboot), IPv6 disabled at boot, no subordinate uid
 allocations and the runner's registration out of the uid's reach. No
@@ -260,7 +263,9 @@ hosted configuration passes yet; do not turn off the runner-read rule to
 make one pass. The reusable workflow's `runner-gate` input turns the gate
 on; a gated caller also sets `github-reads: false`, since the agent's job
 token fails the gate. `dispatch.yml` does both for a non-scripted run of a
-caller whose `RUNNER_GATE` variable is `true`. [`run/gate.rs`](../crates/agentic-job/src/run/gate.rs)
+caller whose `RUNNER_GATE` variable is `true`. The reusable workflow does
+not offer `external` yet, so a gated run with inference cannot pass through
+it. [`run/gate.rs`](../crates/agentic-job/src/run/gate.rs)
 documents each check.
 
 ## The secure-host binary

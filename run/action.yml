@@ -22,10 +22,10 @@ inputs:
   runner-gate:
     description: >-
       With `agent-user: runner`, refuse to start the agent unless a fixed (not yet complete)
-      inventory finds no credential but its own run token within its uid's reach, and the uid
-      is held to the egress write policy (`agentic-job run --runner-gate`,
-      docs/secure-host.md). Currently refuses allocated subordinate uids. Needs Yama scope 3,
-      discarded core dumps, live HTTP(S) policy controls and no `github-token`. Off by default
+      inventory finds no credential within its uid's reach, and the uid is held to the egress
+      write policy (`agentic-job run --runner-gate`, docs/secure-host.md). Currently refuses
+      allocated subordinate uids. Needs Yama scope 3, discarded core dumps, live HTTP(S) policy
+      controls, no `github-token` and no inference but `external`. Off by default
       until a hosted runner passes it; any value but `true` or `false` stops the step
     default: "false"
   github-token:
