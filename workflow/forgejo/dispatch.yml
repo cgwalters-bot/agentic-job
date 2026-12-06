@@ -94,7 +94,10 @@ jobs:
           AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.19/agentic-job-x86_64-unknown-linux-musl
           AGENTIC_JOB_SHA256: 65358e6c6a5dd12a9d741ee70b6d02956fabb352df191a08ffdbec515b3881a9
           # Bounds what a wrong URL can write; the release is far smaller.
-          MAX_BYTES: '67108864'
+          MAX_DOWNLOAD_KIB: '65536'
+          DOWNLOAD_TIMEOUT: '120'
+          # Seconds for all attempts and waits, within the five-minute job.
+          DOWNLOAD_DEADLINE: '240'
         run: |
           bin="$RUNNER_TEMP/bin"
           mkdir -m 700 -- "$bin"
@@ -105,8 +108,28 @@ jobs:
             ln -s -- "$image" "$bin/agentic-job"
             exit 0
           fi
-          curl -fsSL --retry 3 --max-time 120 --max-filesize "$MAX_BYTES" -- "$AGENTIC_JOB_URL" | head -c "$((MAX_BYTES + 1))" > "$bin/download"
-          [[ $(stat -c %s -- "$bin/download") -le $MAX_BYTES ]] || { echo "::error::$AGENTIC_JOB_URL is over $MAX_BYTES bytes"; exit 1; }
+          # Curl can truncate its own output file before retrying. A file
+          # limit also covers lengthless bodies on curl older than 8.4.0.
+          # The outer timeout caps retries in flight, not just their starts.
+          max_bytes=$((MAX_DOWNLOAD_KIB * 1024))
+          : > "$bin/download"
+          (
+            set +o posix # Bash ulimit -f uses KiB outside POSIX mode.
+            inherited=$(ulimit -f) || exit
+            if [[ $inherited == unlimited ]] || (( inherited > MAX_DOWNLOAD_KIB )); then
+              ulimit -Sf "$MAX_DOWNLOAD_KIB" || exit
+            fi
+            trap '' XFSZ # Report writes beyond the limit as curl errors.
+            exec timeout --signal=KILL "$DOWNLOAD_DEADLINE" curl -q -fsSL --retry 3 \
+              --max-time "$DOWNLOAD_TIMEOUT" \
+              --max-filesize "$max_bytes" --output "$bin/download" -- "$AGENTIC_JOB_URL"
+          ) || {
+            status=$?
+            if (( status == 23 )) && [[ $(stat -c %s -- "$bin/download") == "$max_bytes" ]]; then
+              echo "::error::$AGENTIC_JOB_URL is over $max_bytes bytes"
+            fi
+            exit "$status"
+          }
           echo "$AGENTIC_JOB_SHA256  $bin/download" | sha256sum --check --strict --quiet - ||
             { echo "::error::$AGENTIC_JOB_URL is not the pinned agentic-job (sha256 $AGENTIC_JOB_SHA256)"; exit 1; }
           chmod 700 -- "$bin/download"
@@ -176,7 +199,10 @@ jobs:
           AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.19/agentic-job-x86_64-unknown-linux-musl
           AGENTIC_JOB_SHA256: 65358e6c6a5dd12a9d741ee70b6d02956fabb352df191a08ffdbec515b3881a9
           # Bounds what a wrong URL can write; the release is far smaller.
-          MAX_BYTES: '67108864'
+          MAX_DOWNLOAD_KIB: '65536'
+          DOWNLOAD_TIMEOUT: '120'
+          # Seconds for all attempts and waits, within the five-minute job.
+          DOWNLOAD_DEADLINE: '240'
         run: |
           bin="$RUNNER_TEMP/bin"
           mkdir -m 700 -- "$bin"
@@ -187,8 +213,28 @@ jobs:
             ln -s -- "$image" "$bin/agentic-job"
             exit 0
           fi
-          curl -fsSL --retry 3 --max-time 120 --max-filesize "$MAX_BYTES" -- "$AGENTIC_JOB_URL" | head -c "$((MAX_BYTES + 1))" > "$bin/download"
-          [[ $(stat -c %s -- "$bin/download") -le $MAX_BYTES ]] || { echo "::error::$AGENTIC_JOB_URL is over $MAX_BYTES bytes"; exit 1; }
+          # Curl can truncate its own output file before retrying. A file
+          # limit also covers lengthless bodies on curl older than 8.4.0.
+          # The outer timeout caps retries in flight, not just their starts.
+          max_bytes=$((MAX_DOWNLOAD_KIB * 1024))
+          : > "$bin/download"
+          (
+            set +o posix # Bash ulimit -f uses KiB outside POSIX mode.
+            inherited=$(ulimit -f) || exit
+            if [[ $inherited == unlimited ]] || (( inherited > MAX_DOWNLOAD_KIB )); then
+              ulimit -Sf "$MAX_DOWNLOAD_KIB" || exit
+            fi
+            trap '' XFSZ # Report writes beyond the limit as curl errors.
+            exec timeout --signal=KILL "$DOWNLOAD_DEADLINE" curl -q -fsSL --retry 3 \
+              --max-time "$DOWNLOAD_TIMEOUT" \
+              --max-filesize "$max_bytes" --output "$bin/download" -- "$AGENTIC_JOB_URL"
+          ) || {
+            status=$?
+            if (( status == 23 )) && [[ $(stat -c %s -- "$bin/download") == "$max_bytes" ]]; then
+              echo "::error::$AGENTIC_JOB_URL is over $max_bytes bytes"
+            fi
+            exit "$status"
+          }
           echo "$AGENTIC_JOB_SHA256  $bin/download" | sha256sum --check --strict --quiet - ||
             { echo "::error::$AGENTIC_JOB_URL is not the pinned agentic-job (sha256 $AGENTIC_JOB_SHA256)"; exit 1; }
           chmod 700 -- "$bin/download"
@@ -277,7 +323,10 @@ jobs:
           AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.19/agentic-job-x86_64-unknown-linux-musl
           AGENTIC_JOB_SHA256: 65358e6c6a5dd12a9d741ee70b6d02956fabb352df191a08ffdbec515b3881a9
           # Bounds what a wrong URL can write; the release is far smaller.
-          MAX_BYTES: '67108864'
+          MAX_DOWNLOAD_KIB: '65536'
+          DOWNLOAD_TIMEOUT: '120'
+          # Seconds for all attempts and waits, within the five-minute job.
+          DOWNLOAD_DEADLINE: '240'
         run: |
           bin="$RUNNER_TEMP/bin"
           mkdir -m 700 -- "$bin"
@@ -288,8 +337,28 @@ jobs:
             ln -s -- "$image" "$bin/agentic-job"
             exit 0
           fi
-          curl -fsSL --retry 3 --max-time 120 --max-filesize "$MAX_BYTES" -- "$AGENTIC_JOB_URL" | head -c "$((MAX_BYTES + 1))" > "$bin/download"
-          [[ $(stat -c %s -- "$bin/download") -le $MAX_BYTES ]] || { echo "::error::$AGENTIC_JOB_URL is over $MAX_BYTES bytes"; exit 1; }
+          # Curl can truncate its own output file before retrying. A file
+          # limit also covers lengthless bodies on curl older than 8.4.0.
+          # The outer timeout caps retries in flight, not just their starts.
+          max_bytes=$((MAX_DOWNLOAD_KIB * 1024))
+          : > "$bin/download"
+          (
+            set +o posix # Bash ulimit -f uses KiB outside POSIX mode.
+            inherited=$(ulimit -f) || exit
+            if [[ $inherited == unlimited ]] || (( inherited > MAX_DOWNLOAD_KIB )); then
+              ulimit -Sf "$MAX_DOWNLOAD_KIB" || exit
+            fi
+            trap '' XFSZ # Report writes beyond the limit as curl errors.
+            exec timeout --signal=KILL "$DOWNLOAD_DEADLINE" curl -q -fsSL --retry 3 \
+              --max-time "$DOWNLOAD_TIMEOUT" \
+              --max-filesize "$max_bytes" --output "$bin/download" -- "$AGENTIC_JOB_URL"
+          ) || {
+            status=$?
+            if (( status == 23 )) && [[ $(stat -c %s -- "$bin/download") == "$max_bytes" ]]; then
+              echo "::error::$AGENTIC_JOB_URL is over $max_bytes bytes"
+            fi
+            exit "$status"
+          }
           echo "$AGENTIC_JOB_SHA256  $bin/download" | sha256sum --check --strict --quiet - ||
             { echo "::error::$AGENTIC_JOB_URL is not the pinned agentic-job (sha256 $AGENTIC_JOB_SHA256)"; exit 1; }
           chmod 700 -- "$bin/download"

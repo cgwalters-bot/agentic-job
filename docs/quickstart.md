@@ -168,8 +168,11 @@ Forgejo has no supported model-backed runner path. In a dedicated Actions
 dispatch repository, copy the reviewed [trial workflow](../workflow/forgejo/dispatch.yml)
 to `.forgejo/workflows/dispatch.yml` on the protected default branch. Follow
 the [trial settings](dispatch.md#forgejo-actions-caller) for the isolated
-runner, runner-owned bounds and separate public target and bot fork. Do not
-give the dispatch repository or its runners a publishing token.
+runner, runner-owned bounds and separate public target and bot fork. Choose
+Linux x86-64 for the stock download, or use an image with a compatible
+`agentic-job` on `PATH`. The job images need [coreutils and the other trial
+tools](dispatch.md#forgejo-trial-job-image). Do not give the dispatch repository
+or its runners a publishing token.
 
 In Actions, dispatch `dispatch` on the default branch with `kind=implement`,
 the target `repo` and `base`, and `task`, `item` and `pool` (for example,

@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -281,6 +281,21 @@ fn install(doc: &Yaml, job: &str, runner_temp: &Path, overrides: &[(&str, &str)]
     command.output().unwrap()
 }
 
+fn file_url(path: &Path) -> String {
+    use std::fmt::Write as _;
+
+    assert!(path.is_absolute());
+    let mut url = String::from("file://");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            write!(url, "%{byte:02X}").unwrap();
+        }
+    }
+    url
+}
+
 /// What a mirror serving the checkout's binary at `url` sets in place of
 /// the release's URL, digest and size cap. A debug build is larger than
 /// the cap allows a release.
@@ -289,14 +304,14 @@ fn checkout_mirror(url: &str) -> [(&'static str, String); 3] {
     [
         ("AGENTIC_JOB_URL", url.to_owned()),
         ("AGENTIC_JOB_SHA256", sha256_hex(&bin)),
-        ("MAX_BYTES", bin.len().to_string()),
+        ("MAX_DOWNLOAD_KIB", bin.len().div_ceil(1024).to_string()),
     ]
 }
 
 /// Installs the checkout's binary through JOB's install step, as a mirror
 /// would serve a release.
 fn install_checkout_binary(doc: &Yaml, job: &str, runner_temp: &Path) {
-    let mirror = checkout_mirror(&format!("file://{BIN}"));
+    let mirror = checkout_mirror(&file_url(Path::new(BIN)));
     let overrides: Vec<(&str, &str)> = mirror
         .iter()
         .map(|(name, value)| (*name, value.as_str()))
@@ -351,16 +366,24 @@ fn forgejo_dispatch_installs_only_the_pinned_binary() {
             .unwrap()
             .is_match(pinned)
     );
-    let temp = tempfile::tempdir().unwrap();
-    // A mirror the workflow names installs without overrides.
-    let mirrored = dispatch(&mirrored_dispatch_source(&format!("file://{BIN}")));
+    let temp = tempfile::Builder::new()
+        .prefix("forgejo install ")
+        .tempdir()
+        .unwrap();
+    // A mirror the workflow names installs despite conflicting curl defaults.
+    let mirrored = dispatch(&mirrored_dispatch_source(&file_url(Path::new(BIN))));
     let mirror = temp.path().join("mirror");
     std::fs::create_dir(&mirror).unwrap();
-    assert_success("mirror", &install(&mirrored, "publish", &mirror, &[]));
+    std::fs::write(mirror.join(".curlrc"), "proto = \"=https\"\n").unwrap();
+    let curl_home = [("CURL_HOME", mirror.to_str().unwrap())];
+    assert_success(
+        "mirror",
+        &install(&mirrored, "publish", &mirror, &curl_home),
+    );
     assert_downloaded(&mirror);
     let impostor = temp.path().join("impostor");
     std::fs::write(&impostor, "#!/bin/sh\n").unwrap();
-    let impostor_url = format!("file://{}", impostor.display());
+    let impostor_url = file_url(&impostor);
     // An image's own binary is used as it is, without a download, whether
     // PATH names its directory absolutely or relative to the step's.
     for case in ["absolute", "relative"] {
@@ -388,43 +411,19 @@ fn forgejo_dispatch_installs_only_the_pinned_binary() {
         // Later steps run it from elsewhere.
         assert_success(case, &Command::new(&installed).output().unwrap());
     }
-    let bin_url = format!("file://{BIN}");
-    let bin_digest = sha256_hex(&std::fs::read(BIN).unwrap());
     let wrong = WrongRelease::new();
-    type Overrides<'a> = &'a [(&'a str, &'a str)];
-    let cases: [(&str, Overrides, &str); 2] = [
-        (
-            "wrong digest",
-            &[("AGENTIC_JOB_URL", &wrong.url), ("no_proxy", "127.0.0.1")],
-            "is not the pinned agentic-job",
-        ),
-        (
-            "over the size cap",
-            &[
-                ("AGENTIC_JOB_URL", &bin_url),
-                ("AGENTIC_JOB_SHA256", &bin_digest),
-                ("MAX_BYTES", "1024"),
-            ],
-            "Exceeded the maximum allowed file size",
-        ),
-    ];
-    for (case, overrides, message) in cases {
-        let runner_temp = temp.path().join(case.replace(' ', "-"));
-        std::fs::create_dir(&runner_temp).unwrap();
-        let output = install(&doc, "produce", &runner_temp, overrides);
-        assert!(!output.status.success(), "{case}: {output:?}");
-        let said = [&output.stdout, &output.stderr].map(|out| String::from_utf8_lossy(out));
-        assert!(
-            said.iter().any(|s| s.contains(message)),
-            "{case}: {output:?}"
-        );
-        let bin = runner_temp.join("bin");
-        assert!(!bin.join("agentic-job").exists(), "{case}");
-        // Never made executable.
-        if let Ok(meta) = std::fs::metadata(bin.join("download")) {
-            assert_eq!(meta.permissions().mode() & 0o111, 0, "{case}");
-        }
-    }
+    let output = install(
+        &doc,
+        "produce",
+        temp.path(),
+        &[("AGENTIC_JOB_URL", &wrong.url), ("no_proxy", "127.0.0.1")],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("is not the pinned agentic-job"),
+        "{output:?}"
+    );
+    assert_uninstalled(temp.path());
     assert_eq!(wrong.downloads.load(Ordering::SeqCst), 1);
     assert_eq!(wrong.executions.load(Ordering::SeqCst), 0);
     // Positive control: run the script we served, not anything downloaded.
@@ -434,6 +433,232 @@ fn forgejo_dispatch_installs_only_the_pinned_binary() {
         .unwrap();
     assert_success("execution marker", &output);
     assert_eq!(wrong.executions.load(Ordering::SeqCst), 1);
+}
+
+fn assert_uninstalled(temp: &Path) -> std::fs::Metadata {
+    let bin = temp.join("bin");
+    assert!(!bin.join("agentic-job").exists());
+    let meta = std::fs::metadata(bin.join("download")).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o111, 0);
+    meta
+}
+
+#[test]
+fn forgejo_dispatch_caps_downloads_on_disk() {
+    const CAP: u64 = 1024;
+    let source = dispatch_source();
+    let doc = dispatch(&source);
+    // Older curl can't enforce --max-filesize without Content-Length. Drop
+    // just that option to exercise the same fallback with newer curl, too.
+    let flag = "--max-filesize \"$max_bytes\" ";
+    assert_eq!(source.matches(flag).count(), JOBS.len());
+    let fallback = dispatch(&source.replace(flag, ""));
+    let body = "x".repeat(8 * CAP as usize);
+    for (installer, headers, bytes, status) in [
+        (&doc, format!("Content-Length: {}\r\n", body.len()), 0, 63),
+        (&fallback, String::new(), CAP, 23),
+    ] {
+        let (url, requests) = http_listener(Some(format!(
+            "HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\n{body}"
+        )));
+        let temp = tempfile::tempdir().unwrap();
+        let output = install(
+            installer,
+            "produce",
+            temp.path(),
+            &[
+                ("AGENTIC_JOB_URL", &url),
+                ("MAX_DOWNLOAD_KIB", "1"),
+                ("no_proxy", "127.0.0.1"),
+            ],
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "{output:?}");
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        assert_eq!(assert_uninstalled(temp.path()).len(), bytes, "{output:?}");
+        // The file-size limit refuses the partial file before the digest check.
+        let refused =
+            String::from_utf8_lossy(&output.stdout).contains(&format!("is over {CAP} bytes"));
+        assert_eq!(refused, bytes == CAP, "{output:?}");
+    }
+}
+
+#[test]
+fn forgejo_dispatch_backs_off_after_transient_failures() {
+    let body = "#!/bin/sh\nexit 0\n";
+    let (url, requests) = http_fixture(move |attempt, stream| {
+        let response = match attempt {
+            0 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n".to_owned(),
+            // Longer than the two-second backoff it replaces.
+            1 => "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3\r\nContent-Length: 0\r\n"
+                .to_owned(),
+            _ => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len()),
+        };
+        let _ = write!(stream, "{response}Connection: close\r\n\r\n{body}");
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let start = Instant::now();
+    let output = install(
+        &dispatch(&dispatch_source()),
+        "check",
+        temp.path(),
+        &[
+            ("AGENTIC_JOB_URL", &url),
+            ("AGENTIC_JOB_SHA256", &sha256_hex(body.as_bytes())),
+            ("no_proxy", "127.0.0.1"),
+        ],
+    );
+    assert_success("install after two 503s", &output);
+    assert_eq!(requests.load(Ordering::SeqCst), 3, "{output:?}");
+    assert!(start.elapsed() >= Duration::from_secs(4), "{output:?}");
+    assert_downloaded(temp.path());
+    // The deadline also interrupts a server-requested wait, without retrying.
+    let (url, requests) = http_fixture(|_, stream| {
+        let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    let short = temp.path().join("deadline");
+    std::fs::create_dir(&short).unwrap();
+    let start = Instant::now();
+    let output = install(
+        &dispatch(&dispatch_source()),
+        "publish",
+        &short,
+        &[
+            ("AGENTIC_JOB_URL", &url),
+            ("DOWNLOAD_DEADLINE", "2"),
+            ("no_proxy", "127.0.0.1"),
+        ],
+    );
+    assert!(
+        matches!(output.status.code(), Some(124 | 137)),
+        "{output:?}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(6), "{output:?}");
+    assert_eq!(requests.load(Ordering::SeqCst), 1, "{output:?}");
+    assert_uninstalled(&short);
+}
+
+#[test]
+fn forgejo_dispatch_honors_http_date_retry_after() {
+    let body = "#!/bin/sh\nexit 0\n";
+    let (url, requests) = http_fixture(move |attempt, stream| {
+        if attempt == 0 {
+            let date = Command::new("date")
+                .env("LC_ALL", "C")
+                .args(["-u", "-d", "+5 seconds", "+%a, %d %b %Y %H:%M:%S GMT"])
+                .output()
+                .unwrap();
+            assert_success("format Retry-After", &date);
+            let date = std::str::from_utf8(&date.stdout).unwrap().trim();
+            write!(stream, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: {date}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        } else {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let start = Instant::now();
+    let output = install(
+        &dispatch(&dispatch_source()),
+        "check",
+        temp.path(),
+        &[
+            ("AGENTIC_JOB_URL", &url),
+            ("AGENTIC_JOB_SHA256", &sha256_hex(body.as_bytes())),
+            ("no_proxy", "127.0.0.1"),
+        ],
+    );
+    assert_success("install after HTTP-date Retry-After", &output);
+    assert_eq!(requests.load(Ordering::SeqCst), 2, "{output:?}");
+    assert!(start.elapsed() >= Duration::from_secs(4), "{output:?}");
+    assert_downloaded(temp.path());
+}
+
+#[test]
+fn forgejo_dispatch_deadline_stops_a_stalled_retry() {
+    let (url, requests) = http_fixture(|attempt, stream| {
+        if attempt == 0 {
+            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nx");
+            // Without a total deadline this response outlives the test budget.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(6)))
+                .unwrap();
+            let _ = stream.read(&mut [0]);
+        }
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let start = Instant::now();
+    let output = install(
+        &dispatch(&dispatch_source()),
+        "publish",
+        temp.path(),
+        &[
+            ("AGENTIC_JOB_URL", &url),
+            ("DOWNLOAD_DEADLINE", "3"),
+            ("no_proxy", "127.0.0.1"),
+        ],
+    );
+    assert!(start.elapsed() < Duration::from_secs(6), "{output:?}");
+    assert!(
+        matches!(output.status.code(), Some(124 | 137)),
+        "{output:?}"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2, "{output:?}");
+    assert_uninstalled(temp.path());
+}
+
+#[test]
+fn forgejo_dispatch_discards_partial_download_before_retrying() {
+    let body = "#!/bin/sh\nexit 0\n";
+    let (url, requests) = http_fixture(move |attempt, stream| {
+        let len = if attempt == 0 {
+            body.len() + 2
+        } else {
+            body.len()
+        };
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+        )
+        .unwrap();
+        if attempt == 0 {
+            // Leave a tail a retry must truncate, but don't complete the response.
+            stream.write_all(b"x").unwrap();
+            // Keep the response incomplete until curl's deadline closes it.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        }
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let output = install(
+        &dispatch(&dispatch_source()),
+        "produce",
+        temp.path(),
+        &[
+            ("AGENTIC_JOB_URL", &url),
+            ("AGENTIC_JOB_SHA256", &sha256_hex(body.as_bytes())),
+            ("DOWNLOAD_TIMEOUT", "1"),
+            ("no_proxy", "127.0.0.1"),
+        ],
+    );
+    assert_success("install after timeout", &output);
+    assert_eq!(requests.load(Ordering::SeqCst), 2, "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("curl: (28)"));
+    assert_downloaded(temp.path());
+    let installed = temp.path().join("bin/agentic-job");
+    assert_eq!(std::fs::read(&installed).unwrap(), body.as_bytes());
+    assert_success(
+        "run installed fixture",
+        &Command::new(installed).output().unwrap(),
+    );
 }
 
 /// Writes bounds without a byte limit under TEMP, pinned by the runner's
@@ -709,16 +934,39 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
 /// A loopback HTTP server that counts its connections and answers each
 /// request with ANSWER, or closes it unanswered; its URL and count.
 fn listener(answer: Option<(&'static str, Arc<[u8]>)>) -> (String, Arc<AtomicUsize>) {
+    http_fixture(move |_, stream| {
+        if let Some((content_type, body)) = &answer {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .and_then(|()| stream.write_all(body));
+        }
+    })
+}
+
+/// A loopback HTTP server that counts its connections and answers each
+/// request with a raw response, or closes it unanswered; its URL and count.
+fn http_listener(answer: Option<String>) -> (String, Arc<AtomicUsize>) {
+    http_fixture(move |_, stream| {
+        if let Some(answer) = &answer {
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    })
+}
+
+/// Calls `respond` after reading the request, with a zero-based request index.
+fn http_fixture(
+    respond: impl Fn(usize, &mut TcpStream) + Send + 'static,
+) -> (String, Arc<AtomicUsize>) {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", socket.local_addr().unwrap());
     let count = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&count);
     std::thread::spawn(move || {
         for mut stream in socket.incoming().map_while(Result::ok) {
-            counted.fetch_add(1, Ordering::SeqCst);
-            let Some((content_type, body)) = &answer else {
-                continue;
-            };
+            let attempt = counted.fetch_add(1, Ordering::SeqCst);
             let timeout = Some(Duration::from_secs(5));
             stream.set_read_timeout(timeout).unwrap();
             stream.set_write_timeout(timeout).unwrap();
@@ -730,12 +978,7 @@ fn listener(answer: Option<(&'static str, Arc<[u8]>)>) -> (String, Arc<AtomicUsi
                     Ok(n) => request.extend_from_slice(&buf[..n]),
                 }
             }
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .and_then(|()| stream.write_all(body));
+            respond(attempt, &mut stream);
         }
     });
     (url, count)
@@ -2630,6 +2873,12 @@ create_pull_request = {{ max = 1 }}
     let doc = dispatch(&source);
     let release = &step(&doc, "produce", "install")["env"];
     let url = release["AGENTIC_JOB_URL"].as_str().unwrap();
+    let max_bytes = release["MAX_DOWNLOAD_KIB"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+        * 1024;
     // Fetch once on the host; the job containers only need loopback. Bind
     // each job's mirror separately so one job cannot account for another's fetch.
     let output = Command::new("curl")
@@ -2640,7 +2889,7 @@ create_pull_request = {{ max = 1 }}
             "--max-time",
             "120",
             "--max-filesize",
-            release["MAX_BYTES"].as_str().unwrap(),
+            &max_bytes.to_string(),
             "--",
             url,
         ])

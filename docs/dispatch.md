@@ -196,11 +196,11 @@ publish, use an [authorized integration](#forgejo-trial-publisher) instead.
 | Repository variable | Value |
 | --- | --- |
 | `TRIAL_SCRIPTED` | `true`; accepts only `implement` on the default branch. |
-| `TRIAL_RUNNER` | JSON labels for a trusted, isolated runner with the [trial job image prerequisites](#forgejo-trial-job-image). |
+| `TRIAL_RUNNER` | JSON labels for a trusted, isolated runner with the [trial job image prerequisites](#forgejo-trial-job-image), including coreutils. The stock download requires Linux x86-64. |
 | `TRIAL_FORGEJO_URL` | Forgejo instance URL for [anonymous clones](#forgejo-trial-bounds). |
 | `AGENT_BOUNDS` | Absolute path to the [runner-owned bounds file](#forgejo-trial-bounds), not writable by jobs. The runner may also [pin its digest](#bounds-the-runner-pins). |
 | `TRIAL_PUBLISH_AUDIENCE` | Optional: the audience of the bot's [authorized integration](#forgejo-trial-publisher). Unset, the trial ends at check. |
-| `TRIAL_PUBLISHER` | With `TRIAL_PUBLISH_AUDIENCE`: JSON labels for the [publisher's own runner](#forgejo-trial-publisher). |
+| `TRIAL_PUBLISHER` | With `TRIAL_PUBLISH_AUDIENCE`: JSON labels for the [publisher's own runner](#forgejo-trial-publisher), with the same image prerequisites. |
 
 Example bounds for a public HTTPS target (replace the host, repository,
 base and fork with your own):
@@ -260,7 +260,13 @@ the runner's configuration. Otherwise the job downloads the pinned
 `agentic-job` v0.6.19 for Linux x86-64 into a directory it creates under
 the runner's temporary directory. It refuses a download over 64 MiB, and
 one whose SHA-256 differs from the digest written in the workflow before
-making it executable, so a changed release or mirror never runs.
+making it executable, so a changed release or mirror never runs. The download
+ignores curl's startup config. Curl retries transient failures up to three
+times, truncating partial output before retrying and honoring `Retry-After`.
+The runner's file-size limit caps the download on disk even if curl cannot
+tell how large the response is. Each attempt gets up to 120 seconds, and
+all attempts and waits share a 240-second deadline within the five-minute
+job timeout.
 
 Every job needs a binary compatible with the bounds, including `publish`,
 which reads the policy and report from `check`. For example, if the bounds
@@ -268,14 +274,14 @@ use a [`[provenance]`](safe-outputs.md#provenance-footer) footer, all jobs
 need v0.6.19 or a compatible build. If your bounds need a feature newer
 than the pinned release, use a compatible image build in all jobs.
 
-Check that the pinned release accepts your bounds before the trial, with
-the same flags the workflow passes (replace the paths, repository and URL
-with your own). Each step runs only if the one before it succeeded, so a
-download that fails its digest check is never run:
+Run this bounds-compatibility check before the trial (replace the paths,
+repository and URL with your own). It does not test the runner's optional
+`--allow-sha256` bounds pin. Each step runs only if the one before it
+succeeded, so a download that fails its digest check is never run:
 
 ```sh
 mkdir agentic-job-check && cd agentic-job-check &&
-curl -fLO https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.19/agentic-job-x86_64-unknown-linux-musl &&
+curl -q -fLO https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.19/agentic-job-x86_64-unknown-linux-musl &&
 echo '65358e6c6a5dd12a9d741ee70b6d02956fabb352df191a08ffdbec515b3881a9  agentic-job-x86_64-unknown-linux-musl' | sha256sum --check &&
 chmod +x agentic-job-x86_64-unknown-linux-musl &&
 ./agentic-job-x86_64-unknown-linux-musl policy --allow /etc/agentic-job/bounds.toml --repo example/target --base main \
@@ -293,7 +299,9 @@ generic package registry, and keep the copy of the
 revision beside it, so both are reachable inside your network. Check each
 file's `sha256sum` against the release and the reviewed revision, then
 change only `AGENTIC_JOB_URL` in each job of the workflow you commit to the
-uploaded binary's URL; keep `AGENTIC_JOB_SHA256`. The URL is not a
+uploaded binary's URL; keep `AGENTIC_JOB_SHA256`. Because the download
+ignores `.curlrc`, a mirror with a private CA needs that CA in the job
+image's trust store, or `CURL_CA_BUNDLE` set by the runner. The URL is not a
 repository variable, so changing where the runner downloads from takes a
 reviewed change to the protected default branch.
 
