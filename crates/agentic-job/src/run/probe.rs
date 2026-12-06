@@ -30,7 +30,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::clone::utf8;
 use super::enter::Sandbox;
-use super::inference::Token;
+use super::inference::{RUNS_PATH, Token};
 use crate::sandbox::egress;
 use crate::sandbox::network::Direct;
 
@@ -75,8 +75,6 @@ const CONNECT_TIMEOUT_S: &str = "10";
 /// answer, up to the blank line: the proxy need not close the
 /// connection after a refused CONNECT.
 const PROXY_REQUEST_SCRIPT: &str = r#"exec 3<>"/dev/tcp/$1/$2" || exit; printf '%s' "$3" >&3; while IFS= read -r line <&3; do printf '%s\n' "$line"; [ "$line" = $'\r' ] && break; done"#;
-/// The broker's run API, where a run is registered.
-const RUNS_PATH: &str = "/v1/runs";
 const PRIVATE_FILE_MODE: &str = "600";
 const PRIVATE_DIR_MODE: &str = "700";
 

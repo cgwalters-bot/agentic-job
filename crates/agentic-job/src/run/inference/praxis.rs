@@ -7,11 +7,19 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use super::{
-    Answer, Attempt, Ended, HTTP_TIMEOUT, Identity, Method, NEVER, OIDC_TOKEN_VAR, OIDC_URL_VAR,
-    OidcRequest, RUN_TOKEN_VAR, Retry, Stopped, Token, base_url, bearer, http, send,
+    Answer, Attempt, Backend, Ended, HTTP_TIMEOUT, Identity, Method, NEVER, OIDC_TOKEN_VAR,
+    OIDC_URL_VAR, OidcRequest, Polled, RUN_TOKEN_VAR, Retry, Stopped, Token, base_url, bearer,
+    http, send,
 };
 
-const RUNS_PATH: &str = "/v1/runs";
+/// The broker's run API, where a run is registered.
+pub const RUNS_PATH: &str = "/v1/runs";
+/// What the broker takes as "use your own credential" on its Anthropic
+/// routes; it grants nothing without a run token beside it.
+pub const PLACEHOLDER_CREDENTIAL: &str = "praxis-substitute:anthropic";
+/// Where the broker reads the run token when `Authorization` holds the
+/// placeholder.
+pub const RUN_TOKEN_HEADER: &str = "x-run-token";
 const RUN_SELF_PATH: &str = "/v1/runs/self";
 const ANTHROPIC_PATH: &str = "/anthropic";
 const OPENAI_PATH: &str = "/v1";
@@ -106,13 +114,6 @@ impl Record {
             _ => String::from("(unnamed)"),
         }
     }
-}
-
-/// One poll of the run's usage.
-pub(super) enum Polled {
-    Record(Record),
-    Unavailable,
-    Refused,
 }
 
 pub(super) enum Registration<'a> {
@@ -247,10 +248,12 @@ impl Broker {
             &[(AUTHORIZATION, &bearer(token.expose()))],
         )
     }
+}
 
+impl Backend for Broker {
     /// Poll the run API once. An unavailable or unreadable record is not a
     /// count. A token refusal (HTTP 401) may clear on a later poll.
-    pub(super) fn usage(&self, token: &Token) -> Polled {
+    fn usage(&self, token: &Token) -> Polled {
         let Ok(answer) = self.own(Method::Get, token) else {
             return Polled::Unavailable;
         };
@@ -264,7 +267,11 @@ impl Broker {
             .map_or(Polled::Unavailable, Polled::Record)
     }
 
-    pub(super) fn end(&self, token: &Token, retry: Retry) -> Result<Ended> {
+    fn end_retry(&self) -> Retry {
+        END_RETRY
+    }
+
+    fn end(&self, token: &Token, retry: Retry) -> Result<Ended> {
         const LIVE: &str = "its token may still be live until the run expires";
         retry.run(NEVER, |_| {
             let answer = match self.own(Method::Delete, token) {
@@ -310,7 +317,9 @@ impl Broker {
             }
         })
     }
+}
 
+impl Broker {
     /// A token handed over by the registration job must still be active.
     fn registered_earlier(&self, token: &Token) -> Attempt<Record> {
         let at = format!("the inference proxy at {}", self.root);

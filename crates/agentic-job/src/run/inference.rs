@@ -2,7 +2,8 @@
 //! token, read the proxy's count of the run's model requests while the
 //! agent works, and end the run so the token admits nothing more.
 //!
-//! `github-oidc` and `plain` use the broker's run API through [`praxis`].
+//! `github-oidc` and `plain` use the broker's run API through [`praxis`],
+//! which [`Run`] polls and ends through the service-neutral [`Backend`].
 //! An earlier job can register (`agentic-job register`, [`super::register`])
 //! and pass on the run token alone, so the agent's job need not hold identity
 //! credentials. `token-file` has no run API: the
@@ -36,8 +37,31 @@ use crate::sandbox::network;
 use crate::session::budget::{CountLoss, RequestCount};
 
 // The public report and the local proxy retain the legacy usage format.
-use praxis::Polled;
 pub use praxis::{RECORD_SCHEMA, Record};
+// Praxis wire details that callers outside the run lifecycle still speak.
+pub use praxis::{PLACEHOLDER_CREDENTIAL, RUN_TOKEN_HEADER, RUNS_PATH};
+
+/// One poll of the run's usage.
+pub(super) enum Polled {
+    Record(Record),
+    Unavailable,
+    Refused,
+}
+
+/// The lifecycle of a run that a service off the runner owns, once it has
+/// admitted the run and issued its token: what [`Run`] asks of it without
+/// knowing which service it is. [`praxis::Broker`] is the one there is.
+trait Backend: Send + Sync {
+    /// The run's usage, polled once.
+    fn usage(&self, token: &Token) -> Polled;
+
+    /// How often, and how long apart, ending the run is tried before
+    /// hand-back.
+    fn end_retry(&self) -> Retry;
+
+    /// Ends the run, so its token admits nothing more.
+    fn end(&self, token: &Token, retry: Retry) -> Result<Ended>;
+}
 
 /// The variables GitHub gives a job with `id-token: write`: all the
 /// binary knows of GitHub.
@@ -690,7 +714,7 @@ pub fn check_worker_models(
     // the local front: it accepts the same run-token header as the broker.
     let claude_run = kind == Kind::Claude && endpoint.mode.has_run_api();
     let auth = bearer(if claude_run {
-        super::agent::PLACEHOLDER_CREDENTIAL
+        PLACEHOLDER_CREDENTIAL
     } else {
         token.expose()
     });
@@ -699,7 +723,7 @@ pub fn check_worker_models(
         headers.push(("anthropic-version", "2023-06-01"));
     }
     if claude_run {
-        headers.push((super::agent::RUN_TOKEN_HEADER, token.expose()));
+        headers.push((RUN_TOKEN_HEADER, token.expose()));
     }
     let answer = send(&http(), Method::Get, &url, &headers)
         .context("agent.subagents: cannot read the inference route's model catalog")?;
@@ -732,7 +756,7 @@ pub fn check_worker_models(
 
 /// A run the proxy knows, or a token it was given for one.
 pub struct Run {
-    broker: Option<praxis::Broker>,
+    backend: Option<Box<dyn Backend>>,
     token: Token,
     register: Register,
     /// What the proxy said of the run when it registered.
@@ -772,8 +796,8 @@ impl Run {
         timeout_s: u64,
         stopped: Stopped,
     ) -> Result<Self> {
-        let run = |token, registered, local, broker| Self {
-            broker,
+        let run = |token, registered, local, backend| Self {
+            backend,
             token,
             register: endpoint.mode.register(),
             registered,
@@ -835,7 +859,7 @@ impl Run {
         };
         let broker = praxis::Broker::new(&endpoint.url);
         let (token, record) = broker.register(registration, identity, retry, timeout_s, stopped)?;
-        Ok(run(token, record, None, Some(broker)))
+        Ok(run(token, record, None, Some(Box::new(broker))))
     }
 
     /// Under `inference.front`, serves the agent a proxy of this process's
@@ -1008,8 +1032,8 @@ impl Run {
             return Record::parse(local.record(RECORD_SCHEMA))
                 .map_or(Polled::Unavailable, Polled::Record);
         }
-        match &self.broker {
-            Some(broker) => broker.usage(&self.token),
+        match &self.backend {
+            Some(backend) => backend.usage(&self.token),
             None => Polled::Unavailable,
         }
     }
@@ -1082,7 +1106,12 @@ impl Run {
 
     /// Finalizes the run before handback, with the backend's end retry budget.
     pub fn finish(&self) -> Result<Ended> {
-        self.end(praxis::END_RETRY)
+        // Without a backend nothing is retried, as in `Self::end`.
+        self.end(
+            self.backend
+                .as_ref()
+                .map_or(Retry::default(), |b| b.end_retry()),
+        )
     }
 
     /// Ends the run, so its token admits nothing more, and returns the
@@ -1109,8 +1138,8 @@ impl Run {
             );
             return Ok(Ended::Ended(record));
         }
-        match &self.broker {
-            Some(broker) => broker.end(&self.token, retry),
+        match &self.backend {
+            Some(backend) => backend.end(&self.token, retry),
             None => Ok(Ended::NoRunApi),
         }
     }
@@ -1253,7 +1282,7 @@ mod tests {
 
     #[test]
     fn worker_catalog_uses_the_agents_route_authentication() {
-        use super::super::agent::{Kind, PLACEHOLDER_CREDENTIAL, RUN_TOKEN_HEADER};
+        use super::super::agent::Kind;
         for kind in [Kind::Claude, Kind::Opencode, Kind::Vibe] {
             for registration in [
                 "register = 'plain'",
@@ -1818,6 +1847,43 @@ mod tests {
         assert_eq!(tries.get(), 1);
         let err = got.unwrap_err().to_string();
         assert_eq!(err, "stopped; the last try said: not yet");
+    }
+
+    /// A run polls and ends whichever backend owns it, with that backend's
+    /// own end retry budget: nothing in `Run` assumes Praxis.
+    #[test]
+    fn runs_are_driven_through_their_backend() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        const ATTEMPTS: u32 = 3;
+        struct Fake(Arc<AtomicU32>);
+        impl Backend for Fake {
+            fn usage(&self, _: &Token) -> Polled {
+                Record::parse(serde_json::json!({"schema": RECORD_SCHEMA, "requests": 4}))
+                    .map_or(Polled::Unavailable, Polled::Record)
+            }
+            fn end_retry(&self) -> Retry {
+                Retry {
+                    attempts: ATTEMPTS,
+                    delay: Duration::ZERO,
+                }
+            }
+            fn end(&self, _: &Token, retry: Retry) -> Result<Ended> {
+                self.0.store(retry.attempts, Ordering::SeqCst);
+                Ok(Ended::Ended(None))
+            }
+        }
+        let ended_with = Arc::new(AtomicU32::new(0));
+        let run = Run {
+            backend: Some(Box::new(Fake(Arc::clone(&ended_with)))),
+            token: Token::new("test-run-token-not-secret").unwrap(),
+            register: Register::GithubOidc,
+            registered: None,
+            local: None,
+        };
+        assert_eq!(run.usage().and_then(|r| r.model_requests()), Some(4));
+        assert_eq!(run.finish().unwrap(), Ended::Ended(None));
+        assert_eq!(ended_with.load(Ordering::SeqCst), ATTEMPTS);
     }
 
     /// The waits double from the delay, up to the cap, with at most a

@@ -35,8 +35,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 
-use super::agent::{PLACEHOLDER_CREDENTIAL, RUN_TOKEN_HEADER};
-use super::inference::Token;
+use super::inference::{PLACEHOLDER_CREDENTIAL, RUN_TOKEN_HEADER, Token};
 use super::mcp;
 use crate::config::Provider;
 

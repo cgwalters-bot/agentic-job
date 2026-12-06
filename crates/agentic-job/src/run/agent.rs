@@ -61,7 +61,7 @@ use serde_json::{Map, Value, json};
 use super::api_key;
 use super::clone::{git_clone, utf8};
 use super::enter::Sandbox;
-use super::inference::{Endpoint, Token};
+use super::inference::{Endpoint, PLACEHOLDER_CREDENTIAL, RUN_TOKEN_HEADER, Token};
 use crate::config;
 
 /// In the sandbox user's home.
@@ -99,12 +99,6 @@ const SOURCE_OPENCODE_CONFIG: &str = "opencode.json";
 const SOURCE_OPENCODE_INSTRUCTIONS: &str = "AGENTS.md";
 const SOURCE_OPENCODE_PROFILE: &str = "opencode-runner.json";
 const SOURCE_VIBE_CONFIG: &str = "config.toml";
-/// What the proxy takes as "use your own credential" on its Anthropic
-/// routes; it grants nothing without a run token beside it.
-pub const PLACEHOLDER_CREDENTIAL: &str = "praxis-substitute:anthropic";
-/// Where the proxy reads the run token when `Authorization` holds the
-/// placeholder.
-pub const RUN_TOKEN_HEADER: &str = "x-run-token";
 /// The switches that would send inference to another provider's
 /// endpoint, which `ANTHROPIC_BASE_URL` does not govern; pinned empty.
 pub const PROVIDER_SWITCHES: &[&str] = &[
