@@ -82,6 +82,10 @@ on:
         description: Trusted caller opt-in for an exact-head draft review with one add_comment or noop; never forward a dispatch input
         type: boolean
         default: false
+      review-carry-policy:
+        description: Upload a separate copy of policy.json for a carried approval
+        type: boolean
+        default: false
       push-item:
         description: >-
           Positive pull request number in `repo` whose branch a branch run starts from and pushes one
@@ -384,6 +388,9 @@ on:
       policy-artifact-id:
         description: The upload holding policy.json, task.md, config.toml and run.json, for prepare and check
         value: ${{ jobs.policy.outputs.policy-artifact-id }}
+      carry-policy-artifact-id:
+        description: The separate policy.json upload for a carried approval
+        value: ${{ jobs.policy.outputs.carry-policy-artifact-id }}
       source-repository:
         description: This workflow's own repository, whose prepare, secure-host and run actions the agent job checks out
         value: ${{ jobs.policy.outputs.source-repository }}
@@ -517,6 +524,7 @@ jobs:
       external-run-id: ${{ steps.request.outputs.external-run-id }}
       continuation-context: ${{ steps.request.outputs.continuation-context }}
       policy-artifact-id: ${{ steps.policy.outputs.artifact-id }}
+      carry-policy-artifact-id: ${{ steps.carry-policy.outputs.artifact-id }}
       # Whether the run goes on: `true` unless an event was refused.
       admitted: ${{ steps.event.outputs.admitted || 'true' }}
       reason: ${{ steps.event.outputs.reason }}
@@ -1170,6 +1178,16 @@ jobs:
             .agentic-job/public-base.json
             .agentic-job/run.json
             .agentic-job/dispatch-review.json
+          retention-days: 30
+          if-no-files-found: error
+      # Losing the carry upload must not take away the fresh review's policy.
+      - id: carry-policy
+        if: ${{ inputs.review && inputs.review-carry-policy && steps.event.outputs.admitted == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}agentic-job-carry-policy-${{ github.run_attempt }}
+          path: .agentic-job/policy.json
           retention-days: 30
           if-no-files-found: error
 

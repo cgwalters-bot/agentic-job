@@ -3657,6 +3657,7 @@ fn wrapper_forwards_policy_settings_without_reinterpretation() {
     // A classifier needs a caller's checked submit gate; the generic
     // wrapper does not offer classifier admission on its own.
     assert!(wrapper["on"]["workflow_call"]["inputs"]["review-draft-classifier"].is_badvalue());
+    assert!(wrapper["on"]["workflow_call"]["inputs"]["review-carry-policy"].is_badvalue());
     let own = [
         "agent-runner",
         "github-reads",
@@ -3670,7 +3671,12 @@ fn wrapper_forwards_policy_settings_without_reinterpretation() {
             .unwrap()
             .keys()
             .map(|key| key.as_str().unwrap().to_owned())
-            .filter(|key| !matches!(key.as_str(), "external-receipt" | "review-draft-classifier"))
+            .filter(|key| {
+                !matches!(
+                    key.as_str(),
+                    "external-receipt" | "review-draft-classifier" | "review-carry-policy"
+                )
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(
@@ -5706,6 +5712,57 @@ noop = {{ max = 1 }}
             .unwrap()
             .contains("has-patch=false")
     );
+    let got = run_step(
+        "check.yml",
+        "Put the patch beside the ingested outputs",
+        check_root,
+        &[
+            ("JOB_DIR", path(&check_job)),
+            ("GH_AW_TMP", path(check_root)),
+            ("RUNNER_TEMP", path(check_root)),
+        ],
+    );
+    assert!(got.status.success(), "{got:?}");
+    // Model submit's artifact download with the actual staged files. None
+    // of these routes should reach the forge, even with a valid upload.
+    fs::create_dir(root.join("bin")).unwrap();
+    std::os::unix::fs::symlink(BIN, root.join("bin/agentic-job")).unwrap();
+    fs::create_dir(root.join("checked")).unwrap();
+    for file in ["policy.json", "agent_output.json"] {
+        fs::copy(check_root.join(file), root.join("checked").join(file)).unwrap();
+    }
+    for (check, agent, verdict) in [
+        ("failure", "0", "APPROVE"),
+        ("skipped", "0", "APPROVE"),
+        ("success", "1", "APPROVE"),
+        ("success", "0", ""),
+    ] {
+        fs::write(&output, "").unwrap();
+        let got = run_step(
+            "review.yml",
+            "Submit the checked verdict as the review",
+            root,
+            &[
+                ("RUNNER_TEMP", path(root)),
+                ("GITHUB_OUTPUT", path(&output)),
+                ("PULL", "12"),
+                ("GITHUB_REPOSITORY", repo),
+                ("HEAD_SHA", checked_head),
+                ("BASE", "main"),
+                ("REAL_REVIEWS", "true"),
+                ("REVIEW_DRAFT_CLASSIFIER", mode),
+                ("CHECK_RESULT", check),
+                ("AGENT_EXIT", agent),
+                ("VERDICT", verdict),
+                ("GH_TOKEN", "fixture"),
+                ("GITHUB_API_URL", "https://127.0.0.1:1"),
+                ("GITHUB_RUN_ID", "42"),
+            ],
+        );
+        assert!(got.status.success(), "{got:?}");
+        assert_eq!(fs::read_to_string(&output).unwrap(), "review-url=\n");
+    }
+
     let mut over = result.clone();
     over[0]["body"] = json!(format!("{body}x"));
     let got = validate(Some(over), &[]);
@@ -5741,50 +5798,6 @@ noop = {{ max = 1 }}
         &off,
     );
     assert!(got.status.success(), "{got:?}");
-
-    // Exercise the existing submit step with the documented wrapper
-    // bindings. A failed or skipped check, a failed agent, and a noop
-    // all stop before the forge request, even with a plausible file.
-    fs::create_dir(root.join("bin")).unwrap();
-    std::os::unix::fs::symlink(BIN, root.join("bin/agentic-job")).unwrap();
-    fs::create_dir(root.join("checked")).unwrap();
-    fs::copy(job.join("policy.json"), root.join("checked/policy.json")).unwrap();
-    fs::write(
-        root.join("checked/agent_output.json"),
-        json!({"items":[comment(&fields)],"errors":[]}).to_string(),
-    )
-    .unwrap();
-    for (check, agent, verdict) in [
-        ("failure", "0", "APPROVE"),
-        ("skipped", "0", "APPROVE"),
-        ("success", "1", "APPROVE"),
-        ("success", "0", ""),
-    ] {
-        fs::write(&output, "").unwrap();
-        let got = run_step(
-            "review.yml",
-            "Submit the checked verdict as the review",
-            root,
-            &[
-                ("RUNNER_TEMP", path(root)),
-                ("GITHUB_OUTPUT", path(&output)),
-                ("PULL", "12"),
-                ("GITHUB_REPOSITORY", repo),
-                ("HEAD_SHA", checked_head),
-                ("BASE", "main"),
-                ("REAL_REVIEWS", "true"),
-                ("REVIEW_DRAFT_CLASSIFIER", mode),
-                ("CHECK_RESULT", check),
-                ("AGENT_EXIT", agent),
-                ("VERDICT", verdict),
-                ("GH_TOKEN", "fixture"),
-                ("GITHUB_API_URL", "https://127.0.0.1:1"),
-                ("GITHUB_RUN_ID", "42"),
-            ],
-        );
-        assert!(got.status.success(), "{got:?}");
-        assert_eq!(fs::read_to_string(&output).unwrap(), "review-url=\n");
-    }
 }
 
 /// The collector is agentic-job's, and gh-aw's is not set up: a line it
@@ -6183,7 +6196,7 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         &[
             r"VERDICT: \$\{\{ needs.check.outputs.verdict \}\}",
             r#""\$RUNNER_TEMP/bin/agentic-job" review status"#,
-            r"REVIEW_URL: \$\{\{ needs.submit.outputs.review-url \}\}",
+            r"REVIEW_URL: \$\{\{ needs.submit-carry.outputs.review-url \|\| needs.submit.outputs.review-url \}\}",
             r"if: \$\{\{ !cancelled\(\) && needs.policy.outputs.review-head != '' && needs.policy.outputs.binary-artifact-id != '' && needs.agent.result != 'cancelled' && needs.record.result == 'skipped' \}\}",
             "runs-on: ubuntu-26.04",
             r"HEAD_SHA: \$\{\{ needs.policy.outputs.review-head \}\}",
@@ -6210,8 +6223,6 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         "review.yml",
         "record",
         &[
-            r"needs: \[policy, carry\]",
-            r"\$\{\{ !cancelled\(\) && github.event_name == 'pull_request_target' && startsWith\(vars.REVIEW_RECORD_ONLY, '\['\) &&\s+contains\(fromJSON\(vars.REVIEW_RECORD_ONLY \|\| '\[\]'\), github.event.pull_request.user.id\) &&\s+github.event.pull_request.head.repo.full_name != github.repository &&\s+needs.policy.outputs.admitted == 'true' && needs.policy.outputs.review-head != '' &&\s+needs.policy.outputs.binary-artifact-id != '' && needs.carry.outputs.from == '' \}\}",
             r"permissions:\n      pull-requests: read\n      statuses: write\n",
             r"RECORD: 'true'",
             r"HEAD_SHA: \$\{\{ needs.policy.outputs.review-head \}\}",
@@ -6220,14 +6231,6 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         &[
             r"concurrency:|id-token: write|needs\.register|agent\.yml|INFERENCE_|VERDICT:|CHECK_RESULT|REVIEW_URL|CARRIED_|pull_request\.head\.sha|secrets\.",
         ],
-    ),
-    (
-        "review.yml",
-        "register",
-        &[
-            r"needs.carry.outputs.from == '' &&\s+!\(github.event_name == 'pull_request_target' && startsWith\(vars.REVIEW_RECORD_ONLY, '\['\) &&\s+contains\(fromJSON\(vars.REVIEW_RECORD_ONLY \|\| '\[\]'\), github.event.pull_request.user.id\) &&\s+github.event.pull_request.head.repo.full_name != github.repository\) \}\}",
-        ],
-        &[],
     ),
     // A dispatch: its inputs reach only the policy call's validated
     // routing and the run's name; the pool picks agent and model from the
@@ -6290,9 +6293,8 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         &[
             r"HEAD_SHA: \$\{\{ needs.policy.outputs.review-head \}\}",
             "vars.AGENT_REAL_REVIEWS == 'true'",
-            r"binary-artifact-id != '' &&\s+\(\(needs.carry.outputs.from != '' && needs.policy.outputs.policy-artifact-id != ''\) \|\|\s+\(needs.check.result == 'success' && needs.check.outputs.artifact-id != ''",
-            r"artifact-ids: \$\{\{ needs.policy.outputs.policy-artifact-id \}\}\n\s+path: \$\{\{ runner.temp \}\}/carried-policy",
-            r#"accepted=\(--accepted "\$RUNNER_TEMP/checked/agent_output.json"\)\n.*accepted=\(--policy "\$RUNNER_TEMP/carried-policy/policy.json"\)\n\s+"\$RUNNER_TEMP/bin/agentic-job" review submit "\$\{accepted\[@\]\}""#,
+            r"binary-artifact-id != '' &&\s+needs.check.result == 'success' && needs.check.outputs.artifact-id != ''",
+            r#"review submit --accepted "\$RUNNER_TEMP/checked/agent_output.json""#,
             r"VERDICT: \$\{\{ needs.check.outputs.verdict \}\}",
             r"AGENT_EXIT: \$\{\{ needs.agent.outputs.exit \}\}",
             r"AGENT_JOB: \$\{\{ needs.agent.outputs.job \}\}",
@@ -6303,10 +6305,7 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
     (
         "review.yml",
         "apply",
-        &[
-            r"if: \$\{\{ !cancelled\(\) && needs.policy.result == 'success' && needs.carry.outputs.from == '' \}\}",
-            r"review-url: \$\{\{ needs.submit.outputs.review-url \}\}",
-        ],
+        &[r"review-url: \$\{\{ needs.submit.outputs.review-url \}\}"],
         &[],
     ),
     // The refusal of an event review updates the one bounded status
@@ -6944,7 +6943,7 @@ fn workflow_shapes() {
     );
 }
 
-/// review.yml's jobs and what each may write: comments in refusal, submit
+/// review.yml's jobs and what each may write: comments in refusal, submit-carry, submit
 /// and apply, the status in status, identity tokens in register and
 /// check's detector, never in the agent's job, whose only secrets are the
 /// register job's run token and its network step's key.
@@ -6958,11 +6957,12 @@ fn the_review_caller_keeps_token_separation() {
         .keys()
         .map(|name| name.as_str().unwrap())
         .collect();
-    let writes: [(&str, &[&str]); 11] = [
+    let writes: [(&str, &[&str]); 12] = [
         ("pool", &[]),
         ("policy", &[]),
         ("refusal", &["pull-requests"]),
         ("carry", &[]),
+        ("submit-carry", &["pull-requests"]),
         ("record", &["statuses"]),
         ("register", &["id-token"]),
         ("agent", &[]),
@@ -7005,12 +7005,15 @@ fn the_review_caller_keeps_token_separation() {
         ("status", &[BINARY][..]),
         ("carry", &[BINARY]),
         (
-            "submit",
+            "submit-carry",
             &[
+                "${{ needs.policy.outputs.carry-policy-artifact-id }}",
                 BINARY,
-                "${{ needs.check.outputs.artifact-id }}",
-                "${{ needs.policy.outputs.policy-artifact-id }}",
             ],
+        ),
+        (
+            "submit",
+            &[BINARY, "${{ needs.check.outputs.artifact-id }}"],
         ),
     ] {
         let found: Vec<&str> = ids
@@ -7686,6 +7689,182 @@ fn expression(value: &yaml_rust2::Yaml) -> &str {
     text.strip_prefix("${{ ")
         .and_then(|text| text.strip_suffix(" }}"))
         .unwrap_or_else(|| panic!("not one expression: {text:?}"))
+}
+
+#[test]
+fn unavailable_carry_policy_routes_to_fresh_review() {
+    use std::fs;
+
+    use yaml_rust2::YamlLoader;
+
+    let doc = &YamlLoader::load_from_str(&workflow("review.yml")).unwrap()[0];
+    let policy = definition("policy.yml");
+    let jobs = &doc["jobs"];
+    assert_eq!(
+        policy["on"]["workflow_call"]["inputs"]["review-carry-policy"]["default"].as_bool(),
+        Some(false)
+    );
+    assert!(!jobs["policy"]["with"]["review-carry-policy"].is_badvalue());
+    assert_eq!(
+        policy["on"]["workflow_call"]["outputs"]["carry-policy-artifact-id"]["value"].as_str(),
+        Some("${{ jobs.policy.outputs.carry-policy-artifact-id }}")
+    );
+    assert_eq!(
+        policy["jobs"]["policy"]["outputs"]["carry-policy-artifact-id"].as_str(),
+        Some("${{ steps.carry-policy.outputs.artifact-id }}")
+    );
+    let carry_upload = steps(&policy)
+        .into_iter()
+        .find(|step| step["id"].as_str() == Some("carry-policy"))
+        .unwrap();
+    assert_eq!(
+        carry_upload["with"]["path"].as_str(),
+        Some(".agentic-job/policy.json")
+    );
+    assert_eq!(carry_upload["continue-on-error"].as_bool(), Some(true));
+    let carry = &jobs["submit-carry"];
+    let step = |id| {
+        carry["steps"]
+            .as_vec()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"].as_str() == Some(id))
+            .unwrap()
+    };
+    let download = step("policy");
+    assert_eq!(download["continue-on-error"].as_bool(), Some(true));
+    let handoff = step("handoff");
+    let dir = tempfile::tempdir().unwrap();
+    let temp = dir.path();
+    let policy_dir = temp.join("carried-policy");
+    let output = temp.join("output");
+    fs::create_dir(&policy_dir).unwrap();
+
+    for (id, outcome, present, available) in [
+        ("", "skipped", false, false),
+        ("24", "failure", false, false),
+        ("24", "success", false, false),
+        ("24", "success", true, true),
+        ("24", "failure", true, false),
+    ] {
+        let case = (id, outcome, present);
+        assert_eq!(
+            evaluate(
+                expression(&download["if"]),
+                &[(
+                    "needs.policy.outputs.carry-policy-artifact-id",
+                    Expr::text(id)
+                )],
+            )
+            .truthy(),
+            !id.is_empty(),
+            "{case:?}"
+        );
+        if present {
+            fs::write(policy_dir.join("policy.json"), "{}").unwrap();
+        }
+        fs::write(&output, "").unwrap();
+        let got = run_step(
+            "review.yml",
+            handoff["name"].as_str().unwrap(),
+            temp,
+            &[
+                ("RUNNER_TEMP", path(temp)),
+                ("GITHUB_OUTPUT", path(&output)),
+                ("POLICY_OUTCOME", outcome),
+            ],
+        );
+        assert!(got.status.success(), "{case:?}: {got:?}");
+        let got = fs::read_to_string(&output).unwrap();
+        assert_eq!(
+            got,
+            if available { "" } else { "fallback=true\n" },
+            "{case:?}"
+        );
+        assert_eq!(
+            carry["outputs"]["fallback"].as_str(),
+            Some("${{ steps.handoff.outputs.fallback }}")
+        );
+        let fallback = Expr::text(if available { "" } else { "true" });
+        assert_eq!(
+            evaluate(
+                expression(&step("submit")["if"]),
+                &[("steps.handoff.outputs.fallback", fallback.clone())],
+            )
+            .truthy(),
+            available,
+            "{case:?}"
+        );
+
+        for record_only in [false, true] {
+            let context = [
+                ("needs.submit-carry.outputs.fallback", fallback.clone()),
+                ("needs.carry.outputs.from", Expr::text("previous-head")),
+                ("needs.policy.outputs.admitted", Expr::text("true")),
+                ("needs.policy.outputs.review-head", Expr::text("head")),
+                ("needs.policy.outputs.binary-artifact-id", Expr::text("23")),
+                ("needs.policy.outputs.policy-artifact-id", Expr::text("25")),
+                (
+                    "needs.policy.outputs.carry-policy-artifact-id",
+                    Expr::text(id),
+                ),
+                ("needs.policy.result", Expr::text("success")),
+                ("github.event_name", Expr::text("pull_request_target")),
+                ("github.repository", Expr::text("example-org/example")),
+                (
+                    "github.event.pull_request.head.repo.full_name",
+                    Expr::text("example-user/example"),
+                ),
+                ("listed", Expr::Bool(record_only)),
+            ];
+            for (name, should_run) in [
+                ("register", !available && !record_only),
+                ("record", !available && record_only),
+                ("apply", !available),
+            ] {
+                let job = &jobs[name];
+                assert!(
+                    job["needs"]
+                        .as_vec()
+                        .unwrap()
+                        .iter()
+                        .any(|n| n.as_str() == Some("submit-carry"))
+                );
+                let condition = expression(&job["if"])
+                    .replace("cancelled()", "false")
+                    .replace("startsWith(vars.REVIEW_RECORD_ONLY, '[')", "listed")
+                    .replace("contains(fromJSON(vars.REVIEW_RECORD_ONLY || '[]'), github.event.pull_request.user.id)", "listed");
+                assert_eq!(
+                    evaluate(&condition, &context).truthy(),
+                    should_run,
+                    "{name}: {case:?}, record-only={record_only}"
+                );
+            }
+            if !available && !record_only {
+                let ids = named_step(doc, "The policy call's upload IDs");
+                let env = |key: &str| evaluate(expression(&ids["env"][key]), &context).render();
+                // A missing carry upload must not leave register trying to
+                // download it. Check the actual guard and download binding.
+                assert_eq!(env("POLICY"), "25");
+                let got = run_step(
+                    "review.yml",
+                    ids["name"].as_str().unwrap(),
+                    temp,
+                    &[("BINARY", &env("BINARY")), ("POLICY", &env("POLICY"))],
+                );
+                assert!(got.status.success(), "{case:?}: {got:?}");
+                assert!(jobs["register"]["steps"].as_vec().unwrap().iter().any(|step| {
+                    step["with"]["artifact-ids"].as_str() == Some("${{ needs.policy.outputs.binary-artifact-id }},${{ needs.policy.outputs.policy-artifact-id }}")
+                }));
+            }
+            let status = named_step(doc, "Report the verdict as the status `review`");
+            assert_eq!(
+                evaluate(expression(&status["env"]["CARRIED_FROM"]), &context).render(),
+                if available { "previous-head" } else { "" },
+                "{case:?}"
+            );
+        }
+    }
 }
 
 /// Runs git in `dir`, without the user's or the system's configuration.

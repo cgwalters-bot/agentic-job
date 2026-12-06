@@ -174,6 +174,14 @@ that the change still holds on the moved base, and the previous head's
 `review` status, which someone with write access could set; `ci` still runs. `/review`
 always runs a full review.
 
+For pushes that can carry a real review, `review.yml` opts in to the separate
+policy upload (`policy.yml`'s `review-carry-policy`, off by default). The carried
+approval reads its footer from that upload. If it is unavailable, the head
+takes the usual fresh-review route with the original policy artifact (or waits
+for a dispatch in record-only mode). An attempted submission is not retried as
+a fresh review, since the forge may have posted it even if the request returned
+an error.
+
 ### Review history
 
 The reviewer gets earlier verdicts and comments from people with write

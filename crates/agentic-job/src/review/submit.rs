@@ -1029,30 +1029,123 @@ mod tests {
     }
 
     #[test]
-    fn submit_cli_uses_the_checked_or_carried_policy() {
+    fn submit_cli_uses_the_staged_checked_or_carried_policy() {
+        use std::fs;
+
+        use crate::policy::{Bounds, Compile, Kind, Request, tests::BOUNDS};
+        use crate::review::Exit;
         use clap::Parser;
 
         let dir = tempfile::tempdir().unwrap();
-        let checked_dir = dir.path().join("checked");
-        std::fs::create_dir(&checked_dir).unwrap();
+        let root = dir.path();
+        let checked_dir = root.join("checked");
+        let job = root.join("job");
+        let raw = job.join("safe-outputs");
+        fs::create_dir(&checked_dir).unwrap();
+        fs::create_dir_all(&raw).unwrap();
         let accepted = checked_dir.join("agent_output.json");
-        let carried_policy = dir.path().join("carried-policy.json");
-        let step_output = dir.path().join("step-output");
-        let mut output = classified("APPROVE");
-        output["provenance_footer"] = json!("Do not take a footer from the output");
-        std::fs::write(&accepted, output.to_string()).unwrap();
+        let carried_policy = root.join("carried-policy.json");
+        let step_output = root.join("step-output");
+        let input_policy = job.join("policy.json");
+        let footer = format!("> Checked policy: {} [run]({{run_url}})", "界".repeat(450));
+        let bounds: Bounds = toml::from_str(&format!(
+            "native_handlers = [\"add_comment\"]\n{}\n[provenance]\nfooter = {footer:?}\n",
+            BOUNDS.replace("example-org/*", "owner/repo")
+        ))
+        .unwrap();
+        let mut policy = bounds
+            .compile(&Request {
+                repo: "owner/repo",
+                clone_url: "https://github.com/owner/repo",
+                base: "main",
+                kind: Kind::Analysis,
+                outputs: "add_comment",
+                max_outputs: "1",
+                job_token: false,
+                pull_request: None,
+                pull_author: None,
+                output_repo: None,
+                item_repo: None,
+                private: false,
+            })
+            .unwrap();
+        fs::write(&input_policy, serde_json::to_vec(&policy).unwrap()).unwrap();
+        let checked_trailer = format!(
+            "\n\n{}\n\n<!-- agentic-job-review-job: {MAX_AGENT_JOB} -->\n\n{MARKER}",
+            footer.replace("{run_url}", RUN)
+        );
         for (path, label) in [
-            (checked_dir.join("policy.json"), "Checked policy"),
             (carried_policy.clone(), "Carried policy"),
-            (dir.path().join("policy.json"), "Wrong policy"),
+            (root.join("policy.json"), "Wrong policy"),
         ] {
-            let mut policy = crate::policy::tests::policy();
             policy.provenance_footer = Some(format!("> {label}: [run]({{run_url}})"));
-            std::fs::write(path, serde_json::to_vec(&policy).unwrap()).unwrap();
+            fs::write(path, serde_json::to_vec(&policy).unwrap()).unwrap();
         }
+        let result = classified("APPROVE");
+        let text = result["items"][0]["body"].as_str().unwrap();
+        let text = format!(
+            "{text}{}",
+            "x".repeat(classifier::MAX_BODY_BYTES - checked_trailer.len() - text.len())
+        );
+        fs::write(
+            raw.join(crate::check::OUTPUTS_FILE),
+            format!("{}\n", json!({"type":"add_comment", "body":text})),
+        )
+        .unwrap();
+        let collected = crate::collect::collect_dir(&raw, &policy).unwrap();
+        assert!(collected.errors.is_empty(), "{:?}", collected.errors);
+        fs::write(&accepted, serde_json::to_vec(&collected).unwrap()).unwrap();
+        let report = checked_dir.join("report.json");
+        assert_eq!(
+            crate::check::run(&crate::check::Args {
+                policy: input_policy,
+                outputs: raw,
+                collected: accepted.clone(),
+                report: Some(report),
+                stage: Some(checked_dir.clone()),
+                comment_repo: Some("owner/repo".into()),
+                comment_target: Some(12),
+                run_id: Some("77".into()),
+                review_head: None,
+                continuation_context: None,
+                run_attempt: None,
+                base_secret_evidence: None,
+                run_summary: None,
+                stopped: false,
+            })
+            .unwrap(),
+            Exit::Success
+        );
+
+        // Run check's actual upload assembly: it replaces the collector's
+        // file with the report's accepted items and puts their policy beside it.
+        fs::remove_file(&accepted).unwrap();
+        let workflow =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/check.yml");
+        let yaml =
+            yaml_rust2::YamlLoader::load_from_str(&fs::read_to_string(workflow).unwrap()).unwrap();
+        let stage = yaml[0]["jobs"]["check"]["steps"]
+            .as_vec()
+            .unwrap()
+            .iter()
+            .find(|step| step["name"].as_str() == Some("Put the patch beside the ingested outputs"))
+            .unwrap()["run"]
+            .as_str()
+            .unwrap();
+        let got = std::process::Command::new("bash")
+            .args(["-eo", "pipefail", "-c", stage])
+            .envs([
+                ("JOB_DIR", job.as_path()),
+                ("GH_AW_TMP", &checked_dir),
+                ("RUNNER_TEMP", root),
+            ])
+            .output()
+            .unwrap();
+        assert!(got.status.success(), "{got:?}");
 
         let before = "b".repeat(40);
         let carried = [("CARRIED_FROM", before.as_str()), ("CARRIED_WHY", "rebase")];
+        let classified = [CLASSIFIER.as_slice(), &[("AGENT_JOB", MAX_AGENT_JOB)]].concat();
         let submit = |flag, path: &Path, changes: &[(&str, &str)], fixture: &Fake| {
             let cli = crate::cli::Cli::try_parse_from([
                 "agentic-job",
@@ -1073,11 +1166,23 @@ mod tests {
                 Some(fixture),
             )
         };
-        for (flag, path, changes, label) in [
-            ("--accepted", &accepted, &CLASSIFIER[..], "Checked policy"),
-            ("--policy", &carried_policy, &carried[..], "Carried policy"),
+        let expected = format!("{text}{checked_trailer}");
+        assert_eq!(expected.len(), classifier::MAX_BODY_BYTES);
+        for (flag, path, changes, footer) in [
+            (
+                "--accepted",
+                &accepted,
+                classified.as_slice(),
+                expected.as_str(),
+            ),
+            (
+                "--policy",
+                &carried_policy,
+                &carried[..],
+                &format!("\n\n> Carried policy: [run]({RUN})\n\n"),
+            ),
         ] {
-            std::fs::write(&step_output, "").unwrap();
+            fs::write(&step_output, "").unwrap();
             let fixture = Fake::default();
             submit(flag, path, changes, &fixture).unwrap();
             let posted = reviews(&fixture);
@@ -1085,59 +1190,20 @@ mod tests {
                 panic!("expected one review: {posted:?}")
             };
             assert_eq!(review["event"], "APPROVE");
+            assert_eq!(review["commit_id"], HEAD);
             let body = review["body"].as_str().unwrap();
-            assert!(
-                body.contains(&format!("\n\n> {label}: [run]({RUN})\n\n")),
-                "{body}"
-            );
-            assert!(!body.contains("Do not take a footer from the output"));
+            if flag == "--accepted" {
+                assert_eq!(body, footer);
+            } else {
+                assert!(body.contains(footer), "{body}");
+            }
             assert!(!body.contains("Wrong policy"));
             assert_eq!(
-                std::fs::read_to_string(&step_output).unwrap(),
+                fs::read_to_string(&step_output).unwrap(),
                 format!("review-url={REVIEW_URL}\n")
             );
         }
-        let checked_policy = checked_dir.join("policy.json");
-        let mut policy = crate::policy::tests::policy();
-        let footer = format!("> {} [run]({{run_url}})", "界".repeat(450));
-        policy.provenance_footer = Some(footer.clone());
-        std::fs::write(&checked_policy, serde_json::to_vec(&policy).unwrap()).unwrap();
-        // Measure from a short review, then hand off bodies at and over the
-        // cap. Use the widest job ID so submit consumes the entire reserve.
-        let changes = [
-            CLASSIFIER.as_slice(),
-            &[("AGENT_JOB", "18446744073709551615")],
-        ]
-        .concat();
-        let fixture = Fake::default();
-        submit("--accepted", &accepted, &changes, &fixture).unwrap();
-        let text = output["items"][0]["body"].as_str().unwrap().to_owned();
-        let trailer = reviews(&fixture)[0]["body"].as_str().unwrap().len() - text.len();
-        for extra in [0, 1] {
-            output["items"][0]["body"] = json!(format!(
-                "{text}{}",
-                "x".repeat(classifier::MAX_BODY_BYTES - trailer - text.len() + extra)
-            ));
-            std::fs::write(&accepted, output.to_string()).unwrap();
-            let fixture = Fake::default();
-            let result = submit("--accepted", &accepted, &changes, &fixture);
-            if extra == 0 {
-                result.unwrap();
-                let posted = reviews(&fixture);
-                assert_eq!(
-                    posted[0]["body"].as_str().unwrap().len(),
-                    classifier::MAX_BODY_BYTES
-                );
-            } else {
-                let err = result.unwrap_err();
-                assert!(
-                    err.to_string().contains("comment must be at most"),
-                    "{err:#}"
-                );
-                assert!(reviews(&fixture).is_empty());
-            }
-        }
-        std::fs::remove_file(checked_policy).unwrap();
+        fs::remove_file(checked_dir.join("policy.json")).unwrap();
         let fixture = Fake::default();
         let err = submit("--accepted", &accepted, &CLASSIFIER, &fixture).unwrap_err();
         assert!(format!("{err:#}").contains("policy.json"));
