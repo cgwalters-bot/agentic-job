@@ -8,8 +8,8 @@ use std::fmt::Write;
 use std::path::Path;
 
 use super::handback::{
-    AGENT_OUTCOME, AGENT_OUTPUTS, MAX_LINES, MAX_OUTCOME_BYTES, MAX_OUTPUTS_BYTES,
-    OUTCOME_CHECKPOINT,
+    AGENT_OUTCOME, AGENT_OUTPUTS, AGENT_SECURITY_STOP, MAX_LINES, MAX_OUTCOME_BYTES,
+    MAX_OUTPUTS_BYTES, OUTCOME_CHECKPOINT,
 };
 use crate::check::checkpoint::{FENCE, REASONS};
 use crate::collect;
@@ -596,6 +596,17 @@ pub fn guide(
              continued, never as done, whatever else you write."
         );
     }
+    let _ = writeln!(
+        text,
+        "- If you stop on something that must not be public, such as a suspected \
+         vulnerability, create the file `{}` (its content does not matter) as soon as you \
+         suspect it, describe it in no message or command, and end your turn: then nothing of \
+         this run is uploaded once your session ends (no change, requests, transcript or \
+         summary), and the run's own words in its log say only that it needs the operator. It \
+         does not take back what was already published, nor what the log shows of your session \
+         as it runs, until it ends.",
+        home.join(AGENT_SECURITY_STOP).display()
+    );
     // Runs lost all their work to a fake key in a test fixture, found by
     // the final gate only after their sessions had ended (#720); now only
     // a private key is refused, and other shapes are warnings (#918). The

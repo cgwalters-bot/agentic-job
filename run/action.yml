@@ -322,6 +322,9 @@ runs:
             echo "Recovery files remain private on the runner at out/refused-handback; ephemeral runner removal deletes them." >> "$GITHUB_STEP_SUMMARY"
           echo "secret-at=$at" >> "$GITHUB_OUTPUT"
         fi
+        # Its existence, never its content, says so: fixed words.
+        [ ! -e "$JOB_DIR/out/security-sensitive" ] ||
+          echo "Nothing of this run was uploaded: the agent marked it security-sensitive, or whether it did could not be checked; it needs the operator." >> "$GITHUB_STEP_SUMMARY"
     # Re-check visibility before uploading: a repository can become private
     # while the agent works. This credential stays with the runner user,
     # and in a session with whoever attaches: the caller must grant reads only

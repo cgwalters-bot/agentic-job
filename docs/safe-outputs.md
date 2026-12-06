@@ -70,6 +70,33 @@ trailers = ["Generated-by: https://example.org/attribution"]
 drop-trailers = ["Generated-by", "Assisted-by"]
 ```
 
+### Security-sensitive stop
+
+An agent that stops on something that must not be public, such as a suspected
+vulnerability, creates `~/out/security-sensitive`. Anything at that path
+counts, whatever it holds; the outcome report plays no part. Once the session
+has ended, and before staging anything, `run` refuses the whole run. It
+uploads no change, requests, transcript, summary or condensed log, so check
+and apply get nothing. The job log gets fixed words, and `--out` gets a
+`security-sensitive` file holding the same words, which the run action reports
+in the step summary and which makes a retry into that `--out` refused. Where
+`run` cannot look, as where `~/out` cannot be searched or is a link that does
+not resolve, it refuses the run the same way, with its own fixed words, since
+the file may be there unseen; where the run requires a
+hand-back, the session first reminds the agent to make it searchable. Only a
+lookup that sees no file there marks nothing.
+
+This is a stop of artifacts after the session, not of its live output. Until
+the session is torn down, the job log shows its commands and messages as they
+run ([RC-029](../specs/run-contract-spec.md#34-the-callers-own-agent-job)),
+including any after the marker was created. What the session wrote under
+`--out`'s `work` directory as it ran, such as the raw harness trace and the
+condensed log, stays there on the runner, unredacted and never uploaded; an
+ephemeral runner's removal deletes it. Anything the agent published earlier,
+through a tool or another run, stays public. The marker does not make a public
+runner, repository or log private, and it sends nothing to a private
+destination.
+
 ## Without an agent
 
 Pass `proposals-artifact` to skip the agent but keep check and apply. Supply

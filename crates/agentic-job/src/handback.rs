@@ -384,6 +384,31 @@ fn validate(home: &Path, run: &RunFile) -> Result<Report> {
         what,
         fix: outcome_fix.to_owned(),
     };
+    // As the run decides it: marked or unchecked, nothing else of the
+    // hand-back is used, and unchecked, nothing else of it could be read.
+    match capture::security_mark(&Unconfined, home) {
+        capture::SecurityMark::Set => {
+            report.notes.push(format!(
+                "~/{} is there: the run will publish nothing of this session, and use none of \
+                 your requests or change",
+                capture::AGENT_SECURITY_STOP
+            ));
+            return Ok(report);
+        }
+        capture::SecurityMark::Unchecked => {
+            report.problems.push(Problem {
+                at: home.join("out").display().to_string(),
+                what: format!(
+                    "it cannot be searched: the run publishes nothing of this session, as if \
+                     ~/{} were there",
+                    capture::AGENT_SECURITY_STOP
+                ),
+                fix: "make your home and ~/out searchable again".to_owned(),
+            });
+            return Ok(report);
+        }
+        capture::SecurityMark::Unset => {}
+    }
     // `collect` takes an unreadable report for none; the pull request is
     // then made from no summary, as partial work.
     match crate::files::read_regular(&outcome, MAX_OUTCOME_BYTES as u64) {
@@ -1325,6 +1350,46 @@ mod tests {
             std::fs::write(dir.path().join(AGENT_OUTPUTS), request.to_string()).unwrap();
             let report = validate(dir.path(), &run).unwrap();
             assert!(report.problems.is_empty(), "{:?}", report.problems);
+        }
+    }
+
+    /// A marked hand-back passes with a note however the rest stands: the
+    /// run uses none of it. An out directory that may not be searched is
+    /// the one problem, said as marking the run, as the run takes it. An
+    /// outcome too large to read marks nothing.
+    #[test]
+    fn a_security_sensitive_handback_is_noted_not_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, run) = home(pull_requests());
+        let out = dir.path().join("out");
+        let stop = dir.path().join(capture::AGENT_SECURITY_STOP);
+        std::fs::write(dir.path().join(AGENT_OUTPUTS), "not a request\n").unwrap();
+        let oversize = " ".repeat(MAX_OUTCOME_BYTES + 1);
+        for (outcome, stopped, searchable, passes, marked) in [
+            (r#"{"summary": "Done."}"#, true, true, true, true),
+            (r#"{"summary": "Done."}"#, true, false, false, true),
+            (r#"{"summary": "Done."}"#, false, true, false, false),
+            (oversize.as_str(), false, true, false, false),
+        ] {
+            std::fs::write(dir.path().join(AGENT_OUTCOME), outcome).unwrap();
+            if stopped {
+                std::fs::write(&stop, "").unwrap();
+            } else {
+                let _ = std::fs::remove_file(&stop);
+            }
+            let mode = if searchable { 0o755 } else { 0o600 };
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode)).unwrap();
+            let report = validate(dir.path(), &run);
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let report = report.unwrap();
+            assert_eq!(report.problems.is_empty(), passes, "{:?}", report.problems);
+            let said = report
+                .notes
+                .iter()
+                .chain(report.problems.iter().map(|problem| &problem.what))
+                .filter(|said| said.contains("nothing of this session"))
+                .count();
+            assert_eq!(said, usize::from(marked), "{report:?}");
         }
     }
 

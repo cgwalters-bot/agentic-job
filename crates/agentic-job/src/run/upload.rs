@@ -20,6 +20,16 @@
 //! - **the redaction did something** in a run of the fake agent, whose
 //!   session prints a credential-shaped string so that this can be asked.
 //!
+//! A run whose agent left `~/out/security-sensitive`, or where whether it
+//! did could not be checked, is refused before any of this, once the
+//! session has ended, with nothing of it collected for upload: no
+//! transcript, summary, hand-back or private retention, and fixed words in
+//! the log ([`refuse_security_sensitive`]). It is a stop of artifacts
+//! only: the job's log showed the session's messages live until it was
+//! torn down, and what it wrote under `OUT/work` as it ran (the raw
+//! harness trace, the condensed log) stays there, on the runner. Nor does
+//! it make the runner's mode private.
+//!
 //! A run that does not pass leaves nothing where uploads are taken from:
 //! `OUT/run`, `OUT/transcript.tar.zst` and `OUT/safe-outputs` exist only
 //! for a run whose results may be public. Whether the target is public
@@ -51,6 +61,16 @@ pub const SAFE_OUTPUTS_DIR: &str = "safe-outputs";
 /// look at in a run that handed back nothing (#720).
 pub const SECRET_AT_FILE: &str = "secret-at";
 pub const REFUSED_DIR: &str = "refused-handback";
+/// Under `--out`, beside those and never uploaded with them: the mark of
+/// a run its agent marked security-sensitive, or where whether it did
+/// could not be checked, holding [`SECURITY_SENSITIVE`] or
+/// [`UNCHECKED_STOP`] and nothing of the run's.
+pub const SECURITY_SENSITIVE_FILE: &str = "security-sensitive";
+/// All that is said of such a run, in its log and its mark: fixed words.
+pub const SECURITY_SENSITIVE: &str =
+    "the agent marked this run security-sensitive: nothing of it is published; needs operator";
+pub const UNCHECKED_STOP: &str = "whether the agent marked this run security-sensitive could not \
+                                  be checked: nothing of it is published; needs operator";
 /// Under `OUT/work`: where those are put together.
 const STAGING_DIR: &str = "staging";
 const TRANSCRIPT_DIR: &str = "transcript";
@@ -111,6 +131,21 @@ pub fn record_secret_at(out: &Path, err: &anyhow::Error) -> Result<()> {
     Ok(())
 }
 
+/// The refusal of a run its agent marked security-sensitive, or where
+/// whether it did could not be checked, said in fixed WORDS
+/// ([`SECURITY_SENSITIVE`] or [`UNCHECKED_STOP`]). Taken before anything of the run is
+/// collected, so that nothing of it can reach OUT's upload paths, or check
+/// and apply after them. Marks OUT with [`SECURITY_SENSITIVE_FILE`] for
+/// the workflow's summary; a mark that cannot be written is a warning,
+/// never a reason to publish.
+pub fn refuse_security_sensitive(out: &Path, words: &'static str) -> anyhow::Error {
+    let path = out.join(SECURITY_SENSITIVE_FILE);
+    if std::fs::write(&path, format!("{words}\n")).is_err() {
+        eprintln!("warning: could not mark --out security-sensitive");
+    }
+    anyhow::anyhow!(words)
+}
+
 /// The places under OUT that a workflow uploads from.
 fn published(out: &Path) -> [PathBuf; 3] {
     [RUN_DIR, TRANSCRIPT_FILE, SAFE_OUTPUTS_DIR].map(|name| out.join(name))
@@ -120,10 +155,11 @@ fn published(out: &Path) -> [PathBuf; 3] {
 /// uploaded from there must be this run's and have passed this run's
 /// gate.
 pub fn refuse_earlier_results(out: &Path) -> Result<()> {
-    for path in published(out)
-        .into_iter()
-        .chain([out.join(SECRET_AT_FILE), out.join(REFUSED_DIR)])
-    {
+    for path in published(out).into_iter().chain([
+        out.join(SECRET_AT_FILE),
+        out.join(REFUSED_DIR),
+        out.join(SECURITY_SENSITIVE_FILE),
+    ]) {
         ensure!(
             std::fs::symlink_metadata(&path).is_err(),
             "{} exists: --out must not hold the results of an earlier run",
@@ -991,6 +1027,30 @@ mod tests {
                 assert!(out.staging.safe_outputs().join("outputs.jsonl").is_file());
                 assert!(out.out().join(SECRET_AT_FILE).is_file());
             }
+        }
+    }
+
+    /// The refusal is the same whether its mark is written or not: a mark
+    /// that cannot be written, here where a directory is in its place,
+    /// publishes nothing either. Either way a retry into OUT is refused.
+    #[test]
+    fn a_security_sensitive_refusal_does_not_need_its_mark() {
+        for blocked in [false, true] {
+            let out = Out::new();
+            let mark = out.out().join(SECURITY_SENSITIVE_FILE);
+            if blocked {
+                std::fs::create_dir(&mark).unwrap();
+            }
+            let err = refuse_security_sensitive(out.out(), SECURITY_SENSITIVE);
+            assert_eq!(err.to_string(), SECURITY_SENSITIVE);
+            if !blocked {
+                assert_eq!(
+                    std::fs::read_to_string(&mark).unwrap(),
+                    format!("{SECURITY_SENSITIVE}\n")
+                );
+            }
+            assert!(published(out.out()).iter().all(|path| !path.exists()));
+            assert!(refuse_earlier_results(out.out()).is_err(), "{blocked}");
         }
     }
 

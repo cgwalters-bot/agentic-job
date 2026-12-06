@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use agentic_job::policy::{Kind, Policy, SafeOutputs};
 use agentic_job::run::mcp::TOKEN_VAR as MCP_TOKEN_VAR;
+use agentic_job::run::upload;
 use agentic_job::session::bridge;
 use serde_json::{Value, json};
 use support::{Fault, Proxy};
@@ -4105,6 +4106,93 @@ fn a_run_that_fails_the_gate_leaves_nothing_to_upload() {
         assert!(!got.all().contains(&canary_text()), "{case}: {}", got.all());
         let left = processes_in(&job.path(HOME_DIR));
         assert!(left.is_empty(), "{case}: {left:?}");
+    }
+}
+
+/// An agent that leaves `~/out/security-sensitive` gets nothing of its run
+/// published, its change, requests, transcript and summary, and nothing it
+/// handed back said in the log: only fixed words, and a mark beside the
+/// upload paths that a retry into the same `--out` is refused for. Without
+/// the file a run publishes as ever, whatever its outcome says. An out
+/// directory the run may not search may hold the file unseen: refused
+/// alike, in its own fixed words.
+#[test]
+fn a_security_sensitive_run_publishes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    const SYNTHETIC: &str = "SYNTHETIC-HANDBACK-3f9a2c";
+    for (case, plant, words) in [
+        (
+            "marked",
+            "touch {home}/out/security-sensitive",
+            Some(upload::SECURITY_SENSITIVE),
+        ),
+        ("unmarked", "true", None),
+        (
+            "unsearchable",
+            "touch {home}/out/security-sensitive; chmod 600 {home}/out",
+            Some(upload::UNCHECKED_STOP),
+        ),
+    ] {
+        let proxy = Proxy::start();
+        proxy.admit_unproven();
+        let job = Job::new(case);
+        job.own_repository();
+        job.allow(pull_requests());
+        // Not a mark: only the file is.
+        let outcome = json!({"summary": SYNTHETIC, "tests": [], "stopped_early": SYNTHETIC,
+            "security_sensitive": true});
+        let request = json!({"type": "create_pull_request", "title": "A change",
+            "body": SYNTHETIC});
+        let steps = json!([
+            canary(),
+            // The log shows the session's commands as it runs (RC-029),
+            // and only the path of what it writes.
+            {"write": {"title": "Write", "path": "{cwd}/FAKE.md",
+                "content": format!("{SYNTHETIC}\n")}},
+            {"write": {"title": "Write", "path": "{home}/out/safe-outputs.jsonl",
+                "content": request.to_string()}},
+            {"write": {"title": "Write", "path": "{home}/out/outcome.json",
+                "content": outcome.to_string()}},
+            {"execute": {"title": "Bash", "command": plant}},
+            {"say": "Done."},
+        ]);
+        job.script(&steps);
+        let config = own_config(&plain(&proxy));
+        let got = job.own_run(&config);
+        // For the retry, and for the job's removal.
+        let _ = std::fs::set_permissions(
+            job.path(HOME_DIR).join("out"),
+            std::fs::Permissions::from_mode(0o755),
+        );
+        let marked = job.path("out").join(upload::SECURITY_SENSITIVE_FILE);
+        let Some(words) = words else {
+            assert_eq!(got.code, Some(EXIT_SUCCESS), "{case}: {}", got.all());
+            assert!(job.path(PATCH).exists(), "{case}");
+            assert!(!marked.exists(), "{case}");
+            continue;
+        };
+        assert_eq!(got.code, Some(EXIT_ERROR), "{case}: {}", got.all());
+        assert!(got.stderr.contains(words), "{case}: {}", got.all());
+        assert!(!got.all().contains(SYNTHETIC), "{case}: {}", got.all());
+        assert!(job.nothing_published(), "{case}");
+        for left in [upload::SECRET_AT_FILE, upload::REFUSED_DIR] {
+            assert!(!job.path("out").join(left).exists(), "{case}: {left}");
+        }
+        assert_eq!(
+            job.text(&format!("out/{}", upload::SECURITY_SENSITIVE_FILE)),
+            format!("{words}\n")
+        );
+        assert!(processes_in(&job.path(HOME_DIR)).is_empty(), "{case}");
+        let retried = job.own_run(&config);
+        assert_eq!(retried.code, Some(EXIT_ERROR), "{case}: {}", retried.all());
+        assert!(
+            retried
+                .stderr
+                .contains("must not hold the results of an earlier run"),
+            "{case}: {}",
+            retried.all()
+        );
+        assert!(job.nothing_published(), "{case}: retried");
     }
 }
 

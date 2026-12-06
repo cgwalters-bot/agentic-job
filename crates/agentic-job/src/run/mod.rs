@@ -1365,6 +1365,18 @@ impl Plan {
             sandbox: &self.sandbox,
             stopped,
         };
+        // Before anything of the session is collected for upload: its
+        // agent may have stopped on something that must not be public.
+        // What the session already wrote under OUT/work stays there, on
+        // the runner, unredacted and never uploaded.
+        let words = match handback::security_mark(&runner, &self.sandbox.home) {
+            handback::SecurityMark::Unset => None,
+            handback::SecurityMark::Set => Some(upload::SECURITY_SENSITIVE),
+            handback::SecurityMark::Unchecked => Some(upload::UNCHECKED_STOP),
+        };
+        if let Some(words) = words {
+            return Err(upload::refuse_security_sensitive(&self.out, words));
+        }
         // A run whose model provider failed it, and whose agent could not
         // hand back for that, is collected as one stopped at a limit: its
         // change, if it has one, is handed back as a partial one. So is

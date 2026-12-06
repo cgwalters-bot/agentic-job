@@ -48,6 +48,13 @@ use crate::session::{Outcome, RunResult};
 /// account of the run.
 pub const AGENT_OUTPUTS: &str = "out/safe-outputs.jsonl";
 pub const AGENT_OUTCOME: &str = "out/outcome.json";
+/// Under the sandbox user's home, in the directory of those: the file
+/// whose existence alone, whatever it holds, stops all publication of the
+/// run. Left by an agent that stopped on a suspected vulnerability, whose
+/// run then hands back and uploads nothing ([`super::upload`]). Apart from
+/// the outcome, so that recovering an ordinary one is never a question of
+/// whether it marks the run.
+pub const AGENT_SECURITY_STOP: &str = "out/security-sensitive";
 /// Under the sandbox user's home: a whole series of commits that replaces
 /// a pull request's branch.
 pub(crate) const REPLACEMENT_PATH: &str = "out/replacement.json";
@@ -167,6 +174,21 @@ const READ_SCRIPT: &str = concat!(
 );
 /// The `exit 3` of [`READ_SCRIPT`].
 const ABSENT_STATUS: i32 = 3;
+/// Whether the file `$3` is in the directory `$2` of the home `$1`: exits
+/// 0 if anything is there, even a dangling link, and [`ABSENT_STATUS`]
+/// only where a directory it could search shows nothing, so that a lookup
+/// that failed (one it may not search) is never taken for absence. The
+/// tests name a file in the current directory, which a failed `cd` has
+/// already ruled out as the cause. A `$2` that is a link must resolve,
+/// since `test -e` cannot tell a dangling one from one it may not follow;
+/// then one that is no directory (a file) holds nothing. `./` keeps
+/// `CDPATH` from choosing another directory of that name.
+const STOP_SCRIPT: &str = concat!(
+    r#"cd -P -- "$1" 2>/dev/null || exit 4; test -L "$2" || test -e "$2" || exit 3; "#,
+    r#"{ test ! -L "$2" || test -e "$2"; } || exit 4; "#,
+    r#"test -d "$2" || exit 3; cd -P -- "./$2" 2>/dev/null || exit 4; "#,
+    r#"test -L "$3" || test -e "$3" || exit 3"#
+);
 /// Runs the command it is given and passes on at most `$1` bytes of what
 /// it writes, so that too much output is cut and not an error. The
 /// command's own status is the only line of standard error: a pipe's is
@@ -1587,6 +1609,44 @@ fn read_outcome(runner: &dyn Runner, home: &Path) -> Option<Object> {
         .and_then(|bytes| serde_json::from_slice::<Object>(&bytes).ok())
 }
 
+/// Whether the agent left [`AGENT_SECURITY_STOP`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityMark {
+    /// Seen not to be there: the run publishes as ever.
+    Unset,
+    Set,
+    /// Not looked up, as where the agent's out directory may not be
+    /// searched: it may be there unseen, so the run publishes nothing
+    /// either, failing closed. The agent is reminded of it.
+    Unchecked,
+}
+
+/// Whether the agent in HOME left [`AGENT_SECURITY_STOP`], as RUNNER, the
+/// agent's user, looks it up. The one check of the run, its reminder to
+/// hand back and `handback check`.
+pub fn security_mark(runner: &dyn Runner, home: &Path) -> SecurityMark {
+    let (Some(home), Some((dir, name))) = (home.to_str(), AGENT_SECURITY_STOP.split_once('/'))
+    else {
+        return SecurityMark::Unchecked;
+    };
+    let argv = [
+        "timeout",
+        READ_TIMEOUT_S,
+        "sh",
+        "-c",
+        STOP_SCRIPT,
+        "sh",
+        home,
+        dir,
+        name,
+    ];
+    match runner.run(&argv, b"", 0).map(|out| out.status.code()) {
+        Ok(Some(0)) => SecurityMark::Set,
+        Ok(Some(ABSENT_STATUS)) => SecurityMark::Unset,
+        _ => SecurityMark::Unchecked,
+    }
+}
+
 /// What the agent's open checkpoint says is left and how to go on, as a
 /// sentence of the session's to the agent; empty without one.
 fn checkpoint_left(runner: &dyn Runner, home: &Path) -> String {
@@ -1653,6 +1713,18 @@ fn missing(
     checkout: &Checkout,
     policy: &Policy,
 ) -> Option<String> {
+    match security_mark(runner, home) {
+        // Its run publishes nothing: there is no hand-back to ask for.
+        SecurityMark::Set => return None,
+        SecurityMark::Unchecked => {
+            return Some(format!(
+                "Whether ~/{AGENT_SECURITY_STOP} is there could not be checked: as it stands the \
+                 run publishes nothing, as if it were. Make your home and ~/out searchable \
+                 again before handing back."
+            ));
+        }
+        SecurityMark::Unset => {}
+    }
     if policy.safe_outputs.push_to_pull_request_branch.is_some() {
         let unreadable = || Some("The fix checkout could not be inspected.".to_owned());
         let Ok(dir) = clone::utf8(&checkout.dir) else {
@@ -5770,6 +5842,85 @@ mod tests {
                     );
                 }
                 got => panic!("{name}: {got:?}"),
+            }
+        }
+    }
+
+    /// Anything at the stop's path marks the run, whatever it is or holds,
+    /// and the outcome never does. Only an out directory that may not be
+    /// searched, or a link to one that does not resolve, leaves it
+    /// unchecked, the stop in it or not; one that is not there at all, or
+    /// is a file, holds no stop. The marked agent is not reminded to
+    /// hand back what its run will not use; the unchecked one is told why
+    /// its run would publish nothing while it can still put that right.
+    #[test]
+    fn what_marks_a_run_security_sensitive() {
+        use std::os::unix::fs::PermissionsExt;
+        let policy = policy(Kind::Branch, pull_requests());
+        for (case, plant, mark) in [
+            ("none", "", SecurityMark::Unset),
+            (
+                "outcome",
+                r#"echo '{"security_sensitive": true}' > out/outcome.json"#,
+                SecurityMark::Unset,
+            ),
+            ("empty", ": > out/security-sensitive", SecurityMark::Set),
+            (
+                "false",
+                "echo false > out/security-sensitive",
+                SecurityMark::Set,
+            ),
+            ("dir", "mkdir out/security-sensitive", SecurityMark::Set),
+            (
+                "dangling",
+                "ln -s nowhere out/security-sensitive",
+                SecurityMark::Set,
+            ),
+            ("unsearchable", "chmod 600 out", SecurityMark::Unchecked),
+            (
+                "unsearchable-stop",
+                ": > out/security-sensitive; chmod 600 out",
+                SecurityMark::Unchecked,
+            ),
+            ("no-out", "rm -rf out", SecurityMark::Unset),
+            ("out-file", "rm -rf out; : > out", SecurityMark::Unset),
+            // Dangling, or into a directory it may not search: alike.
+            (
+                "out-dangling",
+                "rm -rf out; ln -s nowhere out",
+                SecurityMark::Unchecked,
+            ),
+            (
+                "out-linked-unsearchable",
+                "rm -rf out; mkdir -p p/out; : > p/out/security-sensitive; chmod 600 p; \
+                 ln -s p/out out",
+                SecurityMark::Unchecked,
+            ),
+        ] {
+            let home = Home::new();
+            let out = home.dir.path().join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            sh(home.dir.path(), plant);
+            let got = security_mark(&Unconfined, home.dir.path());
+            let why = output_missing(&Unconfined, home.dir.path(), &home.checkout, &policy);
+            for dir in [home.dir.path().join("p"), out] {
+                if dir.is_dir() {
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+            assert_eq!(got, mark, "{case}");
+            match mark {
+                SecurityMark::Set => assert_eq!(why, None, "{case}"),
+                SecurityMark::Unchecked => assert!(
+                    why.as_deref()
+                        .is_some_and(|why| why.contains("publishes nothing")),
+                    "{case}: {why:?}"
+                ),
+                SecurityMark::Unset => assert!(
+                    why.as_deref()
+                        .is_some_and(|why| !why.contains("publishes nothing")),
+                    "{case}: {why:?}"
+                ),
             }
         }
     }
