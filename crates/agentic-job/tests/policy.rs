@@ -1120,6 +1120,55 @@ fn documented_local_check_runs_and_refuses_an_out_of_bounds_request() {
     }
 }
 
+/// The docs/gitlab.md examples run here and in external.rs, by heading and
+/// fence: isolation, comment-only bounds and the deterministic pipeline.
+const GITLAB_GUIDE_EXAMPLES: [(&str, &str); 3] = [
+    ("## Explicit external host isolation", "```toml\n"),
+    ("## Bounds", "```toml\n"),
+    ("## Minimal deterministic pipeline", "```yaml\n"),
+];
+
+/// An unrelated fenced block anywhere in docs/gitlab.md, even one quoting
+/// the example headings, selects the same examples.
+#[test]
+fn gitlab_guide_examples_ignore_unrelated_fenced_blocks() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let guide = std::fs::read_to_string(root.join("docs/gitlab.md")).unwrap();
+    let expected =
+        GITLAB_GUIDE_EXAMPLES.map(|(heading, fence)| doc::example(&guide, heading, fence));
+    let headings: String = GITLAB_GUIDE_EXAMPLES
+        .iter()
+        .map(|(heading, _)| format!("{heading}\n"))
+        .collect();
+    let unrelated = [
+        format!("```text\n{headings}```\n"),
+        "```toml\n[unrelated]\n```\n".to_owned(),
+        "```yaml\nunrelated: true\n```\n".to_owned(),
+    ];
+    let mut fenced = false;
+    let mut offset = 0;
+    for line in guide.split_inclusive('\n') {
+        for block in unrelated.iter().filter(|_| !fenced) {
+            let changed = format!("{}{block}{}", &guide[..offset], &guide[offset..]);
+            for ((heading, fence), expected) in GITLAB_GUIDE_EXAMPLES.iter().zip(expected) {
+                // One of the same kind in the example's own section is related.
+                if block.starts_with(fence) && doc::section(&changed, heading).contains(block) {
+                    continue;
+                }
+                assert_eq!(
+                    doc::example(&changed, heading, fence),
+                    expected,
+                    "{block:?} at byte {offset}"
+                );
+            }
+        }
+        if line.starts_with("```") {
+            fenced = !fenced;
+        }
+        offset += line.len();
+    }
+}
+
 /// Check the documented deterministic hand-back with its own bounds, and
 /// keep the publisher environment out of the producer and check jobs.
 #[test]
@@ -1128,20 +1177,14 @@ fn documented_gitlab_caller_fits_its_bounds() {
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let guide = std::fs::read_to_string(root.join("docs/gitlab.md")).unwrap();
-    let blocks = |fence: &str| doc::blocks(&guide, fence);
-    let [isolation, bounds] = blocks("```toml\n")[..] else {
-        panic!("docs/gitlab.md should have isolation and bounds examples");
-    };
+    let [isolation, bounds, pipeline] =
+        GITLAB_GUIDE_EXAMPLES.map(|(heading, fence)| doc::example(&guide, heading, fence));
     let config = agentic_job::config::Config::parse(isolation).unwrap();
     assert_eq!(
         config.sandbox.isolation,
         agentic_job::config::Isolation::External
     );
-    let pipeline = blocks("```yaml\n")
-        .into_iter()
-        .flat_map(|block| YamlLoader::load_from_str(block).unwrap())
-        .find(|doc| !doc["variables"]["AGENTIC_JOB_RELEASE"].is_badvalue())
-        .expect("the deterministic pipeline pins an agentic-job release");
+    let pipeline = &YamlLoader::load_from_str(pipeline).unwrap()[0];
     for (_, job) in pipeline.as_hash().unwrap() {
         for key in ["before_script", "script"] {
             let script = job[key]
@@ -1164,7 +1207,7 @@ fn documented_gitlab_caller_fits_its_bounds() {
     }
     let release = pipeline["variables"]["AGENTIC_JOB_RELEASE"]
         .as_str()
-        .unwrap();
+        .expect("the deterministic pipeline pins an agentic-job release");
     assert!(guide.contains(&format!("\ntag={release}\n")));
     assert!(
         pipeline["apply"]["script"]

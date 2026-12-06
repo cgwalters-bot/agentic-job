@@ -156,8 +156,9 @@ limit and `deny_unknown_fields` as `Record`
 ```
 
 Its `dispatched_at` and `deadline` are illustrative, and fetch refuses a
-deadline that has passed: a real record takes the dispatch job's current
-timestamps.
+deadline that has passed: a real record sets `dispatched_at` from the time
+the dispatch job dispatches the producer, and `deadline` to a future time
+within the 330-minute lifetime and the fetch job's `timeout`.
 
 ### Re-deriving the record from the API
 

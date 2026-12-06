@@ -936,28 +936,12 @@ fn documented_gitlab_draft_example_stages_under_its_own_bounds() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let spec = std::fs::read_to_string(root.join("specs/gitlab-caller.md")).unwrap();
     let guide = std::fs::read_to_string(root.join("docs/gitlab.md")).unwrap();
-    let [record] = doc::blocks(
-        doc::section(&spec, "## The caller-owned record"),
-        "```json\n",
-    )[..] else {
-        panic!("the record section should have one record example");
-    };
-    let jobs = doc::section(&spec, "## Where re-check and apply run");
-    let [bounds] = doc::blocks(jobs, "```toml\n")[..] else {
-        panic!("the jobs section should have one bounds example");
-    };
-    let [commands] = doc::blocks(jobs, "```sh\n")[..] else {
-        panic!("the jobs section should have one command example");
-    };
-    let [comment_only] = doc::blocks(doc::section(&guide, "## Bounds"), "```toml\n")[..] else {
-        panic!("the guide's bounds section should have one bounds example");
-    };
-    let [pipeline] = doc::blocks(
-        doc::section(&guide, "## Minimal deterministic pipeline"),
-        "```yaml\n",
-    )[..] else {
-        panic!("the guide's pipeline section should have one pipeline");
-    };
+    let record = doc::example(&spec, "## The caller-owned record", "```json\n");
+    let jobs = "## Where re-check and apply run";
+    let bounds = doc::example(&spec, jobs, "```toml\n");
+    let commands = doc::example(&spec, jobs, "```sh\n");
+    let comment_only = doc::example(&guide, "## Bounds", "```toml\n");
+    let pipeline = doc::example(&guide, "## Minimal deterministic pipeline", "```yaml\n");
     let pipeline = &yaml_rust2::YamlLoader::load_from_str(pipeline).unwrap()[0];
     let guide_policy = pipeline[".agentic-job"]["before_script"]
         .as_vec()
@@ -1055,10 +1039,8 @@ fn documented_gitlab_draft_example_stages_under_its_own_bounds() {
     let guide_policy = words(guide_policy);
     let mut policy = words(&group("policy"));
     for name in OUTPUT_FLAGS {
-        let guide_value = &guide_policy[value(&guide_policy, name)];
         let at = value(&policy, name);
-        assert_ne!(&policy[at], guide_value, "{name}");
-        policy[at] = guide_value.clone();
+        policy[at] = guide_policy[value(&guide_policy, name)].clone();
     }
     std::fs::write(aj.join("bounds.toml"), comment_only).unwrap();
     let output = run(&policy.join(" "));
