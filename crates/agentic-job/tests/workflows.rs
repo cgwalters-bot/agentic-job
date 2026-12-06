@@ -5714,57 +5714,6 @@ noop = {{ max = 1 }}
             .unwrap()
             .contains("has-patch=false")
     );
-    let got = run_step(
-        "check.yml",
-        "Put the patch beside the ingested outputs",
-        check_root,
-        &[
-            ("JOB_DIR", path(&check_job)),
-            ("GH_AW_TMP", path(check_root)),
-            ("RUNNER_TEMP", path(check_root)),
-        ],
-    );
-    assert!(got.status.success(), "{got:?}");
-    // Model submit's artifact download with the actual staged files. None
-    // of these routes should reach the forge, even with a valid upload.
-    fs::create_dir(root.join("bin")).unwrap();
-    std::os::unix::fs::symlink(BIN, root.join("bin/agentic-job")).unwrap();
-    fs::create_dir(root.join("checked")).unwrap();
-    for file in ["policy.json", "agent_output.json"] {
-        fs::copy(check_root.join(file), root.join("checked").join(file)).unwrap();
-    }
-    for (check, agent, verdict) in [
-        ("failure", "0", "APPROVE"),
-        ("skipped", "0", "APPROVE"),
-        ("success", "1", "APPROVE"),
-        ("success", "0", ""),
-    ] {
-        fs::write(&output, "").unwrap();
-        let got = run_step(
-            "review.yml",
-            "Submit the checked verdict as the review",
-            root,
-            &[
-                ("RUNNER_TEMP", path(root)),
-                ("GITHUB_OUTPUT", path(&output)),
-                ("PULL", "12"),
-                ("GITHUB_REPOSITORY", repo),
-                ("HEAD_SHA", checked_head),
-                ("BASE", "main"),
-                ("REAL_REVIEWS", "true"),
-                ("REVIEW_DRAFT_CLASSIFIER", mode),
-                ("CHECK_RESULT", check),
-                ("AGENT_EXIT", agent),
-                ("VERDICT", verdict),
-                ("GH_TOKEN", "fixture"),
-                ("GITHUB_API_URL", "https://127.0.0.1:1"),
-                ("GITHUB_RUN_ID", "42"),
-            ],
-        );
-        assert!(got.status.success(), "{got:?}");
-        assert_eq!(fs::read_to_string(&output).unwrap(), "review-url=\n");
-    }
-
     let mut over = result.clone();
     over[0]["body"] = json!(format!("{body}x"));
     let got = validate(Some(over), &[]);
@@ -7724,6 +7673,7 @@ fn unavailable_carry_policy_routes_to_fresh_review() {
         Some(".agentic-job/policy.json")
     );
     assert_eq!(carry_upload["continue-on-error"].as_bool(), Some(true));
+    assert_eq!(carry_upload["timeout-minutes"].as_i64(), Some(1));
     let carry = &jobs["submit-carry"];
     let step = |id| {
         carry["steps"]
@@ -7865,6 +7815,135 @@ fn unavailable_carry_policy_routes_to_fresh_review() {
                 if available { "previous-head" } else { "" },
                 "{case:?}"
             );
+        }
+    }
+}
+
+/// Read completed synchronize runs from a disposable record-only caller.
+/// See the carry trial in docs/review.md for how to produce the two runs.
+#[test]
+#[ignore = "requires a disposable GitHub Actions caller and completed runs"]
+fn live_carry_and_record_only_fallback() {
+    use serde_json::Value;
+
+    let Some(trial) = std::env::var_os("AGENTIC_JOB_CARRY_TRIAL") else {
+        eprintln!("Skipping live carry trial: AGENTIC_JOB_CARRY_TRIAL is not set");
+        return;
+    };
+    let trial = trial.to_str().unwrap();
+    let fields: Vec<_> = trial.split_whitespace().collect();
+    let &[
+        repo,
+        pr,
+        carried_run,
+        carried_head,
+        fallback_run,
+        fallback_head,
+    ] = fields.as_slice()
+    else {
+        panic!("expected OWNER/REPO PR CARRIED_RUN CARRIED_HEAD FALLBACK_RUN FALLBACK_HEAD");
+    };
+    assert!(Regex::new(r"^[\w.-]+/[\w.-]+$").unwrap().is_match(repo));
+    for id in [pr, carried_run, fallback_run] {
+        assert!(id.parse::<u64>().is_ok_and(|id| id > 0));
+    }
+    for head in [carried_head, fallback_head] {
+        assert!(head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    assert_ne!(carried_run, fallback_run);
+    assert_ne!(carried_head, fallback_head);
+
+    let get = |endpoint: &str| -> Value {
+        let got = Command::new("timeout")
+            .args([
+                "30s",
+                "gh",
+                "api",
+                "--hostname",
+                "github.com",
+                "--method",
+                "GET",
+            ])
+            .arg(format!("repos/{repo}/{endpoint}"))
+            .output()
+            .unwrap();
+        assert!(got.status.success(), "{endpoint}: {got:?}");
+        serde_json::from_slice(&got.stdout).unwrap()
+    };
+    let page = |value: Value| {
+        let items = value.as_array().unwrap();
+        assert!(items.len() < 100, "trial must fit in a single API page");
+        items.clone()
+    };
+    let reviews = page(get(&format!("pulls/{pr}/reviews?per_page=100")));
+    for (id, head, carried) in [
+        (carried_run, carried_head, true),
+        (fallback_run, fallback_head, false),
+    ] {
+        let run = get(&format!("actions/runs/{id}"));
+        assert_eq!(run["event"], "pull_request_target", "run {id}");
+        assert_eq!(run["run_attempt"], 1, "use first attempts");
+        assert_eq!(run["conclusion"], "success", "run {id}");
+        let url = run["html_url"].as_str().unwrap();
+        let jobs = page(get(&format!("actions/runs/{id}/jobs?per_page=100"))["jobs"].take());
+        for (name, conclusion) in [
+            ("carry", "success"),
+            ("submit-carry", "success"),
+            ("record", if carried { "skipped" } else { "success" }),
+            ("register", "skipped"),
+            ("submit", "skipped"),
+        ] {
+            let job = jobs
+                .iter()
+                .find(|job| job["name"].as_str().unwrap().rsplit(" / ").next() == Some(name));
+            assert_eq!(
+                job.and_then(|job| job["conclusion"].as_str()),
+                Some(conclusion),
+                "run {id}: {name}"
+            );
+        }
+        let artifacts =
+            page(get(&format!("actions/runs/{id}/artifacts?per_page=100"))["artifacts"].take());
+        let artifact = |name| artifacts.iter().find(|artifact| artifact["name"] == name);
+        assert!(
+            artifact("agentic-job-policy").is_some_and(|a| a["expired"] == false),
+            "run {id}: expected an intact regular policy"
+        );
+        let copy = artifact("agentic-job-carry-policy-1");
+        if carried {
+            assert!(copy.is_some_and(|a| a["expired"] == false), "run {id}");
+        } else {
+            assert!(copy.is_none(), "run {id}: carry-policy copy was uploaded");
+        }
+
+        let posted: Vec<_> = reviews
+            .iter()
+            .filter(|review| {
+                review["commit_id"] == head && review["user"]["login"] == "github-actions[bot]"
+            })
+            .collect();
+        if carried {
+            let [review] = posted.as_slice() else {
+                panic!("run {id}: expected exactly one carried review at {head}");
+            };
+            assert_eq!(review["state"], "APPROVED");
+            let body = review["body"].as_str().unwrap();
+            assert!(
+                body.contains("No new review ran:") && body.contains(url),
+                "run {id}"
+            );
+        } else {
+            assert!(posted.is_empty(), "run {id}: fallback published a review");
+            let statuses: Vec<_> = page(get(&format!("commits/{head}/statuses?per_page=100")))
+                .into_iter()
+                .filter(|status| status["context"] == "review")
+                .collect();
+            let [status] = statuses.as_slice() else {
+                panic!("run {id}: expected exactly one review status at {head}");
+            };
+            assert_eq!(status["state"], "pending");
+            assert_eq!(status["target_url"], url);
+            assert_eq!(status["creator"]["login"], "github-actions[bot]");
         }
     }
 }

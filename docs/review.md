@@ -176,11 +176,41 @@ always runs a full review.
 
 For pushes that can carry a real review, `review.yml` opts in to the separate
 policy upload (`policy.yml`'s `review-carry-policy`, off by default). The carried
-approval reads its footer from that upload. If it is unavailable, the head
-takes the usual fresh-review route with the original policy artifact (or waits
-for a dispatch in record-only mode). An attempted submission is not retried as
-a fresh review, since the forge may have posted it even if the request returned
-an error.
+approval reads its footer from that upload. The upload has a one-minute step
+timeout to limit the time a stalled transfer can take from the policy job. If
+the copy is unavailable, the head takes the usual fresh-review route with the
+original policy artifact (or waits for a dispatch in record-only mode). An
+attempted submission is not retried as a fresh review, since the forge may
+have posted it even if the request returned an error.
+
+#### Live carry trial
+
+Use a disposable caller with this revision's `review.yml` and `policy.yml`,
+already configured for real and dispatched reviews. Use a fork PR by an
+admitted author in `REVIEW_RECORD_ONLY`, and leave the scheduler off. Dispatch
+a review and wait for an approval and a successful `review` status on the
+PR head.
+
+1. Advance the base with an unrelated change. Rebase the approved head onto
+   it and push. Save the synchronize run ID and new head SHA after the review
+   workflow completes.
+2. On the disposable caller's base only, change the `review-carry-policy`
+   input in its copy of `review.yml` to `false`. Leave real reviews, record-only
+   and the regular upload unchanged. Rebase the carried head onto that base
+   and push again. Save the second synchronize run ID and head SHA.
+
+Before the artifacts expire, verify the first attempts with a read-only `gh`
+login that can see the caller's runs, artifacts, reviews and commit statuses:
+
+```sh
+AGENTIC_JOB_CARRY_TRIAL='OWNER/REPO PR CARRIED_RUN CARRIED_HEAD FALLBACK_RUN FALLBACK_HEAD' \
+  cargo test --locked -p agentic-job --test workflows live_carry_and_record_only_fallback -- --ignored --nocapture
+```
+
+The verifier checks that the regular policy survives both runs, only the first
+has the carry copy, and both reached the carried-submission job. The first must
+post exactly one carried approval and the second exactly one pending `review`
+status with no review. It skips if no trial is supplied.
 
 ### Review history
 

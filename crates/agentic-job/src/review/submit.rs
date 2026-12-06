@@ -1203,6 +1203,21 @@ mod tests {
                 format!("review-url={REVIEW_URL}\n")
             );
         }
+        // None of these routes may publish, even with the same valid artifact.
+        for setting in [
+            ("CHECK_RESULT", "failure"),
+            ("CHECK_RESULT", "skipped"),
+            ("AGENT_EXIT", "1"),
+            ("VERDICT", ""),
+        ] {
+            fs::write(&step_output, "").unwrap();
+            let fixture = Fake::default();
+            let changes = [classified.as_slice(), &[setting]].concat();
+            submit("--accepted", &accepted, &changes, &fixture).unwrap();
+            assert_eq!(fs::read_to_string(&step_output).unwrap(), "review-url=\n");
+            assert!(fixture.posted.borrow().is_empty(), "{setting:?}");
+        }
+
         fs::remove_file(checked_dir.join("policy.json")).unwrap();
         let fixture = Fake::default();
         let err = submit("--accepted", &accepted, &CLASSIFIER, &fixture).unwrap_err();
