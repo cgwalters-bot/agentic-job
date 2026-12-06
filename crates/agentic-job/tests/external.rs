@@ -598,17 +598,21 @@ fn gitlab_fetch_refuses_another_caller_pipeline_and_a_missing_token_before_any_r
     assert!(stderr.contains("unknown field `forge`"), "{stderr}");
 }
 
-/// How long the loopback TLS server waits on a connected client.
+/// How long the loopback TLS server gives one client connection in all.
 const TLS_CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often the loopback TLS server checks whether it was dropped while
+/// it waits to accept, read or write.
+const TLS_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// A loopback GitLab API over HTTPS on one listener, whose self-signed
 /// certificate is in `ca.pem`. It answers every request with an empty list
-/// and sends its path to `requests`. Dropping it stops its thread and joins
-/// it, closing the port.
+/// and sends its path to `requests`. Dropping it stops its thread within
+/// [`TLS_POLL`], even mid-connection, and joins it, closing the port.
 struct GitlabTls {
     server: String,
-    requests: std::sync::mpsc::Receiver<String>,
     address: std::net::SocketAddr,
+    requests: std::sync::mpsc::Receiver<String>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -616,8 +620,6 @@ struct GitlabTls {
 impl Drop for GitlabTls {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        // Wake the accept loop so it sees the flag.
-        let _ = std::net::TcpStream::connect(self.address);
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
             && !std::thread::panicking()
@@ -627,8 +629,69 @@ impl Drop for GitlabTls {
     }
 }
 
+/// One accepted client of [`GitlabTls`]. Each read and write waits at most
+/// [`TLS_POLL`] at a time and fails once the server is dropped or the
+/// connection's deadline passes, so neither a stalled nor a trickling
+/// client holds the thread.
+struct BoundedTcp {
+    tcp: std::net::TcpStream,
+    deadline: std::time::Instant,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BoundedTcp {
+    fn io(
+        &mut self,
+        mut op: impl FnMut(&mut std::net::TcpStream, std::time::Duration) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        use std::io::ErrorKind;
+        loop {
+            if self.stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("the loopback server was dropped"));
+            }
+            let left = self
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match op(&mut self.tcp, left.min(TLS_POLL)) {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                result => return result,
+            }
+        }
+    }
+}
+
+impl std::io::Read for BoundedTcp {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.io(|tcp, wait| {
+            tcp.set_read_timeout(Some(wait))?;
+            std::io::Read::read(tcp, buf)
+        })
+    }
+}
+
+impl std::io::Write for BoundedTcp {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.io(|tcp, wait| {
+            tcp.set_write_timeout(Some(wait))?;
+            std::io::Write::write(tcp, buf)
+        })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.tcp)
+    }
+}
+
 /// Start [`GitlabTls`], writing its certificate to DIR.
 fn gitlab_tls(dir: &Path) -> GitlabTls {
+    gitlab_tls_within(dir, TLS_CLIENT_TIMEOUT)
+}
+
+/// Start [`GitlabTls`] giving each connection LIMIT in all.
+fn gitlab_tls_within(dir: &Path, limit: std::time::Duration) -> GitlabTls {
     use std::io::{BufRead, Write};
     use tokio_rustls::rustls::{self, pki_types};
     let key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
@@ -642,17 +705,32 @@ fn gitlab_tls(dir: &Path) -> GitlabTls {
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    // Polled, so stopping needs no wake-up connection.
+    listener.set_nonblocking(true).unwrap();
     let (send, requests) = std::sync::mpsc::channel();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = stop.clone();
     let thread = std::thread::spawn(move || {
-        for tcp in listener.incoming().flatten() {
-            if stopped.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            // A stalled client cannot hold the thread past its drop.
-            tcp.set_read_timeout(Some(TLS_CLIENT_TIMEOUT)).unwrap();
-            tcp.set_write_timeout(Some(TLS_CLIENT_TIMEOUT)).unwrap();
+        while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            let tcp = match listener.accept() {
+                Ok((tcp, _)) => tcp,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(TLS_POLL);
+                    continue;
+                }
+                // As `incoming().flatten()` would: a failed accept is no
+                // reason to stop serving.
+                Err(_) => {
+                    std::thread::sleep(TLS_POLL);
+                    continue;
+                }
+            };
+            tcp.set_nonblocking(false).unwrap();
+            let tcp = BoundedTcp {
+                tcp,
+                deadline: std::time::Instant::now() + limit,
+                stop: stopped.clone(),
+            };
             let connection = rustls::ServerConnection::new(config.clone()).unwrap();
             let mut stream = std::io::BufReader::new(rustls::StreamOwned::new(connection, tcp));
             // A client that refuses the certificate ends the handshake here.
@@ -702,7 +780,15 @@ fn gitlab_fetch_trusts_the_named_authority_file_and_without_it_refuses_the_serve
     let (server, requests) = (&tls.server, &tls.requests);
     gitlab_record(dir, server);
     let fetch = |ca: Option<&str>| {
+        // `gitlab_caller` clears an inherited AGENTIC_JOB_GITLAB_CA_FILE,
+        // so only CA below sets it.
         let mut command = gitlab_caller(BIN, dir, "5001");
+        // System-bundle overrides a job image may carry. They name the
+        // fixture's own authority, so fetch would trust the server in both
+        // cases if it honored them.
+        command
+            .env("SSL_CERT_FILE", "ca.pem")
+            .env("SSL_CERT_DIR", dir);
         for name in [
             "http_proxy",
             "https_proxy",
@@ -737,12 +823,88 @@ fn gitlab_fetch_trusts_the_named_authority_file_and_without_it_refuses_the_serve
         path.starts_with("/api/v4/projects/11/pipelines/5001/jobs?"),
         "{path}"
     );
-    // The built-in roots do not trust the instance's own authority: the
-    // handshake fails for that cause, not because the server went away.
+    // The built-in roots, not the ambient bundle, decide: they do not trust
+    // the instance's own authority, and the handshake fails for that cause,
+    // not because the server went away.
     let stderr = fetch(None);
     assert!(stderr.contains("reading external GitLab API"), "{stderr}");
     assert!(stderr.contains("UnknownIssuer"), "{stderr}");
     assert!(requests.try_recv().is_err());
+}
+
+/// The start of a TLS handshake record announcing almost 16 KiB, so the
+/// server keeps waiting for the rest.
+const TLS_RECORD_HEADER: [u8; 5] = [0x16, 0x03, 0x01, 0x3f, 0xff];
+
+/// The most a bounded fixture step may take here, far below a trickling
+/// client's 16 KiB at one byte per poll.
+const TLS_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+const _: () = assert!(TLS_BOUND.as_millis() < TLS_CLIENT_TIMEOUT.as_millis());
+
+/// Drop TLS on another thread, failing rather than hanging if that takes
+/// longer than [`TLS_BOUND`].
+fn drop_within_bound(tls: GitlabTls) {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(tls);
+        let _ = done.send(());
+    });
+    finished
+        .recv_timeout(TLS_BOUND)
+        .expect("stopping the loopback GitLab TLS server within its bound");
+}
+
+#[test]
+fn gitlab_tls_fixture_bounds_each_connection_and_its_teardown() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    // A client that never stops sending is cut off at the connection's
+    // deadline, though each read succeeds.
+    let limit = Duration::from_millis(300);
+    let tls = gitlab_tls_within(dir, limit);
+    let mut client = std::net::TcpStream::connect(tls.address).unwrap();
+    client.set_read_timeout(Some(TLS_POLL)).unwrap();
+    client.write_all(&TLS_RECORD_HEADER).unwrap();
+    let start = Instant::now();
+    let mut sent = 0;
+    loop {
+        assert!(
+            start.elapsed() < TLS_BOUND,
+            "a trickling client held the fixture"
+        );
+        if client.write_all(&[0]).is_err() {
+            break;
+        }
+        sent += 1;
+        match client.read(&mut [0; 64]) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    // Cut off by the deadline after taking bytes, not refused at once.
+    assert!(
+        start.elapsed() >= limit / 2 && sent >= 3,
+        "{:?}, {sent} bytes",
+        start.elapsed()
+    );
+    // Waiting to accept, it stops without a wake-up connection.
+    drop_within_bound(tls);
+    // Mid-connection with a stalled client, it stops well before the
+    // connection's deadline.
+    let tls = gitlab_tls(dir);
+    let mut client = std::net::TcpStream::connect(tls.address).unwrap();
+    client.write_all(&TLS_RECORD_HEADER).unwrap();
+    std::thread::sleep(10 * TLS_POLL);
+    drop_within_bound(tls);
 }
 
 #[test]

@@ -94,8 +94,10 @@ limit and `deny_unknown_fields` as `Record`
   `target_branch`, `base_commit` and positive `item`: unchanged from the
   GitHub record. `target_repository` is a GitLab path, nested groups
   included.
-- `project`, positive `project_id`: the producer project. This can be the
-  caller's own project.
+- `project`, positive `project_id`: the producer project. It must be a separate
+  project from the caller's unless the publisher credential is kept outside
+  project variables
+  ([mapping from the GitHub contract](#mapping-from-the-github-contract)).
 - `reference` and `commit`: the producer pipeline's branch and full SHA.
 - `ci_config_path`: the producer project's CI configuration path as
   reviewed. An empty string means GitLab's default `.gitlab-ci.yml`, which

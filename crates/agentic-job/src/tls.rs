@@ -4,7 +4,7 @@
 /// The certificates of a PEM bundle, skipping keys and unreadable blocks.
 /// Shape only: whether their DER is a usable trust anchor is the caller's
 /// policy.
-pub fn pem_certificates(pem: &[u8]) -> Vec<ureq::tls::Certificate<'static>> {
+pub(crate) fn pem_certificates(pem: &[u8]) -> Vec<ureq::tls::Certificate<'static>> {
     ureq::tls::parse_pem(pem)
         .filter_map(|item| match item {
             Ok(ureq::tls::PemItem::Certificate(cert)) => Some(cert),
