@@ -390,11 +390,12 @@ fn forgejo_dispatch_installs_only_the_pinned_binary() {
     }
     let bin_url = format!("file://{BIN}");
     let bin_digest = sha256_hex(&std::fs::read(BIN).unwrap());
+    let wrong = WrongRelease::new();
     type Overrides<'a> = &'a [(&'a str, &'a str)];
     let cases: [(&str, Overrides, &str); 2] = [
         (
             "wrong digest",
-            &[("AGENTIC_JOB_URL", &impostor_url)],
+            &[("AGENTIC_JOB_URL", &wrong.url), ("no_proxy", "127.0.0.1")],
             "is not the pinned agentic-job",
         ),
         (
@@ -424,6 +425,15 @@ fn forgejo_dispatch_installs_only_the_pinned_binary() {
             assert_eq!(meta.permissions().mode() & 0o111, 0, "{case}");
         }
     }
+    assert_eq!(wrong.downloads.load(Ordering::SeqCst), 1);
+    assert_eq!(wrong.executions.load(Ordering::SeqCst), 0);
+    // Positive control: run the script we served, not anything downloaded.
+    let output = Command::new("sh")
+        .args(["-c", &wrong.script])
+        .output()
+        .unwrap();
+    assert_success("execution marker", &output);
+    assert_eq!(wrong.executions.load(Ordering::SeqCst), 1);
 }
 
 /// Writes bounds without a byte limit under TEMP, pinned by the runner's
@@ -653,7 +663,10 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
     // The publisher sends its tokens to the issuing Forgejo alone, never
     // to the clone address, which bounds may admit over plain HTTP.
     let (clone, cloned) = listener(None);
-    let (issuer, issued) = listener(Some(r#"{"value":"inert-marker"}"#));
+    let (issuer, issued) = listener(Some((
+        "application/json",
+        Arc::from(br#"{"value":"inert-marker"}"#.as_slice()),
+    )));
     let internal = "http://forge.internal:3000".to_owned();
     let needed = needs_env(&doc, "publish", "publish", &written);
     for (server, request, published) in [
@@ -695,7 +708,7 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
 
 /// A loopback HTTP server that counts its connections and answers each
 /// request with ANSWER, or closes it unanswered; its URL and count.
-fn listener(answer: Option<&'static str>) -> (String, Arc<AtomicUsize>) {
+fn listener(answer: Option<(&'static str, Arc<[u8]>)>) -> (String, Arc<AtomicUsize>) {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", socket.local_addr().unwrap());
     let count = Arc::new(AtomicUsize::new(0));
@@ -703,10 +716,15 @@ fn listener(answer: Option<&'static str>) -> (String, Arc<AtomicUsize>) {
     std::thread::spawn(move || {
         for mut stream in socket.incoming().map_while(Result::ok) {
             counted.fetch_add(1, Ordering::SeqCst);
-            let Some(answer) = answer else { continue };
+            let Some((content_type, body)) = &answer else {
+                continue;
+            };
+            let timeout = Some(Duration::from_secs(5));
+            stream.set_read_timeout(timeout).unwrap();
+            stream.set_write_timeout(timeout).unwrap();
             let mut request = Vec::new();
             let mut buf = [0; 4096];
-            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            while request.len() < 8192 && !request.windows(4).any(|w| w == b"\r\n\r\n") {
                 match stream.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => request.extend_from_slice(&buf[..n]),
@@ -714,12 +732,39 @@ fn listener(answer: Option<&'static str>) -> (String, Arc<AtomicUsize>) {
             }
             let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-                answer.len()
-            );
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .and_then(|()| stream.write_all(body));
         }
     });
     (url, count)
+}
+
+const RELEASE_CONTENT_TYPE: &str = "application/octet-stream";
+
+/// A mirror serving a script that records execution independently of runner logs.
+struct WrongRelease {
+    url: String,
+    script: String,
+    downloads: Arc<AtomicUsize>,
+    executions: Arc<AtomicUsize>,
+}
+
+impl WrongRelease {
+    fn new() -> Self {
+        let (marker, executions) = listener(Some((RELEASE_CONTENT_TYPE, Arc::from([]))));
+        let script = format!(
+            "#!/bin/sh\nexec curl -fsS --noproxy '*' --max-time 5 -o /dev/null -- '{marker}'\n"
+        );
+        let (url, downloads) = listener(Some((RELEASE_CONTENT_TYPE, Arc::from(script.as_bytes()))));
+        Self {
+            url,
+            script,
+            downloads,
+            executions,
+        }
+    }
 }
 
 /// One user's way in to the API.
@@ -2086,7 +2131,15 @@ fn runner(
     .unwrap();
     let log = home.join("runner.log");
     let file = std::fs::File::create(&log).unwrap();
-    let child = command(&["daemon", "--config", "config.yml"])
+    let mut daemon = command(&["daemon", "--config", "config.yml"]);
+    // Use the same local daemon as the image build, without mounting its socket.
+    if stock_bounds_digest.is_some()
+        && let Some(socket) = std::env::var_os("DOCKER_HOST")
+        && socket.as_encoded_bytes().starts_with(b"unix://")
+    {
+        daemon.env("DOCKER_HOST", socket);
+    }
+    let child = daemon
         .stdout(file.try_clone().unwrap())
         .stderr(file)
         .spawn()
@@ -2574,6 +2627,49 @@ create_pull_request = {{ max = 1 }}
 
     // The same workflow and integration on a stock image: every job must
     // install the released binary, including apply reading check's policy.
+    let doc = dispatch(&source);
+    let release = &step(&doc, "produce", "install")["env"];
+    let url = release["AGENTIC_JOB_URL"].as_str().unwrap();
+    // Fetch once on the host; the job containers only need loopback. Bind
+    // each job's mirror separately so one job cannot account for another's fetch.
+    let output = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--retry",
+            "3",
+            "--max-time",
+            "120",
+            "--max-filesize",
+            release["MAX_BYTES"].as_str().unwrap(),
+            "--",
+            url,
+        ])
+        .output()
+        .unwrap();
+    assert_success("fetch pinned release for loopback mirror", &output);
+    assert_eq!(
+        sha256_hex(&output.stdout),
+        release["AGENTIC_JOB_SHA256"].as_str().unwrap(),
+        "release digest for {url}"
+    );
+    let bytes: Arc<[u8]> = output.stdout.into();
+    let mirrors = JOBS.map(|_| listener(Some((RELEASE_CONTENT_TYPE, Arc::clone(&bytes)))));
+    let mut parts = source.split(url);
+    let mut mirrored = parts.next().unwrap().to_owned();
+    for (mirror, _) in &mirrors {
+        mirrored.push_str(mirror);
+        mirrored.push_str(parts.next().expect("missing release URL"));
+    }
+    assert!(parts.next().is_none(), "extra release URL");
+    let mirror_doc = dispatch(&mirrored);
+    for (job, (mirror, _)) in JOBS.into_iter().zip(&mirrors) {
+        assert_eq!(
+            step(&mirror_doc, job, "install")["env"]["AGENTIC_JOB_URL"].as_str(),
+            Some(mirror.as_str()),
+            "{job}"
+        );
+    }
+    put_file(&forge, workflow, &mirrored, "main");
     let stock_bounds = std::fs::read(&bounds).unwrap();
     build_trial_image(dir.path(), &stock_bounds, STOCK_IMAGE, false);
     let digest = sha256_hex(&stock_bounds);
@@ -2608,8 +2704,9 @@ create_pull_request = {{ max = 1 }}
             ("publish", "success"),
         ],
     );
-    for (id, name, _) in &jobs {
+    for ((id, name, _), (_, downloads)) in jobs.iter().zip(&mirrors) {
         let log = job_log(&forge, *id);
+        assert_eq!(downloads.load(Ordering::SeqCst), 1, "{name}: {log}");
         assert!(
             !log.contains("instead of the pinned release"),
             "{name}: {log}"
@@ -2638,14 +2735,10 @@ create_pull_request = {{ max = 1 }}
         "{pull}"
     );
 
-    // Mirror the release URL but serve bytes that don't match the pin. If
-    // the installer executes them before verifying, the script logs it.
-    let (mirror, downloads) = listener(Some("#!/bin/sh\nprintf 'unexpected binary ran\\n'\n"));
-    let doc = dispatch(&source);
-    let url = step(&doc, "produce", "install")["env"]["AGENTIC_JOB_URL"]
-        .as_str()
-        .unwrap();
-    put_file(&forge, workflow, &source.replace(url, &mirror), "main");
+    // Only the producer should fetch the wrong bytes, and the script must
+    // never call back, even if the runner drops its output.
+    let wrong = WrongRelease::new();
+    put_file(&forge, workflow, &source.replace(url, &wrong.url), "main");
     let (_, jobs) = dispatched(&forge, &stock_runners, "dispatch.yml", "main", &inputs);
     assert_jobs(
         &forge,
@@ -2658,9 +2751,9 @@ create_pull_request = {{ max = 1 }}
         ],
     );
     let log = job_log(&forge, jobs[0].0);
-    assert_eq!(downloads.load(Ordering::SeqCst), 1, "{log}");
+    assert_eq!(wrong.downloads.load(Ordering::SeqCst), 1, "{log}");
+    assert_eq!(wrong.executions.load(Ordering::SeqCst), 0, "{log}");
     assert!(log.contains("is not the pinned agentic-job"), "{log}");
-    assert!(!log.contains("unexpected binary ran"), "{log}");
     assert!(!log.contains("::set-output::"), "{log}");
     assert_eq!(pulls().as_array().unwrap().len(), 2);
     let mut expected_branches = [branch.as_str(), stock_branch.as_str(), "main"];

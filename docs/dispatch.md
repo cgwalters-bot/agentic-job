@@ -285,6 +285,8 @@ chmod +x agentic-job-x86_64-unknown-linux-musl &&
 v0.6.19 accepts bounds that omit `max_patch_bytes`; v0.6.16 does not.
 
 Only jobs that download the binary need egress to the release or its mirror.
+For GitHub releases, those jobs must reach both `github.com` and its asset
+redirect host, `release-assets.githubusercontent.com`.
 Without egress to GitHub, upload the binary to your forge's releases or
 generic package registry, and keep the copy of the
 [workflow](../workflow/forgejo/dispatch.yml) you fetched from a reviewed
