@@ -737,8 +737,8 @@ mod tests {
             );
         }
         assert_eq!(
-            checkout_name(&policy("bootc-dev/bootc", URL, "main")),
-            "bootc"
+            checkout_name(&policy("example-org/example-repo", URL, "main")),
+            "example-repo"
         );
         // Plain HTTP is `policy`'s to admit, for a host the bounds name.
         for (url, base) in [

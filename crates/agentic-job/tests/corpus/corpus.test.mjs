@@ -102,16 +102,18 @@ test("gh-aw's collector is the code the old tree vendored", () => {
 });
 
 const INPUTS = { repo: REPO, base: BASE, workflow: "branch", outputs: "create_pull_request,noop", maxOutputs: "3" };
-// The bot's own repository, where AGENTS.md may change too.
-const OWN_REPO = "cgwalters-bot/homegit";
+// The recorded pull request names the bot's own repository, where AGENTS.md may change too.
+const OWN_REPO = JSON.parse(readFileSync(join(SAFE_OUTPUTS, "fixtures/create-pull-request/base.json"), "utf8")).repo;
+const [OWNER, REPO_NAME] = REPO.split("/");
+const OWN_OWNER = OWN_REPO.split("/")[0];
 
 test("policy: a request against the bounds", () => {
-  for (const [name, change] of [
+  for (const [name, change, admitted] of [
     // The cases of the old tree's test.
     ["ok", {}],
-    ["another owner", { repo: "evil/bootc" }],
-    ["a repo of another case", { repo: "BOOTC-DEV/bootc" }],
-    ["a malformed repo", { repo: "bootc-dev/bootc/x" }],
+    ["another owner", { repo: `other-org/${REPO_NAME}` }, false],
+    ["a repo of another case", { repo: `${OWNER.toUpperCase()}/${REPO_NAME}` }, true],
+    ["a malformed repo", { repo: `${REPO}/x` }, false],
     ["a base not listed", { base: "release" }],
     ["a bot branch", { base: "bot/agent-run-praxis" }],
     ["a base with ..", { base: "bot/../main" }],
@@ -125,8 +127,8 @@ test("policy: a request against the bounds", () => {
     ["all types of an analysis run", { workflow: "analysis", outputs: "all" }],
     // And more.
     ["the bot's own repository", { repo: OWN_REPO }],
-    ["the bot's own repository in another case", { repo: "CGWalters-Bot/Homegit" }],
-    ["a repository of the same owner", { repo: "cgwalters-bot/bootc" }],
+    ["the bot's own repository in another case", { repo: OWN_REPO.toUpperCase() }, true],
+    ["a repository of the same owner", { repo: `${OWN_OWNER}/${REPO_NAME}` }, true],
     ["every type, two of each at most", { outputs: "all", maxOutputs: "2" }],
     ["a type twice, with spaces", { outputs: " noop , noop,create_pull_request" }],
     ["one type", { outputs: "noop", maxOutputs: "1" }],
@@ -143,10 +145,10 @@ test("policy: a request against the bounds", () => {
     ["a base that starts with a dash", { base: "-main" }],
     ["a base with a space", { base: "bot/a b" }],
     ["a nested bot branch", { base: "bot/a/b/c" }],
-    ["a repo with a newline", { repo: "bootc-dev/bootc\n" }],
+    ["a repo with a newline", { repo: `${REPO}\n` }, false],
     ["a base with a newline", { base: "main\n" }],
     // The concern of tracker#281: text that would be structure in JSON.
-    ["a repo with a quote", { repo: 'bootc-dev/bootc","max_outputs":99,"x":"' }],
+    ["a repo with a quote", { repo: `${REPO}","max_outputs":99,"x":"` }, false],
     ["a base with a quote", { base: 'main","max_outputs":99,"x":"' }],
     ["a base with a newline and a key", { base: 'main\n"max_outputs": 99' }],
     ["a type with a quote", { outputs: 'noop","create_issue":{"max":9},"x":"' }],
@@ -155,6 +157,7 @@ test("policy: a request against the bounds", () => {
     const was = oldPolicy(inputs);
     const now = newPolicy(inputs);
     assert.equal(now.status === 0, was.errors.length === 0, `${name}: old ${JSON.stringify(was.errors)}, new ${now.stderr}`);
+    if (admitted !== undefined) assert.equal(now.status === 0, admitted, name);
     if (!now.policy) continue;
     // What gh-aw's collector is configured with, key for key, and the caps.
     assert.deepEqual(now.policy.safe_outputs, was.policy.safe_outputs, name);
@@ -321,7 +324,7 @@ test("check: what both refuse", async () => {
     ["a pull request without its patch", { lines: [PR], base: GOOD.base }, /needs exactly one patch/],
     ["a patch without a pull request", { lines: [], patch: GOOD.patch, base: GOOD.base }, /patch without a create_pull_request/],
     ["a pull request without base.json", { lines: [PR], patch: GOOD.patch, base: null }, /base\.json is not/],
-    ["a base.json for another repo", { ...withPatch(GOOD), baseJson: { repo: "bootc-dev/other", ref: BASE, commit: GOOD.base } }, /base\.json is not/],
+    ["a base.json for another repo", { ...withPatch(GOOD), baseJson: { repo: `${OWNER}/other`, ref: BASE, commit: GOOD.base } }, /base\.json is not/],
     ["a base.json for another base", { ...withPatch(GOOD), baseJson: { repo: REPO, ref: "bot/x", commit: GOOD.base } }, /base\.json is not/],
     ["a patch of another base commit", { lines: [PR], patch: GOOD.patch, base: "0".repeat(40) }, /X-GH-AW-Base-Commit/],
     ["a stray file", { lines: [], base: null, extra: { "notes.txt": "hi" } }, /unexpected file "notes\.txt"/],

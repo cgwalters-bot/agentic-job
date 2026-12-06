@@ -7523,7 +7523,7 @@ mod tests {
         handlers[PUSH_TO_PULL_REQUEST_BRANCH]["protected_files"] = json!(["sub.rs"]);
         // A push admitted by its pull request's author, which `push
         // target` checked, publishes as any other.
-        handlers[PUSH_TO_PULL_REQUEST_BRANCH]["author"] = json!("cgwalters-bot");
+        handlers[PUSH_TO_PULL_REQUEST_BRANCH]["author"] = json!("example-bot");
         let items = [case["items"][0].clone()];
         let policy = case_policy(&case);
         let (ok, sent, records) = publish_case(
