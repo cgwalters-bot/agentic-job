@@ -598,10 +598,37 @@ fn gitlab_fetch_refuses_another_caller_pipeline_and_a_missing_token_before_any_r
     assert!(stderr.contains("unknown field `forge`"), "{stderr}");
 }
 
-/// A loopback GitLab API over HTTPS, whose self-signed certificate is in
-/// the file it returns. It answers every request with an empty list and
-/// sends its path to the receiver.
-fn gitlab_tls(dir: &Path) -> (String, std::sync::mpsc::Receiver<String>) {
+/// How long the loopback TLS server waits on a connected client.
+const TLS_CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A loopback GitLab API over HTTPS on one listener, whose self-signed
+/// certificate is in `ca.pem`. It answers every request with an empty list
+/// and sends its path to `requests`. Dropping it stops its thread and joins
+/// it, closing the port.
+struct GitlabTls {
+    server: String,
+    requests: std::sync::mpsc::Receiver<String>,
+    address: std::net::SocketAddr,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for GitlabTls {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wake the accept loop so it sees the flag.
+        let _ = std::net::TcpStream::connect(self.address);
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+            && !std::thread::panicking()
+        {
+            panic!("the loopback GitLab TLS server panicked");
+        }
+    }
+}
+
+/// Start [`GitlabTls`], writing its certificate to DIR.
+fn gitlab_tls(dir: &Path) -> GitlabTls {
     use std::io::{BufRead, Write};
     use tokio_rustls::rustls::{self, pki_types};
     let key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
@@ -614,10 +641,18 @@ fn gitlab_tls(dir: &Path) -> (String, std::sync::mpsc::Receiver<String>) {
             .unwrap(),
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let server = format!("https://{}", listener.local_addr().unwrap());
-    let (send, receive) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let address = listener.local_addr().unwrap();
+    let (send, requests) = std::sync::mpsc::channel();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let thread = std::thread::spawn(move || {
         for tcp in listener.incoming().flatten() {
+            if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            // A stalled client cannot hold the thread past its drop.
+            tcp.set_read_timeout(Some(TLS_CLIENT_TIMEOUT)).unwrap();
+            tcp.set_write_timeout(Some(TLS_CLIENT_TIMEOUT)).unwrap();
             let connection = rustls::ServerConnection::new(config.clone()).unwrap();
             let mut stream = std::io::BufReader::new(rustls::StreamOwned::new(connection, tcp));
             // A client that refuses the certificate ends the handshake here.
@@ -650,15 +685,22 @@ fn gitlab_tls(dir: &Path) -> (String, std::sync::mpsc::Receiver<String>) {
             let _ = stream.flush();
         }
     });
-    (server, receive)
+    GitlabTls {
+        server: format!("https://{address}"),
+        requests,
+        address,
+        stop,
+        thread: Some(thread),
+    }
 }
 
 #[test]
 fn gitlab_fetch_trusts_the_named_authority_file_and_without_it_refuses_the_server() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    let (server, requests) = gitlab_tls(dir);
-    gitlab_record(dir, &server);
+    let tls = gitlab_tls(dir);
+    let (server, requests) = (&tls.server, &tls.requests);
+    gitlab_record(dir, server);
     let fetch = |ca: Option<&str>| {
         let mut command = gitlab_caller(BIN, dir, "5001");
         for name in [
@@ -673,7 +715,7 @@ fn gitlab_fetch_trusts_the_named_authority_file_and_without_it_refuses_the_serve
         }
         command
             .args(GITLAB_FETCH)
-            .env("CI_SERVER_URL", &server)
+            .env("CI_SERVER_URL", server)
             .env("GITLAB_READ_TOKEN", "read-only-fixture");
         if let Some(ca) = ca {
             command.env("AGENTIC_JOB_GITLAB_CA_FILE", ca);
@@ -695,9 +737,11 @@ fn gitlab_fetch_trusts_the_named_authority_file_and_without_it_refuses_the_serve
         path.starts_with("/api/v4/projects/11/pipelines/5001/jobs?"),
         "{path}"
     );
-    // The built-in roots do not trust the instance's own authority.
+    // The built-in roots do not trust the instance's own authority: the
+    // handshake fails for that cause, not because the server went away.
     let stderr = fetch(None);
     assert!(stderr.contains("reading external GitLab API"), "{stderr}");
+    assert!(stderr.contains("UnknownIssuer"), "{stderr}");
     assert!(requests.try_recv().is_err());
 }
 

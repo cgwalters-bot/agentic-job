@@ -523,7 +523,7 @@ fn roots() -> Result<ureq::tls::RootCerts> {
     };
     let pem = crate::files::read_regular(Path::new(&path), MAX_CA_FILE)
         .with_context(|| format!("reading {CA_FILE_ENV}"))?;
-    let certs = crate::sandbox::setup::agents::pem_certificates(&pem);
+    let certs = crate::tls::pem_certificates(&pem);
     ensure!(!certs.is_empty(), "{CA_FILE_ENV} holds no certificate");
     // ureq drops a certificate whose DER is no trust anchor, so a bundle
     // of only those would fail every handshake as an unknown issuer.

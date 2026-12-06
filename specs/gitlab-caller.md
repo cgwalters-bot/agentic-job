@@ -443,7 +443,12 @@ pipelines. These are role permissions, not token scopes: GitLab grants
 triggerer if they may also update it, so the token's user is a Reporter
 on the caller project and a Maintainer on the producer project. A
 Maintainer's `read_api` token can also read the producer project's CI/CD
-variables, so that project holds none the caller's fetch job may not see. When the
+variables, so that project holds none the caller's fetch job may not see.
+Caller and producer must therefore be separate projects unless the
+publisher credential is kept outside project variables, for example in an
+external secret manager: in one project the read token's user would be a
+Maintainer on the caller too, able to read the publisher token from its
+variables. When the
 instance's certificate is not publicly trusted, the caller's fetch job sets
 `AGENTIC_JOB_GITLAB_CA_FILE` to a regular PEM file of its authorities; fetch then trusts
 those alone, for the API and any storage redirect, and refuses a file

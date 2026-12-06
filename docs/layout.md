@@ -55,6 +55,7 @@ One module per command holds that command's arguments and entry point;
 | `workflows/` | `workflows check`: job-shape rules for a repository's workflow files |
 | `testing_farm.rs` | Launching a run on Testing Farm |
 | `redact.rs` | Secret redaction |
+| `tls.rs` | Reading PEM certificates for the commands that choose their own TLS roots |
 | `read_only.rs` | Opening trusted files and checking this uid cannot write them |
 | `bin/` | `fake-agent` and the release and pin tools |
 

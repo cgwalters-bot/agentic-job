@@ -43,6 +43,18 @@ struct GitLab {
 
 impl GitLab {
     fn call(&self, token: &str, method: &str, path: &str, body: Option<&Value>) -> Value {
+        self.try_call(token, method, path, body)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Like [`Self::call`], with a failure as a message safe to print.
+    fn try_call(
+        &self,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, String> {
         let url = format!("{}/api/v4{path}", self.server);
         let response = match (method, body) {
             ("GET", None) => self
@@ -70,19 +82,19 @@ impl GitLab {
             _ => panic!("unsupported fixture request"),
         };
         // Never print API bodies or transport errors: they could echo a token.
-        let mut response =
-            response.unwrap_or_else(|_| panic!("{method} {path}: transport failure"));
-        assert!(
-            response.status().is_success(),
-            "{method} {path}: {}",
-            response.status()
-        );
-        let body = response.body_mut().read_to_string().unwrap();
+        let mut response = response.map_err(|_| format!("{method} {path}: transport failure"))?;
+        if !response.status().is_success() {
+            return Err(format!("{method} {path}: {}", response.status()));
+        }
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|_| format!("{method} {path}: unreadable body"))?;
         // A deletion answers 204 with no body.
         if body.is_empty() {
-            return Value::Null;
+            return Ok(Value::Null);
         }
-        serde_json::from_str(&body).unwrap()
+        serde_json::from_str(&body).map_err(|_| format!("{method} {path}: invalid JSON"))
     }
 
     fn get(&self, token: &str, path: &str) -> Value {
@@ -1145,24 +1157,30 @@ fn caller_fetches_and_checks_a_producer_artifact() {
         TERMINAL.contains(&pipeline["status"].as_str().unwrap())
     });
     if done["status"] != "success" {
-        // The instance is deleted with the job: name what failed first.
-        let jobs = forge.get(admin, &format!("{path}/jobs?include_retried=true"));
-        let jobs: Vec<_> = jobs
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|job| {
-                format!(
-                    "{} {} {}",
-                    job["name"], job["status"], job["failure_reason"]
-                )
+        // The instance is deleted with the job: name what failed first,
+        // and the jobs if they can still be read.
+        let jobs = forge
+            .try_call(
+                admin,
+                "GET",
+                &format!("{path}/jobs?include_retried=true"),
+                None,
+            )
+            .and_then(|jobs| {
+                let jobs = jobs.as_array().ok_or("jobs: not a list")?;
+                Ok(jobs
+                    .iter()
+                    .map(|job| {
+                        format!(
+                            "{} {} {}",
+                            job["name"], job["status"], job["failure_reason"]
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "))
             })
-            .collect();
-        panic!(
-            "producer pipeline {pipeline} {}: {}",
-            done["status"],
-            jobs.join(", ")
-        );
+            .unwrap_or_else(|error| format!("jobs unavailable ({error})"));
+        panic!("producer pipeline {pipeline} {}: {jobs}", done["status"]);
     }
     let record = json!({
         "forge": "gitlab", "server": front,
