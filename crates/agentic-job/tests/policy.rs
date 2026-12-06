@@ -10,6 +10,7 @@ mod probe;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use doc::GITLAB_GUIDE_EXAMPLES;
 use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agentic-job");
@@ -740,16 +741,7 @@ fn a_request_within_the_bounds_prints_its_policy() {
 fn documented_proposals_request_fits_shipped_and_small_bounds() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let docs = std::fs::read_to_string(root.join("docs/workflow.md")).unwrap();
-    let snippet = docs
-        .split("## Proposals from a non-agent job\n")
-        .nth(1)
-        .unwrap()
-        .split("```yaml\n")
-        .nth(1)
-        .unwrap()
-        .split("```")
-        .next()
-        .unwrap();
+    let snippet = doc::example(&docs, "## Proposals from a non-agent job", "```yaml\n");
     let input = |name: &str| {
         snippet
             .lines()
@@ -800,18 +792,9 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let guide = std::fs::read_to_string(root.join("docs/quickstart.md")).unwrap();
-    let section = guide.split_once("\n## GitHub\n").unwrap().1;
-    let section = section.split_once("\n## GitLab\n").unwrap().0;
-    let block = |fence: &str| {
-        section
-            .split(fence)
-            .nth(1)
-            .unwrap()
-            .split("```")
-            .next()
-            .unwrap()
-    };
-    let caller = block("```yaml\n");
+    // The GitHub section's caller, bounds and dispatch command.
+    let add = "### Add the workflow";
+    let caller = doc::example(&guide, add, "```yaml\n");
     // Ordinary CI supplies the same digest-verified analyzer as ingress.
     // Lint the actual example, not a checked-in copy of the caller.
     if let Some(actionlint) = std::env::var_os("ACTIONLINT") {
@@ -873,7 +856,10 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
         assert_eq!(dispatch["type"].as_str(), Some("string"));
         assert_eq!(dispatch["required"].as_bool(), Some(true));
         assert_eq!(with[name].as_str(), Some(expression));
-        assert!(block("```sh\n").contains(&format!("-f {name}=")));
+        assert!(
+            doc::example(&guide, "### Dispatch on an issue", "```sh\n")
+                .contains(&format!("-f {name}="))
+        );
     }
     assert_eq!(with["agent"].as_str(), Some("claude"));
     for name in ["apply-partial", "apply-staged", "inference-register"] {
@@ -916,7 +902,7 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
     let allow = temp.path().join("allow.toml");
     std::fs::write(
         &allow,
-        block("```toml\n").replace("OWNER/REPO", "example-org/example"),
+        doc::example(&guide, add, "```toml\n").replace("OWNER/REPO", "example-org/example"),
     )
     .unwrap();
     // `max-outputs` and `base` are left at the workflow's defaults.
@@ -993,7 +979,8 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
     assert!(stderr.contains("limits.max-requests"), "{stderr}");
     // Use synthetic stand-ins for the repository variables.
     const BROKER: &str = "http://100.64.0.1:18080";
-    assert!(section.contains(&format!("`{BROKER}`")));
+    let connect = doc::section(&guide, "### Connect inference and publication");
+    assert!(connect.contains(&format!("`{BROKER}`")));
     assert_eq!(
         serde_json::from_str::<Vec<String>>(with["agent-runner"].as_str().unwrap()).unwrap(),
         ["self-hosted", "agent-tailnet"]
@@ -1120,14 +1107,6 @@ fn documented_local_check_runs_and_refuses_an_out_of_bounds_request() {
     }
 }
 
-/// The docs/gitlab.md examples run here and in external.rs, by heading and
-/// fence: isolation, comment-only bounds and the deterministic pipeline.
-const GITLAB_GUIDE_EXAMPLES: [(&str, &str); 3] = [
-    ("## Explicit external host isolation", "```toml\n"),
-    ("## Bounds", "```toml\n"),
-    ("## Minimal deterministic pipeline", "```yaml\n"),
-];
-
 /// An unrelated fenced block anywhere in docs/gitlab.md, even one quoting
 /// the example headings, selects the same examples.
 #[test]
@@ -1142,13 +1121,14 @@ fn gitlab_guide_examples_ignore_unrelated_fenced_blocks() {
         .collect();
     let unrelated = [
         format!("```text\n{headings}```\n"),
+        format!("~~~text\n{headings}```\n~~~\n"),
+        format!("````md\n{headings}```toml\n[quoted]\n```\n````\n"),
         "```toml\n[unrelated]\n```\n".to_owned(),
         "```yaml\nunrelated: true\n```\n".to_owned(),
     ];
-    let mut fenced = false;
-    let mut offset = 0;
-    for line in guide.split_inclusive('\n') {
-        for block in unrelated.iter().filter(|_| !fenced) {
+    // Before each line outside a fenced block, and before each block.
+    for offset in doc::parts(&guide).iter().map(|part| part.offset) {
+        for block in &unrelated {
             let changed = format!("{}{block}{}", &guide[..offset], &guide[offset..]);
             for ((heading, fence), expected) in GITLAB_GUIDE_EXAMPLES.iter().zip(expected) {
                 // One of the same kind in the example's own section is related.
@@ -1162,10 +1142,53 @@ fn gitlab_guide_examples_ignore_unrelated_fenced_blocks() {
                 );
             }
         }
-        if line.starts_with("```") {
-            fenced = !fenced;
-        }
-        offset += line.len();
+    }
+}
+
+/// Literal documents with their expected example written out: a fence
+/// closes only on a run of its own character at least as long.
+#[test]
+fn doc_fences_match_their_delimiter() {
+    let cases = [
+        // A tilde fence hides a heading and a triple-backtick line.
+        (
+            "~~~text\n## Bounds\n```\n~~~\n## Bounds\n```toml\nmax_outputs = 1\n```\n",
+            "max_outputs = 1\n",
+        ),
+        // A four-backtick fence quotes a triple-backtick block and heading.
+        (
+            "````md\n## Bounds\n```toml\nfake = true\n```\n````\n\
+             ## Bounds\n```toml\nmax_outputs = 2\n```\n",
+            "max_outputs = 2\n",
+        ),
+        // The same quote inside the selected section is no second example.
+        (
+            "## Bounds\n```toml\nmax_outputs = 3\n```\n\
+             ````md\n```toml\nfake = true\n```\n`````\n## Next\n",
+            "max_outputs = 3\n",
+        ),
+        // A shorter run, or one of the other character, does not close.
+        (
+            "## Bounds\n````toml\n```\n~~~~\nnot = closed\n````\n```toml\nmax_outputs = 4\n```\n",
+            "max_outputs = 4\n",
+        ),
+        // A backtick in a backtick fence's info string opens no fence.
+        (
+            "## Bounds\n```a`b\n```toml\nmax_outputs = 5\n```\n",
+            "max_outputs = 5\n",
+        ),
+        // A block nobody closes runs to the end.
+        (
+            "## Bounds\n```toml\nmax_outputs = 6\n## Next\n",
+            "max_outputs = 6\n## Next\n",
+        ),
+    ];
+    for (doc, expected) in cases {
+        assert_eq!(
+            doc::example(doc, "## Bounds", "```toml\n"),
+            expected,
+            "{doc:?}"
+        );
     }
 }
 

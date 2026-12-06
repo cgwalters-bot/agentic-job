@@ -1104,8 +1104,8 @@ fn documented_gitlab_draft_example_stages_under_its_own_bounds() {
     let jobs = "## Where re-check and apply run";
     let bounds = doc::example(&spec, jobs, "```toml\n");
     let commands = doc::example(&spec, jobs, "```sh\n");
-    let comment_only = doc::example(&guide, "## Bounds", "```toml\n");
-    let pipeline = doc::example(&guide, "## Minimal deterministic pipeline", "```yaml\n");
+    let [_, comment_only, pipeline] =
+        doc::GITLAB_GUIDE_EXAMPLES.map(|(heading, fence)| doc::example(&guide, heading, fence));
     let pipeline = &yaml_rust2::YamlLoader::load_from_str(pipeline).unwrap()[0];
     let guide_policy = pipeline[".agentic-job"]["before_script"]
         .as_vec()

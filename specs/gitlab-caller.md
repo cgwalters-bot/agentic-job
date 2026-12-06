@@ -158,7 +158,10 @@ limit and `deny_unknown_fields` as `Record`
 Its `dispatched_at` and `deadline` are illustrative, and fetch refuses a
 deadline that has passed: a real record sets `dispatched_at` from the time
 the dispatch job dispatches the producer, and `deadline` to a future time
-within the 330-minute lifetime and the fetch job's `timeout`.
+within the 330-minute lifetime and the fetch job's `timeout`. Capture
+`dispatched_at` immediately before the create-pipeline request: a time
+taken after a slow response can fall more than the 2-minute margin after
+the pipeline's `created_at`, and fetch then refuses the pipeline.
 
 ### Re-deriving the record from the API
 
@@ -299,10 +302,11 @@ Only caller jobs, on caller runners, under the caller's bounds:
    ([secrets](../docs/gitlab.md#publisher-secrets-and-lifecycle)).
 
 The guide's pipeline is comment-only, and its
-[bounds](../docs/gitlab.md#bounds) admit no draft: given fetch's receipt,
-the guide's policy command refuses those bounds as not
-`one draft-only GitLab implement target`. This one-draft merge request
-example needs its own caller-owned bounds instead, granting only one
+[bounds](../docs/gitlab.md#bounds) admit no draft. The policy command
+below, with its receipt and output-repository flags kept but the guide's
+bounds and its `--outputs` and `--max-outputs` values substituted, refuses
+them as not `one draft-only GitLab implement target`. This one-draft merge
+request example needs its own caller-owned bounds instead, granting only one
 `create_pull_request` with the patch budgets and the fork, saved as
 `$AJ/bounds.toml`:
 
