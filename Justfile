@@ -126,6 +126,13 @@ world-write-evidence out:
 test-deployed-session:
     cargo test --locked -p agentic-job --test run -- --ignored --exact a_deployed_session_server_attaches_restarts_and_stops
 
+# `sandbox limit` with fake harnesses: needs a systemd manager for this
+# user and AGENTIC_JOB_TEST_SMALL_FS, a small tmpfs it may fill; CI's
+# limit job mounts one. No sandbox in a PID namespace: systemd must see the
+# harness's PID.
+limit-test:
+    cargo test --locked -p agentic-job --test limit -- --ignored
+
 world-write-test:
     cargo test --locked -p agentic-job --bin world-write-evidence --test world_write_worker
 

@@ -55,6 +55,12 @@ on:
           `github-reads: false`
         type: boolean
         default: false
+      agent-memory-max:
+        description: >-
+          Percent of the host's memory, 10 to 95, the agent's run may use, with no swap
+          (run/action.yml's `agent-memory-max`). Empty for no limit
+        type: string
+        default: ""
       job-timeout-minutes:
         description: >-
           The job's `timeout-minutes`, 21 to 7200: the agent's step gets 20 fewer, kept for
@@ -269,4 +275,5 @@ jobs:
           runner-home: ${{ format('{0}/agent-home', runner.temp) }}
           github-token: ${{ inputs.github-reads && github.token || '' }}
           runner-gate: ${{ inputs.runner-gate }}
+          agent-memory-max: ${{ inputs.agent-memory-max }}
           inference-run-token: ${{ secrets.INFERENCE_RUN_TOKEN }}

@@ -377,6 +377,14 @@ on:
           (docs/secure-host.md#the-runner-only-launch-gate). Off until a hosted runner passes it
         type: boolean
         default: false
+      agent-memory-max:
+        description: >-
+          Percent of the agent runner's memory, 10 to 95, that the agent's run may use, with no
+          swap, so that running out kills the agent and not the runner; its samples of free
+          memory, swap, disk and load go into the agent-run artifact (run/action.yml's
+          `agent-memory-max`). Empty, the default, for no limit
+        type: string
+        default: ""
       secure-host-image-artifact-id:
         description: >-
           For testing an unreleased secure-host image: the ID of an artifact of the calling run
@@ -631,6 +639,7 @@ jobs:
       secure-host-image-artifact-id: ${{ inputs.secure-host-image-artifact-id }}
       agent-user: ${{ inputs.agent-user }}
       runner-gate: ${{ inputs.runner-gate }}
+      agent-memory-max: ${{ inputs.agent-memory-max }}
       job-timeout-minutes: ${{ inputs.job-timeout-minutes }}
 
   check:

@@ -28,6 +28,15 @@ inputs:
       controls, no `github-token` and no inference but `external`. Off by default
       until a hosted runner passes it; any value but `true` or `false` stops the step
     default: "false"
+  agent-memory-max:
+    description: >-
+      Percent of the host's memory, 10 to 95, that the run's processes may use together, with no
+      swap, in a scope of the runner's user's systemd manager (`agentic-job sandbox limit`), so
+      that running the host out of memory kills the agent rather than losing the runner. Free
+      memory, swap, disk and load are sampled into the log and resources.tsv of the agent-run
+      artifact, and an annotation names the limit or a full filesystem. Empty, the default, for
+      none
+    default: ""
   github-token:
     description: >-
       Read-only GitHub token the agent gets as GH_TOKEN, for gh and the API; empty gives it none.
@@ -256,6 +265,7 @@ runs:
         AGENTIC_JOB_INFERENCE_RUN_TOKEN: ${{ inputs.inference-run-token }}
         RUNNER_HOME: ${{ inputs.runner-home }}
         RUNNER_GATE: ${{ inputs.runner-gate }}
+        MEMORY_MAX: ${{ inputs.agent-memory-max }}
       run: |
         echo '::group::agent (condensed)'
         state=0
@@ -273,7 +283,15 @@ runs:
           false) ;;
           *) echo '::error::runner-gate must be true or false'; exit 1 ;;
         esac
-        "$binary" run --runner-home "$RUNNER_HOME" --policy "$JOB_DIR/policy.json" --task "$JOB_DIR/task.md" --meta "$JOB_DIR/meta.json" --out "$JOB_DIR/out" "$@" || state=$?
+        # With `agent-memory-max`: the samples go beside out/, which `run`
+        # wants empty, and into its run/ after it, unless nothing may be.
+        [[ "$MEMORY_MAX" =~ ^([1-8][0-9]|9[0-5]|)$ ]] || { echo '::error::agent-memory-max must be empty or a percent from 10 to 95'; exit 1; }
+        limit=()
+        samples=$JOB_DIR/resources.tsv
+        [ -z "$MEMORY_MAX" ] ||
+          limit=("$binary" sandbox limit --memory-max "$MEMORY_MAX" --samples "$samples" --disk "workspace=$GITHUB_WORKSPACE" --disk "temp=$RUNNER_TEMP" --disk tmp=/tmp --)
+        "${limit[@]}" "$binary" run --runner-home "$RUNNER_HOME" --policy "$JOB_DIR/policy.json" --task "$JOB_DIR/task.md" --meta "$JOB_DIR/meta.json" --out "$JOB_DIR/out" "$@" || state=$?
+        [ ! -s "$samples" ] || [ -e "$JOB_DIR/out/secret-at" ] || { mkdir -p "$JOB_DIR/out/run" && cp "$samples" "$JOB_DIR/out/run/"; } || true
         echo '::endgroup::'
         echo "exit=$state" >> "$GITHUB_OUTPUT"
         [ ! -e "$JOB_DIR/out/run/summary.md" ] || cat "$JOB_DIR/out/run/summary.md" >> "$GITHUB_STEP_SUMMARY"

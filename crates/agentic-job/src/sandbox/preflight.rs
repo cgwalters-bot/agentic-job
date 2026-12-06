@@ -348,7 +348,15 @@ fn enough(what: &str, have: u64, want: u64) -> Result<()> {
 
 /// `MemTotal` of /proc/meminfo, in bytes.
 fn mem_total(meminfo: &str) -> Option<u64> {
-    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
+    meminfo_bytes(meminfo, "MemTotal")
+}
+
+/// The field NAME of /proc/meminfo, in bytes.
+pub(super) fn meminfo_bytes(meminfo: &str, name: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| {
+        l.strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with(':'))
+    })?;
     let mut words = line.split_whitespace().skip(1);
     let kib: u64 = words.next()?.parse().ok()?;
     (words.next() == Some("kB")).then(|| kib.saturating_mul(1024))

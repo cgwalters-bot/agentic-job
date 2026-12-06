@@ -2192,6 +2192,33 @@ the patch. `outcome.json` and `summary.json` name them in
 line saying how many. A changed binary file that git tracks, or one the
 agent staged, stays in the patch, and `check` refuses it.
 
+### A run that exhausts its runner
+
+A hosted runner that runs out of memory stops answering GitHub, and the
+job ends as "The hosted runner lost communication with the server" with
+no log and no artifacts. With `agent-memory-max` (a percent of the
+runner's memory, 10 to 95; off by default), the run step runs `run` and
+everything it starts through `agentic-job sandbox limit`, in a scope of
+the runner's user's systemd manager with that `MemoryMax` and no swap.
+When the limit is reached, the kernel kills the scope's largest process,
+usually the agent, and not the runner's; if that is `run` itself, the
+run hands back nothing, but the runner and the samples remain. The
+limit guards against an agent that grows by accident, not one that
+means to escape it: the scope belongs to the agent's own uid, which can
+raise it. The scope's own step checks
+that the kernel holds the limit before `run` starts, and the run fails,
+naming `systemd-run`, where no user manager can give one. Every 180
+seconds the step's log gets a `limit:` line of free memory, free swap,
+load and the free space of the workspace, `RUNNER_TEMP` and `/tmp`, and
+the same numbers go into `resources.tsv` of the `agent-run` artifact,
+which nothing else reads. A run that fails after the limit killed one
+of its processes, or after one of those filesystems filled up, gets an
+error annotation saying which; one that ends well gets a warning. The
+filesystems are looked at every 5 seconds, so one filled and emptied
+again between looks goes unnamed. The limit caps memory only: a full
+disk is named, not prevented. Nothing is
+sent anywhere else.
+
 ### Trying a caller without writes
 
 With `apply-staged: true` (off by default) a run goes through policy,

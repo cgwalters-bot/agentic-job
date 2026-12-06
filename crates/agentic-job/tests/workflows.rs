@@ -3666,6 +3666,7 @@ fn wrapper_forwards_policy_settings_without_reinterpretation() {
         "secure-host-image-artifact-id",
         "agent-user",
         "runner-gate",
+        "agent-memory-max",
     ];
     let inputs = |doc: &yaml_rust2::Yaml| {
         doc["on"]["workflow_call"]["inputs"]
@@ -8185,8 +8186,8 @@ fn the_aggregate_accepts_a_skip_only_under_a_gate_that_said_false() {
         .keys()
         .map(|name| name.as_str().unwrap())
         .filter(|name| {
-            // Disposable forge jobs and the job container's probes are
-            // not required until proven stable.
+            // Disposable forge jobs, the job container's probes and the
+            // memory limit's are not required until proven stable.
             ![
                 "required-checks",
                 "ci",
@@ -8194,6 +8195,7 @@ fn the_aggregate_accepts_a_skip_only_under_a_gate_that_said_false() {
                 "forgejo",
                 "gitlab",
                 "job-container",
+                "limit",
             ]
             .contains(name)
         })
@@ -8923,6 +8925,119 @@ fn the_runner_gate_is_opt_in() {
                 !scripted && variable.is_some_and(|value| value.eq_ignore_ascii_case("true"));
             assert_eq!(got, [gated, !gated], "{scripted} {variable:?}");
         }
+    }
+}
+
+/// The memory limit is opt-in: each input defaults empty, which runs
+/// `run` as before; set, the run step runs it through `sandbox limit`
+/// and keeps the samples in out/run/, unless a secret kept everything back.
+#[test]
+fn the_memory_limit_is_opt_in() {
+    for file in ["agentic-job.yml", "agent.yml"] {
+        let input = &definition(file)["on"]["workflow_call"]["inputs"]["agent-memory-max"];
+        assert_eq!(input["default"].as_str(), Some(""), "{file}");
+    }
+    assert_eq!(
+        definition("run/action.yml")["inputs"]["agent-memory-max"]["default"].as_str(),
+        Some("")
+    );
+    let passes = Regex::new(r"(?m)^ +agent-memory-max: (.+)$").unwrap();
+    for file in ["agentic-job.yml", "agent.yml"] {
+        let values: Vec<String> = passes
+            .captures_iter(&workflow(file))
+            .map(|value| value[1].to_owned())
+            .collect();
+        assert_eq!(values, ["${{ inputs.agent-memory-max }}"], "{file}");
+    }
+    for (value, secret, limited) in [("", false, false), ("85", false, true), ("85", true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("record");
+        executable(
+            &dir.path().join("agentic-job"),
+            "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$RECORD\"\n[ \"$1\" != sandbox ] || printf 'time\\n' > \"$JOB_DIR/resources.tsv\"\nexit 3\n",
+        );
+        if secret {
+            std::fs::create_dir(dir.path().join("out")).unwrap();
+            std::fs::write(dir.path().join("out/secret-at"), "").unwrap();
+        }
+        let result = run_step(
+            "run/action.yml",
+            "Run the agent",
+            dir.path(),
+            &[
+                ("JOB_DIR", path(dir.path())),
+                ("RUNNER_HOME", path(&dir.path().join("agent-home"))),
+                ("RUNNER_GATE", "false"),
+                ("MEMORY_MAX", value),
+                ("GITHUB_WORKSPACE", "/w"),
+                ("RUNNER_TEMP", "/t"),
+                ("RECORD", path(&record)),
+                ("GITHUB_OUTPUT", path(&dir.path().join("output"))),
+                ("GITHUB_STEP_SUMMARY", path(&dir.path().join("summary"))),
+            ],
+        );
+        assert!(result.status.success(), "{value:?}: {result:?}");
+        let args = std::fs::read_to_string(&record).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        let binary = dir.path().join("agentic-job");
+        let samples = dir.path().join("resources.tsv");
+        let mut want = vec![];
+        if limited {
+            want.extend([
+                "sandbox",
+                "limit",
+                "--memory-max",
+                value,
+                "--samples",
+                path(&samples),
+                "--disk",
+                "workspace=/w",
+                "--disk",
+                "temp=/t",
+                "--disk",
+                "tmp=/tmp",
+                "--",
+                path(&binary),
+            ]);
+        }
+        want.extend(["run", "--runner-home"]);
+        assert_eq!(args[..want.len()], want, "{value:?}");
+        assert_eq!(
+            dir.path().join("out/run/resources.tsv").exists(),
+            limited && !secret,
+            "{value:?} {secret}"
+        );
+        // The wrapped command's status is the run's.
+        let output = std::fs::read_to_string(dir.path().join("output")).unwrap();
+        assert!(output.lines().any(|line| line == "exit=3"), "{output}");
+    }
+    // Anything but a percent from 10 to 95 stops the step before `run`.
+    for value in ["85%", "9", "96", "100", " 85", "abc"] {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("record");
+        executable(
+            &dir.path().join("agentic-job"),
+            "#!/bin/bash\ntouch \"$RECORD\"\n",
+        );
+        let result = run_step(
+            "run/action.yml",
+            "Run the agent",
+            dir.path(),
+            &[
+                ("JOB_DIR", path(dir.path())),
+                ("RUNNER_HOME", path(&dir.path().join("agent-home"))),
+                ("RUNNER_GATE", "false"),
+                ("MEMORY_MAX", value),
+                ("RECORD", path(&record)),
+                ("GITHUB_OUTPUT", path(&dir.path().join("output"))),
+            ],
+        );
+        assert!(!result.status.success(), "{value:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("::error::agent-memory-max must be"),
+            "{value:?}: {result:?}"
+        );
+        assert!(!record.exists(), "{value:?}");
     }
 }
 

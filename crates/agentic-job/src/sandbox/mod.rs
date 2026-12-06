@@ -12,6 +12,7 @@ use clap::Subcommand;
 use crate::config::{Config, Egress, HostFile, Sandbox};
 use crate::exit::Exit;
 
+pub mod limit;
 pub mod preflight;
 pub(crate) mod session;
 pub mod setup;
@@ -152,6 +153,12 @@ pub enum Command {
     /// Run secure-host's setup or probes, and add their time to the job summary
     #[command(hide = true)]
     Timed(timed::Args),
+    /// Run the agent under a memory limit, sampling free memory, swap, disk and load, and name what it ran out of
+    #[command(hide = true)]
+    Limit(limit::Args),
+    /// Inside `limit`'s scope: check the limit holds, run the command, count what the limit killed
+    #[command(name = limit::SCOPE_COMMAND, hide = true)]
+    LimitScope(limit::ScopeArgs),
     /// Probe, as the runner's user, the routes a step has before and after the lock; CI's `confined` job runs it
     #[command(hide = true)]
     Probe(probe::Args),
@@ -168,6 +175,8 @@ impl Command {
             Self::Check(args) => check::run(args),
             Self::Preflight(args) => preflight::run(args),
             Self::Timed(args) => timed::run(args),
+            Self::Limit(args) => limit::run(args),
+            Self::LimitScope(args) => limit::scope(args),
             Self::Probe(args) => probe::run(args),
             Self::EgressProxy(args) => proxy::run(args).map(|()| Exit::Success),
         }
