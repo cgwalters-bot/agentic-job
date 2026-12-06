@@ -684,6 +684,10 @@ jobs:
         with:
           node-version: "24"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Compare the Rust sanitizer with pinned gh-aw
+        run: cargo test --locked -p safe-outputs --lib collect::sanitize::tests::matches_gh_aw_sanitizer_core -- --ignored --exact
+        env:
+          AGENTIC_JOB_TEST_GH_AW: ${{ github.workspace }}/gh-aw
       - run: cargo test --locked --test publication -- --ignored
         env:
           AGENTIC_JOB_TEST_GH_AW: ${{ github.workspace }}/gh-aw

@@ -909,11 +909,8 @@ mod tests {
             .any(|tld| host == tld || host.ends_with(&format!(".{tld}")))
     }
 
-    /// Each step against inputs whose output gh-aw's sanitizer gave; the
-    /// collector fixtures (`collect::tests`) cover them together.
-    #[test]
-    fn steps() {
-        let cases: &[(&str, &str)] = &[
+    fn step_cases() -> &'static [(&'static str, &'static str)] {
+        &[
             ("see <!-- hidden --> this", "see  this"),
             ("<!-- a <!-- b --> c --> d", "d"),
             // `.example` is no top-level domain.
@@ -943,12 +940,72 @@ mod tests {
             ("\u{0430}pple", "apple"),
             ("\x1b[31mred\x1b[0m\x07", "red"),
             ("```js\ncode", "```js\ncode\n```"),
-        ];
-        for (input, want) in cases {
+        ]
+    }
+
+    /// Each step against inputs whose output gh-aw's sanitizer gave; the
+    /// collector fixtures (`collect::tests`) cover them together.
+    #[test]
+    fn steps() {
+        for (input, want) in step_cases() {
             assert_eq!(
                 &sanitize(input, 1000, false, &keeps_public),
                 want,
                 "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Node and a gh-aw checkout in AGENTIC_JOB_TEST_GH_AW"]
+    fn matches_gh_aw_sanitizer_core() {
+        use std::{env, path::PathBuf, process::Command};
+
+        let gh_aw =
+            PathBuf::from(env::var_os("AGENTIC_JOB_TEST_GH_AW").expect("set the gh-aw checkout"));
+        let core = gh_aw.join("actions/setup/js/sanitize_content_core.cjs");
+        let core = core
+            .canonicalize()
+            .unwrap_or_else(|err| panic!("{}: {err}", core.display()));
+        let mut cases: Vec<_> = step_cases()
+            .iter()
+            .map(|&(input, _)| (input.to_owned(), 1000))
+            .collect();
+        // Invisible mathematical operators from gh-aw's sanitize_content.test.cjs.
+        cases.extend(('\u{2061}'..='\u{2064}').map(|op| (format!("Hello{op}World"), 1000)));
+        cases.push(("hi @someone and `@example`".into(), 1000));
+        cases.push(("abcdef".into(), 3));
+
+        // Match the Rust link policy, without importing runner-specific
+        // GitHub URLs, command names or reference settings from the environment.
+        let output = Command::new("node")
+            .env_clear()
+            .env("PATH", env::var_os("PATH").expect("PATH for Node"))
+            .env("GH_AW_ALLOWED_DOMAINS", crate::link_domains().join(","))
+            .env("GH_AW_SAFE_OUTPUTS_URLS", "allowed-or-code-region")
+            .args(["-e", r#"
+                globalThis.core = { info() {}, warning() {} };
+                const { sanitizeContentCore } = require(process.argv[1]);
+                const cases = JSON.parse(process.argv[2]);
+                process.stdout.write(JSON.stringify(cases.map(([text, max]) => sanitizeContentCore(text, max))));
+            "#, "--"])
+            .arg(core)
+            .arg(serde_json::to_string(&cases).unwrap())
+            .output()
+            .expect("run gh-aw's sanitizer with Node");
+        assert!(
+            output.status.success(),
+            "gh-aw sanitizer: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected: Vec<String> =
+            serde_json::from_slice(&output.stdout).expect("parse gh-aw sanitizer results");
+        assert_eq!(cases.len(), expected.len(), "gh-aw sanitizer result count");
+        for ((input, max), expected) in cases.iter().zip(expected) {
+            assert_eq!(
+                sanitize(input, *max, true, &keeps_public),
+                expected,
+                "input: {input:?}, limit: {max}"
             );
         }
     }

@@ -64,6 +64,8 @@ see the epic for their status:
   [recommended](https://github.com/cgwalters-forge/agentic-job/issues/5279#issuecomment-7440178365)
   testing the ported check side and GitLab and Forgejo publishers against
   a pinned gh-aw, since GitHub apply already runs gh-aw's handlers.
+  CI compares the Rust sanitizer with the pinned gh-aw sanitizer on
+  the same inputs, without depending on gh-aw at runtime.
 - [#5239](https://github.com/cgwalters-forge/agentic-job/issues/5239) and
   [#5240](https://github.com/cgwalters-forge/agentic-job/issues/5240): docs
   and code slop cleanup.
