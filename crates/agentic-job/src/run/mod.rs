@@ -205,6 +205,9 @@ struct Plan {
     watch: Option<Watch>,
     /// Whether the session nudges the agent on the clock.
     nudges: bool,
+    /// Where the session keeps the agent's resources, sampled late in the
+    /// run, for the transcript; none for a run that samples none.
+    sample_resources: Option<session::Samples>,
     identity: Identity,
     /// What `policy` allowed this run: the target, and where it is cloned
     /// from.
@@ -730,6 +733,7 @@ impl Plan {
             mcp,
             watch,
             nudges,
+            sample_resources,
         } = config.check()?;
         config.check_held()?;
         let asks_watch = watch.is_some();
@@ -893,6 +897,7 @@ impl Plan {
             session: host.session,
             watch,
             nudges,
+            sample_resources: sample_resources.then(session::Samples::default),
             identity: Identity {
                 oidc,
                 run_token,
@@ -1341,6 +1346,7 @@ impl Plan {
             mcp_servers: prepared.mcp.into_iter().collect(),
             watch: self.watch.clone(),
             nudges: self.nudges,
+            sample_resources: self.sample_resources.clone(),
         };
         Ok((options, counter, redactor))
     }
@@ -1659,7 +1665,16 @@ impl Plan {
             }
             return Err(err);
         }
-        staging.publish(&self.out, stopped)?;
+        // Packed from the session's memory, never through a file where
+        // the agent can write: its typed counts need no gate.
+        let resources: Vec<_> = self
+            .sample_resources
+            .as_ref()
+            .and_then(session::Samples::jsonl)
+            .map(|jsonl| (session::RESOURCES_FILE, jsonl))
+            .into_iter()
+            .collect();
+        staging.publish_with(&self.out, stopped, &resources)?;
         eprintln!(
             "The agent {} ended: {}. Redacted {} string(s).",
             self.kind.as_str(),

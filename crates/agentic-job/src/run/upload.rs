@@ -396,13 +396,31 @@ impl Staging {
         Ok(warnings)
     }
 
-    /// Packs the transcript into FILE.
-    fn pack(&self, file: &Path) -> Result<()> {
+    /// Packs the transcript into FILE, with MEMBERS, which hold only what
+    /// the run itself made and so are not staged or redacted, in place of
+    /// any staged file of the same name.
+    fn pack(&self, file: &Path, members: &[(&str, Vec<u8>)]) -> Result<()> {
         let failed = || format!("writing {}", file.display());
         let out = std::fs::File::create(file).with_context(failed)?;
         let encoder = zstd::Encoder::new(out, COMPRESSION_LEVEL).with_context(failed)?;
         let mut archive = tar::Builder::new(encoder);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        for (name, content) in members {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(FILE_MODE);
+            header.set_mtime(now);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, name, content.as_slice())
+                .with_context(failed)?;
+        }
         for (name, path) in Self::files(&self.transcript())? {
+            if members.iter().any(|(member, _)| *member == name) {
+                continue;
+            }
             let mut file = Self::open(&path)?;
             let size = file.size();
             let mut header = tar::Header::new_gnu();
@@ -436,12 +454,23 @@ impl Staging {
     /// [`Staging::check`], and not once STOPPED is set: a run that was
     /// told to stop publishes nothing.
     pub fn publish(&self, out: &Path, stopped: &AtomicBool) -> Result<()> {
+        self.publish_with(out, stopped, &[])
+    }
+
+    /// Like [`Staging::publish`], with MEMBERS added to the transcript as
+    /// [`Staging::pack`] adds them.
+    pub fn publish_with(
+        &self,
+        out: &Path,
+        stopped: &AtomicBool,
+        members: &[(&str, Vec<u8>)],
+    ) -> Result<()> {
         refuse_earlier_results(out)?;
         let [run, transcript, safe_outputs] = published(out);
         // Packed beside its place and moved there whole, so that a
         // transcript half written is never what is uploaded.
         let packed = self.root.join(TRANSCRIPT_FILE);
-        self.pack(&packed)?;
+        self.pack(&packed, members)?;
         let moves = [
             (self.run(), run, true),
             (packed, transcript, true),
@@ -594,6 +623,34 @@ mod tests {
         let err = again.publish(out.out(), &GO).unwrap_err();
         assert!(format!("{err:#}").contains("earlier run"), "{err:#}");
         assert!(refuse_earlier_results(out.out()).is_err());
+    }
+
+    /// A member from memory is packed without being written: a staged
+    /// transcript directory replaced by a link to one that holds a file
+    /// of its name leaves that file as it was, and out of the archive.
+    #[test]
+    fn members_are_packed_not_written() {
+        let out = Out::new();
+        let elsewhere = out.dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("resources.jsonl"), "kept\n").unwrap();
+        std::fs::remove_dir_all(out.staging.transcript()).unwrap();
+        symlink(&elsewhere, out.staging.transcript()).unwrap();
+        out.staging
+            .publish_with(
+                out.out(),
+                &GO,
+                &[("resources.jsonl", b"{\"n\":1}\n".to_vec())],
+            )
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(elsewhere.join("resources.jsonl")).unwrap(),
+            "kept\n"
+        );
+        assert_eq!(
+            unpack(&out.out().join(TRANSCRIPT_FILE)),
+            [("resources.jsonl".to_owned(), "{\"n\":1}\n".to_owned())]
+        );
     }
 
     #[test]

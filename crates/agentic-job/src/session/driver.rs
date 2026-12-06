@@ -104,6 +104,7 @@ use super::digest::{self, Dir};
 use super::permission::{self, Policy, Request, pick_option};
 use super::process::{self, Launch};
 use super::provider::{self, Class};
+use super::sampler::{Sampler, Samples};
 use super::steer::{self, Seen, Watch};
 use super::transcript::{Log, Tap, set_stop};
 use crate::exit::Exit;
@@ -475,11 +476,17 @@ pub struct Options {
     /// Whether the agent is nudged halfway through the timeout and before
     /// its end (`budget::timed`).
     pub nudges: bool,
+    /// Where the session keeps the agent's resources, sampled late in the
+    /// run (`sampler`), with each budget notice logged; none for neither.
+    pub sample_resources: Option<Samples>,
 }
 
 /// Watches the budget for the whole run, from before the session exists:
 /// the limit stops it through STOP, the rest reaches the session as nudges,
-/// and so do the TIMED ones when their time comes.
+/// and so do the TIMED ones when their time comes. With LOG_NOTICES, each
+/// notice is logged with the minute it fell due, and whether the agent
+/// takes notices; the digest logs one that was sent as it is sent.
+#[allow(clippy::too_many_arguments)]
 async fn watch_budget(
     limits: Limits,
     timed: Vec<Timed>,
@@ -488,6 +495,7 @@ async fn watch_budget(
     stop: watch::Sender<Option<Stop>>,
     nudges: mpsc::UnboundedSender<Nudge>,
     first_request_deadline: Arc<OnceLock<tokio::time::Instant>>,
+    log_notices: Option<bool>,
 ) {
     let worker_subagents = limits.worker_subagents.clone();
     let mut budget = Budget::new(limits);
@@ -516,7 +524,20 @@ async fn watch_budget(
         // The session may be over: nobody is left to nudge.
         let _ = match budget.check(&usage) {
             Some(Signal::Stop(why)) => return set_stop(&stop, why),
-            Some(Signal::Notice { label, text }) => nudges.send(Nudge::Notice { label, text }),
+            Some(Signal::Notice { label, text }) => {
+                if let Some(takes) = log_notices {
+                    let minute = usage.elapsed.as_secs() / 60;
+                    let skipped = if takes {
+                        ""
+                    } else {
+                        " (the agent takes no notices)"
+                    };
+                    tap.log(&[format!(
+                        "budget notice {label} due at minute {minute}{skipped}"
+                    )]);
+                }
+                nudges.send(Nudge::Notice { label, text })
+            }
             Some(Signal::HandBack { why, text, window }) => {
                 nudges.send(Nudge::HandBack { why, text, window })
             }
@@ -607,6 +628,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         mcp_servers,
         watch,
         nudges,
+        sample_resources,
     } = opts;
     // A cap that nothing counts would be no cap, and silently: the
     // caller drops it, knowing so, or supplies the count.
@@ -691,7 +713,9 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         stop_tx,
         nudge_tx,
         first_request_deadline.clone(),
+        sample_resources.as_ref().map(|_| spec.notices),
     ));
+    let sampled_from = tokio::time::Instant::now();
     // Whatever the agent left in its group goes before anything reads its
     // files.
     let ended = match process::spawn(&argv, &env) {
@@ -702,6 +726,16 @@ pub async fn run(opts: Options) -> Result<RunResult> {
                 stderr,
             } = streams;
             let stderr = tokio::spawn(drain_stderr(stderr, tap.clone()));
+            let sampler = sample_resources.map(|samples| {
+                let sampler = Sampler {
+                    group: agent.group(),
+                    work: cwd.clone(),
+                    out: out.clone(),
+                    samples,
+                };
+                let tap = tap.clone();
+                tokio::spawn(sampler.run(sampled_from, move |lines| tap.log(lines)))
+            });
             let mut deadline = stop_rx.clone();
             let signals = Signals {
                 stop: stop_rx,
@@ -724,6 +758,9 @@ pub async fn run(opts: Options) -> Result<RunResult> {
                 result = drive(&mut agent, (stdin, stdout), &tap, task, permissions, signals) => result,
             };
             watcher.abort();
+            if let Some(sampler) = sampler {
+                sampler.abort();
+            }
             if *deadline.borrow() == Some(Stop::NoRequests) {
                 ended = Ended::stopped(&Stop::NoRequests, false);
                 exited = None;

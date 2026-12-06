@@ -61,6 +61,8 @@ pub struct Checked {
     pub watch: Option<Duration>,
     /// Whether the agent is nudged on the clock (`[session] nudges`).
     pub nudges: bool,
+    /// Whether the session samples resources (`[session] sample-resources`).
+    pub sample_resources: bool,
 }
 
 /// The limits, with the proxy's part in them checked: a cap on model
@@ -382,6 +384,7 @@ impl Config {
             mcp,
             watch: steer::interval(&self.session)?,
             nudges: self.session.nudges,
+            sample_resources: self.session.sample_resources,
         })
     }
 }
@@ -530,9 +533,14 @@ mod tests {
         );
         assert_eq!(fake.host.session, None);
         assert_eq!(fake.watch, None);
-        assert!(!fake.nudges);
+        assert!(!fake.nudges && !fake.sample_resources);
         let nudged = checked(&format!("{FAKE}{CAPPED}[session]\nnudges = true\n")).unwrap();
         assert!(nudged.nudges);
+        let sampled = checked(&format!(
+            "{FAKE}{CAPPED}[session]\nsample-resources = true\n"
+        ))
+        .unwrap();
+        assert!(sampled.sample_resources && !sampled.nudges);
         // The bounds themselves are steer's to test.
         let watched = checked(&format!(
             "{FAKE}{CAPPED}[session]\nwatch-item = true\nwatch-seconds = 30\n"

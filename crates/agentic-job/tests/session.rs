@@ -163,6 +163,8 @@ struct Setup<'a> {
     watch: Option<Watch>,
     /// Whether the agent is nudged on the clock.
     nudges: bool,
+    /// Whether budget notices are logged and resources sampled.
+    sample_resources: bool,
     files: &'a [(&'a str, &'a str)],
     timeout_s: u64,
     budget_aic: Option<f64>,
@@ -739,6 +741,9 @@ fn run(mode: &[&str], setup: Setup) -> Run {
         mcp_servers: Vec::new(),
         watch: setup.watch,
         nudges: setup.nudges,
+        sample_resources: setup
+            .sample_resources
+            .then(agentic_job::session::Samples::default),
     };
     let mut builder = if setup.advance_startup_clock || rate_responses.is_some() {
         tokio::runtime::Builder::new_current_thread()
@@ -1409,6 +1414,7 @@ fn a_cap_nothing_counts_is_refused() {
         mcp_servers: Vec::new(),
         watch: None,
         nudges: false,
+        sample_resources: None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1537,6 +1543,43 @@ fn notices_as_the_budget_goes() {
     assert_eq!(r.digest().notices, ["60%", "80%"]);
     assert_eq!(r.result["handed_back"], false);
     assert_eq!(r.result["limits"]["max_requests"], MAX_REQUESTS);
+}
+
+/// With `sample-resources`, each budget notice is logged when it comes
+/// due, also for an agent that is not sent it; without, none is.
+#[test]
+fn budget_notices_logged_when_sampling() {
+    let script = format!(
+        r#"[{}, {{"sleep": 2}}, {{"say": "Done."}}]"#,
+        use_requests(60)
+    );
+    let cases = [
+        (false, false, None),
+        (true, false, Some("budget notice 60% due at minute 0\n")),
+        (
+            true,
+            true,
+            Some("budget notice 60% due at minute 0 (the agent takes no notices)\n"),
+        ),
+    ];
+    for (sample_resources, no_notices, want) in cases {
+        let r = run(
+            SCRIPT_MODE,
+            Setup {
+                files: &[("script.json", &script)],
+                timeout_s: 60,
+                count_requests: true,
+                sample_resources,
+                no_notices,
+                ..Setup::default()
+            },
+        );
+        assert_result(&r, 0, "success");
+        match want {
+            Some(line) => assert!(r.log.contains(line), "{}", r.log),
+            None => assert!(!r.log.contains("budget notice"), "{}", r.log),
+        }
+    }
 }
 
 /// An agent that isn't known to queue a prompt behind its turn is sent

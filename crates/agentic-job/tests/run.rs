@@ -1046,6 +1046,42 @@ fn a_run_from_clone_to_the_end_of_its_run() {
     assert!(!job.path("out/safe-outputs").exists());
 }
 
+/// A sampling run's transcript takes resources from the session, not
+/// from a file of that name in the agent's tree: a link left there is
+/// neither followed nor published, and a run that ends before the first
+/// snapshot has no resources file.
+#[test]
+fn sampled_resources_are_not_read_from_the_agents_tree() {
+    let proxy = Proxy::start();
+    proxy.admit_unproven();
+    let job = Job::new("resources-link");
+    job.own_repository();
+    let outside = job.path("outside.txt");
+    std::fs::write(&outside, "not-a-resource-sample").unwrap();
+    let harness = job.path("out/work/harness");
+    std::fs::create_dir_all(&harness).unwrap();
+    std::os::unix::fs::symlink(&outside, harness.join("resources.jsonl")).unwrap();
+    let config = format!(
+        "{}[session]\nsample-resources = true\n",
+        own_config(&plain(&proxy))
+    );
+    let got = job.own_run(&config);
+    assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
+    let transcript = job.transcript();
+    assert!(
+        transcript
+            .iter()
+            .all(|(name, content)| name != "resources.jsonl"
+                && !contains(content, "not-a-resource-sample")),
+        "{:?}",
+        transcript.iter().map(|(name, _)| name).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "not-a-resource-sample"
+    );
+}
+
 /// `register = "external"`: the run asks the broker for nothing, holds
 /// no credential to end, and says so in its record; a request cap, which
 /// nothing would count, is refused before anything starts.

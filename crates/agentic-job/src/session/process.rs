@@ -163,6 +163,11 @@ impl Agent {
         Diagnostics { group: self.group }
     }
 
+    /// Its process group, which it leads.
+    pub(super) fn group(&self) -> Option<Pid> {
+        self.group
+    }
+
     /// Waits for the process to exit.
     pub async fn wait(&mut self) -> std::io::Result<ExitStatus> {
         self.child.wait().await

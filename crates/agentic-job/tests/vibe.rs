@@ -452,6 +452,7 @@ assert all(p.api_base.endswith("/mistral/v1") and not p.api_key_env_var for p in
             mcp_servers: Vec::new(),
             watch: None,
             nudges: false,
+            sample_resources: None,
         }))
         .unwrap();
     assert_eq!(

@@ -453,6 +453,9 @@ pub struct Session {
     /// run's timeout and before its end, as an update of the item is
     /// sent (`session::budget::timed`). Off by default.
     pub nudges: bool,
+    /// Whether the session logs each budget notice and, late in the run,
+    /// snapshots the agent's resources (`session::sampler`). Off by default.
+    pub sample_resources: bool,
 }
 
 #[cfg(test)]

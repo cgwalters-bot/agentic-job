@@ -50,6 +50,7 @@ mod driver;
 pub mod permission;
 pub mod process;
 pub mod provider;
+pub mod sampler;
 pub mod steer;
 pub mod transcript;
 pub mod vibe;
@@ -63,6 +64,7 @@ pub use driver::{
 };
 pub use permission::Policy;
 pub use process::Launch;
+pub use sampler::{RESOURCES_FILE, Samples};
 pub use transcript::{ACP_LOG, Log, Record, STDERR_LOG};
 
 #[derive(Debug, clap::Subcommand)]

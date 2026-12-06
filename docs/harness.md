@@ -180,6 +180,20 @@ through `timeout-minutes` and to wrap up at five-sixths. This is off by default,
 doesn't require an item watch, and only works with adapters that accept live
 updates. Check `notices` in `summary.json` to see which nudges were sent.
 
+### Resource samples
+
+Set `sample-resources = true` in `[session]` to diagnose a run whose runner is
+lost late in the agent's step. The job's log then shows the minute each budget
+notice falls due, including for an agent that is not sent notices. From minute
+40, every two minutes and at most 160 times, the log also gets a numbered
+`resources #N` line. Each line gives the agent's process counts and resident
+memory, the host's free memory and swap, OOM kills, CPU pressure, and free disk
+where the agent works and where the run writes. The lines hold only counts.
+Watch the job's live log to read them while the step runs; whether GitHub keeps
+them in the archived log of a lost runner has not been checked. A run that ends
+also has them in `resources.jsonl` in its transcript, packed from memory; a
+run that ends before minute 40 has no such file. This is off by default.
+
 ## A second agent
 
 Current runs reject `[child-agent]` and don't provision a child for `acp-drive`.
