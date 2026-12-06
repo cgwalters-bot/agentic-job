@@ -613,6 +613,9 @@ struct GitlabTls {
     server: String,
     address: std::net::SocketAddr,
     requests: std::sync::mpsc::Receiver<String>,
+    /// Ready once a connection's read or write has waited a poll for its
+    /// client.
+    waiting: std::sync::mpsc::Receiver<()>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -637,6 +640,7 @@ struct BoundedTcp {
     tcp: std::net::TcpStream,
     deadline: std::time::Instant,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    waiting: std::sync::mpsc::SyncSender<()>,
 }
 
 impl BoundedTcp {
@@ -656,7 +660,10 @@ impl BoundedTcp {
                 return Err(ErrorKind::TimedOut.into());
             }
             match op(&mut self.tcp, left.min(TLS_POLL)) {
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    // Already signalled, or nobody listening.
+                    let _ = self.waiting.try_send(());
+                }
                 result => return result,
             }
         }
@@ -685,6 +692,31 @@ impl std::io::Write for BoundedTcp {
     }
 }
 
+/// The common name, and whole subject, of [`GitlabTls`]'s certificate:
+/// already lowercase and without spaces, so its canonical form for
+/// [`subject_hash`] is its own encoding.
+const TLS_FIXTURE_CN: &str = "gitlab-fixture";
+
+/// The name OpenSSL's `c_rehash` gives a certificate whose subject is CN
+/// alone in a CA directory: the first four bytes, little-endian, of the
+/// SHA-1 of the subject's RDNs as a canonical UTF8String, then `.0`.
+fn subject_hash(cn: &str) -> String {
+    const COMMON_NAME: [u8; 5] = [0x06, 0x03, 0x55, 0x04, 0x03];
+    const UTF8_STRING: u8 = 0x0c;
+    const SEQUENCE: u8 = 0x30;
+    const SET: u8 = 0x31;
+    let der = |tag: u8, body: &[u8]| {
+        let len = u8::try_from(body.len()).ok().filter(|len| *len < 0x80);
+        let len = len.expect("a short-form DER length");
+        [&[tag, len], body].concat()
+    };
+    let value = der(UTF8_STRING, cn.as_bytes());
+    let rdn = der(SET, &der(SEQUENCE, &[&COMMON_NAME[..], &value].concat()));
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &rdn);
+    let hash = u32::from_le_bytes(digest.as_ref()[..4].try_into().unwrap());
+    format!("{hash:08x}.0")
+}
+
 /// Start [`GitlabTls`], writing its certificate to DIR.
 fn gitlab_tls(dir: &Path) -> GitlabTls {
     gitlab_tls_within(dir, TLS_CLIENT_TIMEOUT)
@@ -694,13 +726,19 @@ fn gitlab_tls(dir: &Path) -> GitlabTls {
 fn gitlab_tls_within(dir: &Path, limit: std::time::Duration) -> GitlabTls {
     use std::io::{BufRead, Write};
     use tokio_rustls::rustls::{self, pki_types};
-    let key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
-    std::fs::write(dir.join("ca.pem"), key.cert.pem()).unwrap();
-    let private = pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, TLS_FIXTURE_CN);
+    let signing_key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&signing_key).unwrap();
+    std::fs::write(dir.join("ca.pem"), cert.pem()).unwrap();
+    let private = pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
     let config = std::sync::Arc::new(
         rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_single_cert(vec![key.cert.der().clone()], private.into())
+            .with_single_cert(vec![cert.der().clone()], private.into())
             .unwrap(),
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -708,18 +746,16 @@ fn gitlab_tls_within(dir: &Path, limit: std::time::Duration) -> GitlabTls {
     // Polled, so stopping needs no wake-up connection.
     listener.set_nonblocking(true).unwrap();
     let (send, requests) = std::sync::mpsc::channel();
+    let (waited, waiting) = std::sync::mpsc::sync_channel(1);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = stop.clone();
     let thread = std::thread::spawn(move || {
         while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
             let tcp = match listener.accept() {
                 Ok((tcp, _)) => tcp,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(TLS_POLL);
-                    continue;
-                }
-                // As `incoming().flatten()` would: a failed accept is no
-                // reason to stop serving.
+                // Nothing to accept yet, or, as `incoming().flatten()`
+                // would have it, a failed accept that is no reason to stop
+                // serving.
                 Err(_) => {
                     std::thread::sleep(TLS_POLL);
                     continue;
@@ -730,6 +766,7 @@ fn gitlab_tls_within(dir: &Path, limit: std::time::Duration) -> GitlabTls {
                 tcp,
                 deadline: std::time::Instant::now() + limit,
                 stop: stopped.clone(),
+                waiting: waited.clone(),
             };
             let connection = rustls::ServerConnection::new(config.clone()).unwrap();
             let mut stream = std::io::BufReader::new(rustls::StreamOwned::new(connection, tcp));
@@ -766,6 +803,7 @@ fn gitlab_tls_within(dir: &Path, limit: std::time::Duration) -> GitlabTls {
     GitlabTls {
         server: format!("https://{address}"),
         requests,
+        waiting,
         address,
         stop,
         thread: Some(thread),
@@ -779,17 +817,17 @@ fn gitlab_fetch_trusts_the_named_authority_file_and_without_it_refuses_the_serve
     let tls = gitlab_tls(dir);
     let (server, requests) = (&tls.server, &tls.requests);
     gitlab_record(dir, server);
-    let fetch = |ca: Option<&str>| {
+    // A CA directory as OpenSSL looks one up, by subject hash.
+    let certs = dir.join("certs");
+    std::fs::create_dir(&certs).unwrap();
+    std::fs::copy(dir.join("ca.pem"), certs.join(subject_hash(TLS_FIXTURE_CN))).unwrap();
+    let fetch = |env: &[(&str, &Path)]| {
         // `gitlab_caller` clears an inherited AGENTIC_JOB_GITLAB_CA_FILE,
-        // so only CA below sets it.
+        // and this an inherited bundle override, so only ENV sets them.
         let mut command = gitlab_caller(BIN, dir, "5001");
-        // System-bundle overrides a job image may carry. They name the
-        // fixture's own authority, so fetch would trust the server in both
-        // cases if it honored them.
-        command
-            .env("SSL_CERT_FILE", "ca.pem")
-            .env("SSL_CERT_DIR", dir);
         for name in [
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
             "http_proxy",
             "https_proxy",
             "all_proxy",
@@ -799,13 +837,11 @@ fn gitlab_fetch_trusts_the_named_authority_file_and_without_it_refuses_the_serve
         ] {
             command.env_remove(name);
         }
+        command.envs(env.iter().copied());
         command
             .args(GITLAB_FETCH)
             .env("CI_SERVER_URL", server)
             .env("GITLAB_READ_TOKEN", "read-only-fixture");
-        if let Some(ca) = ca {
-            command.env("AGENTIC_JOB_GITLAB_CA_FILE", ca);
-        }
         let output = command.output().unwrap();
         status(&output, 2);
         assert!(!dir.join("receipt.json").exists());
@@ -813,7 +849,7 @@ fn gitlab_fetch_trusts_the_named_authority_file_and_without_it_refuses_the_serve
     };
     // Trusted: the API answers, and the empty job list is refused on its
     // merits, not for transport.
-    let stderr = fetch(Some("ca.pem"));
+    let stderr = fetch(&[("AGENTIC_JOB_GITLAB_CA_FILE", Path::new("ca.pem"))]);
     assert!(
         stderr.contains("dispatch job is not in the caller pipeline"),
         "{stderr}"
@@ -823,13 +859,22 @@ fn gitlab_fetch_trusts_the_named_authority_file_and_without_it_refuses_the_serve
         path.starts_with("/api/v4/projects/11/pipelines/5001/jobs?"),
         "{path}"
     );
-    // The built-in roots, not the ambient bundle, decide: they do not trust
-    // the instance's own authority, and the handshake fails for that cause,
-    // not because the server went away.
-    let stderr = fetch(None);
-    assert!(stderr.contains("reading external GitLab API"), "{stderr}");
-    assert!(stderr.contains("UnknownIssuer"), "{stderr}");
-    assert!(requests.try_recv().is_err());
+    // System-bundle overrides a job image may carry, each naming the
+    // fixture's own authority. The built-in roots, not the ambient bundle,
+    // decide: they do not trust the instance's own authority, and the
+    // handshake fails for that cause, not because the server went away.
+    for ambient in [
+        ("SSL_CERT_FILE", Path::new("ca.pem")),
+        ("SSL_CERT_DIR", &certs),
+    ] {
+        let stderr = fetch(&[ambient]);
+        assert!(
+            stderr.contains("reading external GitLab API"),
+            "{ambient:?}: {stderr}"
+        );
+        assert!(stderr.contains("UnknownIssuer"), "{ambient:?}: {stderr}");
+        assert!(requests.try_recv().is_err(), "{ambient:?}");
+    }
 }
 
 /// The start of a TLS handshake record announcing almost 16 KiB, so the
@@ -898,12 +943,14 @@ fn gitlab_tls_fixture_bounds_each_connection_and_its_teardown() {
     );
     // Waiting to accept, it stops without a wake-up connection.
     drop_within_bound(tls);
-    // Mid-connection with a stalled client, it stops well before the
-    // connection's deadline.
+    // Mid-connection, waiting on a stalled client, it stops well before
+    // the connection's deadline.
     let tls = gitlab_tls(dir);
     let mut client = std::net::TcpStream::connect(tls.address).unwrap();
     client.write_all(&TLS_RECORD_HEADER).unwrap();
-    std::thread::sleep(10 * TLS_POLL);
+    tls.waiting
+        .recv_timeout(TLS_BOUND)
+        .expect("the loopback GitLab TLS server waiting on the stalled client");
     drop_within_bound(tls);
 }
 
