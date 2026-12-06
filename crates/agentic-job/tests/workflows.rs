@@ -5714,56 +5714,6 @@ noop = {{ max = 1 }}
             .unwrap()
             .contains("has-patch=false")
     );
-    let got = run_step(
-        "check.yml",
-        "Put the patch beside the ingested outputs",
-        check_root,
-        &[
-            ("JOB_DIR", path(&check_job)),
-            ("GH_AW_TMP", path(check_root)),
-            ("RUNNER_TEMP", path(check_root)),
-        ],
-    );
-    assert!(got.status.success(), "{got:?}");
-    // Model submit's artifact download with the actual staged files. None
-    // of these routes should reach the forge, even with a valid upload.
-    fs::create_dir(root.join("bin")).unwrap();
-    std::os::unix::fs::symlink(BIN, root.join("bin/agentic-job")).unwrap();
-    fs::create_dir(root.join("checked")).unwrap();
-    for file in ["policy.json", "agent_output.json"] {
-        fs::copy(check_root.join(file), root.join("checked").join(file)).unwrap();
-    }
-    for (check, agent, verdict) in [
-        ("failure", "0", "APPROVE"),
-        ("skipped", "0", "APPROVE"),
-        ("success", "1", "APPROVE"),
-        ("success", "0", ""),
-    ] {
-        fs::write(&output, "").unwrap();
-        let got = run_step(
-            "review.yml",
-            "Submit the checked verdict as the review",
-            root,
-            &[
-                ("RUNNER_TEMP", path(root)),
-                ("GITHUB_OUTPUT", path(&output)),
-                ("PULL", "12"),
-                ("GITHUB_REPOSITORY", repo),
-                ("HEAD_SHA", checked_head),
-                ("BASE", "main"),
-                ("REAL_REVIEWS", "true"),
-                ("REVIEW_DRAFT_CLASSIFIER", mode),
-                ("CHECK_RESULT", check),
-                ("AGENT_EXIT", agent),
-                ("VERDICT", verdict),
-                ("GH_TOKEN", "fixture"),
-                ("GITHUB_API_URL", "https://127.0.0.1:1"),
-                ("GITHUB_RUN_ID", "42"),
-            ],
-        );
-        assert!(got.status.success(), "{got:?}");
-        assert_eq!(fs::read_to_string(&output).unwrap(), "review-url=\n");
-    }
 
     let mut over = result.clone();
     over[0]["body"] = json!(format!("{body}x"));
@@ -7723,7 +7673,23 @@ fn unavailable_carry_policy_routes_to_fresh_review() {
         carry_upload["with"]["path"].as_str(),
         Some(".agentic-job/policy.json")
     );
+    // An error or a stall in the optional upload ends the policy job's last
+    // step, after the mandatory upload, well within the job's deadline.
     assert_eq!(carry_upload["continue-on-error"].as_bool(), Some(true));
+    let [.., mandatory, last] = policy["jobs"]["policy"]["steps"]
+        .as_vec()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("the policy job has too few steps")
+    };
+    assert_eq!(mandatory["id"].as_str(), Some("policy"));
+    assert_eq!(last["id"].as_str(), Some("carry-policy"));
+    let stall = carry_upload["timeout-minutes"].as_i64().unwrap();
+    let deadline = policy["jobs"]["policy"]["timeout-minutes"]
+        .as_i64()
+        .unwrap();
+    assert!(stall > 0 && stall * 10 <= deadline, "{stall} of {deadline}");
     let carry = &jobs["submit-carry"];
     let step = |id| {
         carry["steps"]

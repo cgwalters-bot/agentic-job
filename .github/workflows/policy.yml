@@ -1180,10 +1180,13 @@ jobs:
             .agentic-job/dispatch-review.json
           retention-days: 30
           if-no-files-found: error
-      # Losing the carry upload must not take away the fresh review's policy.
+      # Losing the carry upload must not take away the fresh review's policy:
+      # an error or a stall leaves no ID, which review.yml routes to fresh
+      # review, and the timeout keeps a stall within the job's deadline.
       - id: carry-policy
         if: ${{ inputs.review && inputs.review-carry-policy && steps.event.outputs.admitted == 'true' }}
         continue-on-error: true
+        timeout-minutes: 2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact-prefix }}agentic-job-carry-policy-${{ github.run_attempt }}

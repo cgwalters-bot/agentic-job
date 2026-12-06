@@ -1203,6 +1203,21 @@ mod tests {
                 format!("review-url={REVIEW_URL}\n")
             );
         }
+        // The same staged upload is not submitted after a failed or skipped
+        // check, a failed agent or a noop.
+        for change in [
+            ("CHECK_RESULT", "failure"),
+            ("CHECK_RESULT", "skipped"),
+            ("AGENT_EXIT", "1"),
+            ("VERDICT", ""),
+        ] {
+            fs::write(&step_output, "").unwrap();
+            let fixture = Fake::default();
+            let changes = [classified.as_slice(), &[change]].concat();
+            submit("--accepted", &accepted, &changes, &fixture).unwrap();
+            assert!(fixture.posted.borrow().is_empty(), "{change:?}");
+            assert_eq!(fs::read_to_string(&step_output).unwrap(), "review-url=\n");
+        }
         fs::remove_file(checked_dir.join("policy.json")).unwrap();
         let fixture = Fake::default();
         let err = submit("--accepted", &accepted, &CLASSIFIER, &fixture).unwrap_err();
