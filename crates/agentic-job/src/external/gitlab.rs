@@ -523,13 +523,16 @@ fn roots() -> Result<ureq::tls::RootCerts> {
     };
     let pem = crate::files::read_regular(Path::new(&path), MAX_CA_FILE)
         .with_context(|| format!("reading {CA_FILE_ENV}"))?;
-    let certs = ureq::tls::parse_pem(&pem)
-        .filter_map(|item| match item {
-            Ok(ureq::tls::PemItem::Certificate(cert)) => Some(cert),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let certs = crate::sandbox::setup::agents::pem_certificates(&pem);
     ensure!(!certs.is_empty(), "{CA_FILE_ENV} holds no certificate");
+    // ureq drops a certificate whose DER is no trust anchor, so a bundle
+    // of only those would fail every handshake as an unknown issuer.
+    let (usable, _) = tokio_rustls::rustls::RootCertStore::empty().add_parsable_certificates(
+        certs
+            .iter()
+            .map(|cert| tokio_rustls::rustls::pki_types::CertificateDer::from(cert.der())),
+    );
+    ensure!(usable > 0, "{CA_FILE_ENV} holds no usable certificate");
     Ok(ureq::tls::RootCerts::new_with_certs(&certs))
 }
 
@@ -542,6 +545,7 @@ fn api(server: &str, token: String, deadline: DateTime<Utc>, roots: ureq::tls::R
         // storage, which gets it without the read token.
         storage: STORAGE.to_owned(),
         accept: ACCEPT,
+        name: "GitLab",
         roots,
     }
 }

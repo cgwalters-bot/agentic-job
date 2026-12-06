@@ -517,13 +517,26 @@ fn gitlab_caller(program: &str, dir: &Path, pipeline: &str) -> Command {
     command
 }
 
-#[test]
-fn gitlab_fetch_refuses_another_caller_pipeline_and_a_missing_token_before_any_request() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
+const GITLAB_FETCH: [&str; 11] = [
+    "external-fetch",
+    "--forge",
+    "gitlab",
+    "--record",
+    "record.json",
+    "--archive",
+    "raw.zip",
+    "--outputs",
+    "raw",
+    "--receipt",
+    "receipt.json",
+];
+
+/// Write `record.json` in DIR: caller pipeline 5001 of project 11 on
+/// SERVER, dispatched now.
+fn gitlab_record(dir: &Path, server: &str) {
     let now = chrono::Utc::now();
     let record = json!({
-        "forge": "gitlab", "server": "https://gitlab.example.com",
+        "forge": "gitlab", "server": server,
         "caller_project": "group/caller", "caller_project_id": 11, "caller_pipeline_id": 5001, "caller_job_id": 90001,
         "profile_commit": "1".repeat(40), "kind": "implement", "target_repository": "group/sub/project",
         "target_branch": "main", "base_commit": "2".repeat(40), "item": 7,
@@ -534,19 +547,14 @@ fn gitlab_fetch_refuses_another_caller_pipeline_and_a_missing_token_before_any_r
         "dispatched_at": now, "deadline": now + chrono::Duration::minutes(30)
     });
     std::fs::write(dir.join("record.json"), record.to_string()).unwrap();
-    let fetch = [
-        "external-fetch",
-        "--forge",
-        "gitlab",
-        "--record",
-        "record.json",
-        "--archive",
-        "raw.zip",
-        "--outputs",
-        "raw",
-        "--receipt",
-        "receipt.json",
-    ];
+}
+
+#[test]
+fn gitlab_fetch_refuses_another_caller_pipeline_and_a_missing_token_before_any_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    gitlab_record(dir, "https://gitlab.example.com");
+    let fetch = GITLAB_FETCH;
     for (pipeline, reason) in [
         ("5002", "another caller pipeline"),
         ("5001", "GITLAB_READ_TOKEN is required"),
@@ -557,28 +565,140 @@ fn gitlab_fetch_refuses_another_caller_pipeline_and_a_missing_token_before_any_r
         assert!(stderr.contains(reason), "{stderr}");
         assert!(!dir.join("receipt.json").exists());
     }
-    // A named authority file must hold one; an empty one is no fallback
-    // to the built-in roots.
-    std::fs::write(dir.join("empty.pem"), "").unwrap();
-    let output = gitlab_caller(BIN, dir, "5001")
-        .args(fetch)
-        .env("GITLAB_READ_TOKEN", "read-only-fixture")
-        .env("AGENTIC_JOB_GITLAB_CA_FILE", "empty.pem")
-        .output()
-        .unwrap();
-    status(&output, 2);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("AGENTIC_JOB_GITLAB_CA_FILE holds no certificate"),
-        "{stderr}"
-    );
-    assert!(!dir.join("receipt.json").exists());
+    // A named authority file must hold a usable one; an empty file, or a
+    // certificate block that is no valid DER, is no fallback to the
+    // built-in roots.
+    for (pem, reason) in [
+        ("", "holds no certificate"),
+        (
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            "holds no usable certificate",
+        ),
+    ] {
+        std::fs::write(dir.join("ca.pem"), pem).unwrap();
+        let output = gitlab_caller(BIN, dir, "5001")
+            .args(fetch)
+            .env("GITLAB_READ_TOKEN", "read-only-fixture")
+            .env("AGENTIC_JOB_GITLAB_CA_FILE", "ca.pem")
+            .output()
+            .unwrap();
+        status(&output, 2);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("AGENTIC_JOB_GITLAB_CA_FILE {reason}")),
+            "{stderr}"
+        );
+        assert!(!dir.join("receipt.json").exists());
+    }
     // The GitHub default refuses a GitLab record.
     let github = [&fetch[..1], &fetch[3..]].concat();
     let output = command(dir, &github);
     status(&output, 2);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("unknown field `forge`"), "{stderr}");
+}
+
+/// A loopback GitLab API over HTTPS, whose self-signed certificate is in
+/// the file it returns. It answers every request with an empty list and
+/// sends its path to the receiver.
+fn gitlab_tls(dir: &Path) -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead, Write};
+    use tokio_rustls::rustls::{self, pki_types};
+    let key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+    std::fs::write(dir.join("ca.pem"), key.cert.pem()).unwrap();
+    let private = pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+    let config = std::sync::Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![key.cert.der().clone()], private.into())
+            .unwrap(),
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("https://{}", listener.local_addr().unwrap());
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            let connection = rustls::ServerConnection::new(config.clone()).unwrap();
+            let mut stream = std::io::BufReader::new(rustls::StreamOwned::new(connection, tcp));
+            // A client that refuses the certificate ends the handshake here.
+            let mut line = String::new();
+            if stream.read_line(&mut line).is_err() {
+                continue;
+            }
+            let mut header = line.clone();
+            while header != "\r\n" {
+                header.clear();
+                if stream.read_line(&mut header).unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            // Sent before the reply, so it is there once the client exits.
+            let path = line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned();
+            if send.send(path).is_err() {
+                return;
+            }
+            let stream = stream.get_mut();
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                  Content-Length: 2\r\nConnection: close\r\n\r\n[]",
+            );
+            stream.conn.send_close_notify();
+            let _ = stream.flush();
+        }
+    });
+    (server, receive)
+}
+
+#[test]
+fn gitlab_fetch_trusts_the_named_authority_file_and_without_it_refuses_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (server, requests) = gitlab_tls(dir);
+    gitlab_record(dir, &server);
+    let fetch = |ca: Option<&str>| {
+        let mut command = gitlab_caller(BIN, dir, "5001");
+        for name in [
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+        ] {
+            command.env_remove(name);
+        }
+        command
+            .args(GITLAB_FETCH)
+            .env("CI_SERVER_URL", &server)
+            .env("GITLAB_READ_TOKEN", "read-only-fixture");
+        if let Some(ca) = ca {
+            command.env("AGENTIC_JOB_GITLAB_CA_FILE", ca);
+        }
+        let output = command.output().unwrap();
+        status(&output, 2);
+        assert!(!dir.join("receipt.json").exists());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    // Trusted: the API answers, and the empty job list is refused on its
+    // merits, not for transport.
+    let stderr = fetch(Some("ca.pem"));
+    assert!(
+        stderr.contains("dispatch job is not in the caller pipeline"),
+        "{stderr}"
+    );
+    let path = requests.try_recv().unwrap();
+    assert!(
+        path.starts_with("/api/v4/projects/11/pipelines/5001/jobs?"),
+        "{path}"
+    );
+    // The built-in roots do not trust the instance's own authority.
+    let stderr = fetch(None);
+    assert!(stderr.contains("reading external GitLab API"), "{stderr}");
+    assert!(requests.try_recv().is_err());
 }
 
 #[test]

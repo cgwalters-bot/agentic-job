@@ -512,14 +512,14 @@ fn pages(api: &mut impl Actions, path: &str, key: &str) -> Result<Vec<Value>> {
         let sep = if path.contains('?') { '&' } else { '?' };
         let value = api.get(&format!("{path}{sep}per_page=100&page={page}"))?;
         let rows = if key.is_empty() { &value } else { &value[key] };
-        let rows = rows.as_array().context("Actions API omitted list")?;
-        ensure!(rows.len() <= 100, "Actions API page exceeds limit");
+        let rows = rows.as_array().context("external API omitted list")?;
+        ensure!(rows.len() <= 100, "external API page exceeds limit");
         result.extend(rows.iter().cloned());
         if rows.len() < 100 {
             return Ok(result);
         }
     }
-    anyhow::bail!("Actions API pagination exceeds {MAX_PAGES} pages")
+    anyhow::bail!("external API pagination exceeds {MAX_PAGES} pages")
 }
 
 fn identity(run: &Value, record: &Record) -> Result<u64> {
@@ -786,10 +786,13 @@ struct Api {
     /// fixture's loopback address.
     storage: String,
     accept: &'static str,
+    /// The API's name in transport errors.
+    name: &'static str,
     roots: ureq::tls::RootCerts,
 }
 
 const GITHUB_ACCEPT: &str = "application/vnd.github+json";
+const GITHUB_NAME: &str = "Actions";
 
 impl Api {
     fn request(
@@ -819,7 +822,9 @@ impl Api {
         if authenticated {
             request = request.header("Authorization", format!("Bearer {}", self.token));
         }
-        let mut response = request.call().context("reading external Actions API")?;
+        let mut response = request
+            .call()
+            .with_context(|| format!("reading external {} API", self.name))?;
         let status = response.status().as_u16();
         let location = response
             .headers()
@@ -840,7 +845,8 @@ impl Actions for Api {
         let (status, _, bytes) = self.request(&format!("{}{path}", self.root), true, MAX_PAGE)?;
         ensure!(
             status == 200,
-            "Actions metadata request failed with HTTP {status}"
+            "{} metadata request failed with HTTP {status}",
+            self.name
         );
         Ok(serde_json::from_slice(&bytes)?)
     }
@@ -894,6 +900,7 @@ pub fn run(args: &Args) -> Result<Exit> {
         deadline: record.deadline,
         storage: STORAGE.to_owned(),
         accept: GITHUB_ACCEPT,
+        name: GITHUB_NAME,
         roots: ureq::tls::RootCerts::WebPki,
     };
     run_with(args, &record, &mut api)

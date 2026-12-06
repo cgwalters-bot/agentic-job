@@ -484,17 +484,24 @@ pub fn system_roots() -> ureq::tls::RootCerts {
         .into_iter()
         .chain(CA_BUNDLES.iter().map(PathBuf::from));
     if let Some(pem) = bundles.into_iter().find_map(|path| fs::read(path).ok()) {
-        let certs: Vec<_> = ureq::tls::parse_pem(&pem)
-            .filter_map(|item| match item {
-                Ok(ureq::tls::PemItem::Certificate(cert)) => Some(cert),
-                _ => None,
-            })
-            .collect();
+        let certs = pem_certificates(&pem);
         if !certs.is_empty() {
             return ureq::tls::RootCerts::new_with_certs(&certs);
         }
     }
     ureq::tls::RootCerts::WebPki
+}
+
+/// The certificates of a PEM bundle, skipping keys and unreadable blocks.
+/// Shape only: whether their DER is a usable trust anchor is the caller's
+/// policy.
+pub fn pem_certificates(pem: &[u8]) -> Vec<ureq::tls::Certificate<'static>> {
+    ureq::tls::parse_pem(pem)
+        .filter_map(|item| match item {
+            Ok(ureq::tls::PemItem::Certificate(cert)) => Some(cert),
+            _ => None,
+        })
+        .collect()
 }
 
 fn http() -> Result<ureq::Agent> {

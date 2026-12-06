@@ -29,6 +29,12 @@ const RUN_URL: &str = "https://ci.example/runs/1";
 const SCOPES: &[&str] = &["api"];
 /// The caller fetch reads pipelines, jobs and the archive, and writes nothing.
 const READ_SCOPES: &[&str] = &["read_api"];
+/// The non-admin user of the caller fetch's read token. Root's token
+/// would pass even where the documented roles could not read.
+const READER: &str = "fixture-reader";
+/// GitLab's Reporter and Maintainer access levels.
+const REPORTER: u64 = 20;
+const MAINTAINER: u64 = 40;
 
 struct GitLab {
     server: String,
@@ -102,7 +108,7 @@ struct Tokens {
     admin: String,
     /// fixture-bot's `api` token: apply's publisher.
     bot: String,
-    /// root's `read_api` token: the caller fetch's `GITLAB_READ_TOKEN`.
+    /// [`READER`]'s `read_api` token: the caller fetch's `GITLAB_READ_TOKEN`.
     reader: String,
 }
 
@@ -186,12 +192,15 @@ fn seed(forge: &GitLab) -> Tokens {
         r#"
 require 'securerandom'
 require 'json'
-bot = User.new(username: 'fixture-bot', name: 'Fixture Bot', email: 'bot@example.org', password: SecureRandom.hex(24), confirmed_at: Time.now)
-bot.skip_confirmation!
-bot.assign_personal_namespace(Organizations::Organization.default_organization)
-bot.save!
+bot, reader = [['fixture-bot', 'bot@example.org'], [{reader:?}, 'reader@example.org']].map do |username, email|
+  user = User.new(username: username, name: username, email: email, password: SecureRandom.hex(24), confirmed_at: Time.now)
+  user.skip_confirmation!
+  user.assign_personal_namespace(Organizations::Organization.default_organization)
+  user.save!
+  user
+end
 root = User.find_by_username!('root')
-tokens = [[root, {scopes}], [bot, {scopes}], [root, {read}]].map do |user, scopes|
+tokens = [[root, {scopes}], [bot, {scopes}], [reader, {read}]].map do |user, scopes|
   token = user.personal_access_tokens.create!(name: 'apply-fixture', scopes: scopes, expires_at: Date.today + 1)
   raw = SecureRandom.hex(24)
   token.set_token(raw)
@@ -201,7 +210,8 @@ end
 puts JSON.generate(tokens)
 "#,
         scopes = serde_json::to_string(SCOPES).unwrap(),
-        read = serde_json::to_string(READ_SCOPES).unwrap()
+        read = serde_json::to_string(READ_SCOPES).unwrap(),
+        reader = READER,
     );
     let mut child = Command::new("docker")
         .args(["exec", "-i", &container, "gitlab-rails", "runner", "-"])
@@ -1092,6 +1102,18 @@ fn caller_fetches_and_checks_a_producer_artifact() {
         &[("fixture.patch", PRODUCER_PATCH)],
     );
     let user = forge.get(admin, "/user")["id"].as_u64().unwrap();
+    // Root sets up and deletes; the reader holds only the roles the guide
+    // names, so a permission they lack fails the fetch below.
+    let reader = forge.get(admin, &format!("/users?username={READER}"))[0]["id"]
+        .as_u64()
+        .unwrap();
+    for (project, access_level) in [(caller, REPORTER), (producer, MAINTAINER)] {
+        forge.post(
+            admin,
+            &format!("/projects/{project}/members"),
+            json!({"user_id": reader, "access_level": access_level}),
+        );
+    }
 
     // The caller pipeline's dispatch job, whose record the test writes.
     let created = forge.post(
@@ -1122,7 +1144,26 @@ fn caller_fetches_and_checks_a_producer_artifact() {
     let done = wait_within(&forge, admin, &path, PIPELINE, |pipeline| {
         TERMINAL.contains(&pipeline["status"].as_str().unwrap())
     });
-    assert_eq!(done["status"], "success", "producer pipeline {pipeline}");
+    if done["status"] != "success" {
+        // The instance is deleted with the job: name what failed first.
+        let jobs = forge.get(admin, &format!("{path}/jobs?include_retried=true"));
+        let jobs: Vec<_> = jobs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| {
+                format!(
+                    "{} {} {}",
+                    job["name"], job["status"], job["failure_reason"]
+                )
+            })
+            .collect();
+        panic!(
+            "producer pipeline {pipeline} {}: {}",
+            done["status"],
+            jobs.join(", ")
+        );
+    }
     let record = json!({
         "forge": "gitlab", "server": front,
         "caller_project": CALLER, "caller_project_id": caller,

@@ -19,8 +19,10 @@ check or apply. The CI operator owns runner isolation, artifact provenance
 and token issuance. Fetching a producer pipeline's hand-back across
 pipelines is specified in [the GitLab caller spec](../specs/gitlab-caller.md).
 Its fetch, `external-fetch --forge gitlab` with a read-only
-`GITLAB_READ_TOKEN`, and its policy and check are tested offline and,
-with a deterministic producer, against a disposable GitLab in CI. Its release gate and apply require the caller's
+`GITLAB_READ_TOKEN` whose user is a Reporter on the caller project and a
+Maintainer on the producer project, and its policy and check are tested
+offline and, with a deterministic producer and such a non-admin reader,
+against a disposable GitLab in CI. Its release gate and apply require the caller's
 [detection result](../specs/gitlab-caller.md#detection-result), which no
 GitLab detect job can produce yet without broker registration, so it
 cannot publish yet.

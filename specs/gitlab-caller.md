@@ -438,7 +438,12 @@ read both the caller's and the producer's pipelines and jobs. Its user's
 role in the producer project must also grant the `read_code` permission,
 without which GitLab withholds `ci_config_path`, and
 `read_pipeline_variable`, which GitLab grants separately from reading
-pipelines. These are role permissions, not token scopes. When the
+pipelines. These are role permissions, not token scopes: GitLab grants
+`read_pipeline_variable` only to a Maintainer, or to the pipeline's
+triggerer if they may also update it, so the token's user is a Reporter
+on the caller project and a Maintainer on the producer project. A
+Maintainer's `read_api` token can also read the producer project's CI/CD
+variables, so that project holds none the caller's fetch job may not see. When the
 instance's certificate is not publicly trusted, the caller's fetch job sets
 `AGENTIC_JOB_GITLAB_CA_FILE` to a regular PEM file of its authorities; fetch then trusts
 those alone, for the API and any storage redirect, and refuses a file
@@ -512,7 +517,7 @@ The live part runs against the disposable GitLab in CI's `gitlab` job
 registered on that instance alone runs a deterministic producer whose
 `agent` job archives the [guide's](../docs/gitlab.md#cross-pipeline-producer-metadata)
 hand-back. The test writes the record for a real caller pipeline, fetches
-with a `read_api` token through a loopback HTTPS front, and checks the
+with a non-admin reader's `read_api` token through a loopback HTTPS front, and checks the
 fetched files under the receipt's policy. Once the agent job's archive is
 deleted, fetch refuses. Live detection, release, apply and a Testing Farm
 producer are not proven.
