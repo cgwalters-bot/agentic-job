@@ -320,7 +320,7 @@ const FOOTER_INPUTS: &[&str] = &[
 const MAX_SANITIZED: usize = 524_288;
 
 /// `MAX_GITHUB_BODY_LENGTH` and comment_limit_helpers.cjs's limits.
-const MAX_BODY_UNITS: usize = 65_536;
+pub const MAX_BODY_UNITS: usize = 65_536;
 const MAX_MENTIONS: usize = 10;
 const MAX_LINKS: usize = 50;
 
@@ -559,6 +559,17 @@ impl Run {
     /// Whether gh-aw's sanitizer keeps a link to HOST.
     fn keeps_link(&self, host: &str) -> bool {
         self.links.keeps(host)
+    }
+
+    fn sanitize_body(&self, body: &str, mentions: &Mentions<'_>) -> String {
+        sanitize_with(body, MAX_SANITIZED, mentions, &|host| self.keeps_link(host))
+    }
+
+    fn issue_parent(&self, repo: &str) -> Result<Option<u64>> {
+        // The handler compares the names as written.
+        Ok(self
+            .event_number("issue")?
+            .filter(|_| repo == self.repository))
     }
 
     /// The `#N` a footer names, if the event names an issue, a pull
@@ -2028,10 +2039,7 @@ fn issue_request(
             }
             kept
         }),
-        // The handler compares the names as written.
-        parent: run
-            .event_number("issue")?
-            .filter(|_| repo == run.repository),
+        parent: run.issue_parent(repo)?,
         triggering: run.item_triggering()?,
         repo: repo.to_owned(),
         comment_on_duplicate,
@@ -2221,10 +2229,7 @@ fn strip_provenance(body: &str) -> String {
 /// `appendExecutionProvenance`: BODY with the marker of the run and job
 /// that published it.
 fn with_provenance(run: &Run, body: &str) -> String {
-    let run_url = format!(
-        "{}/{}/actions/runs/{}",
-        run.server, run.repository, run.run_id
-    );
+    let run_url = run.run_url();
     let metadata = json!({
         "version": 1,
         "repo_id": run.repository_id,
@@ -2286,6 +2291,159 @@ fn names_applied(line: &str, marker: &str) -> bool {
         .is_some_and(|rest| APPLIED_RE.is_match(rest))
 }
 
+/// Check the configured-footers path before apply can turn an otherwise
+/// valid hand-back into an overlength publication. Use the publisher's body
+/// assembly, neutralizing all mentions into code because the set of allowed
+/// mentions may depend on the live author. VARIABLE is the trusted check
+/// job environment, not the publishing job's. STOP_REASON is the trusted
+/// explanation apply uses for a partial run, if one will be applied.
+/// `prepare_pull_request` renders the workflow's PR-only additions.
+pub fn configured_body_refusals<'a>(
+    items: impl IntoIterator<Item = &'a Map<String, Value>>,
+    policy: &Policy,
+    variable: &dyn Fn(&str) -> Option<String>,
+    stop_reason: Option<&str>,
+    prepare_pull_request: impl Fn(&str, &str) -> String,
+) -> Result<Vec<String>> {
+    let Some(template) = &policy.provenance_footer else {
+        return Ok(Vec::new());
+    };
+    if policy.forge != crate::Forge::Github {
+        return Ok(Vec::new());
+    }
+    let items: Vec<_> = items.into_iter().collect();
+    let native_body = |item: &'a Map<String, Value>| {
+        let output = item.get("type")?.as_str()?;
+        (matches!(
+            output,
+            ADD_COMMENT
+                | CREATE_PULL_REQUEST
+                | CREATE_ISSUE
+                | CLOSE_ISSUE
+                | CLOSE_PULL_REQUEST
+                | CREATE_REVIEW_COMMENT
+        ) && policy.native_handlers.iter().any(|routed| routed == output))
+        .then_some(output)
+    };
+    if !items
+        .iter()
+        .any(|item| native_body(item).is_some() || check::secondary_target(item, policy).is_some())
+    {
+        return Ok(Vec::new());
+    }
+
+    // The apply job's check run ID is not known yet. Use the same width
+    // as the gh-aw limit fixture for it and for run IDs unavailable locally.
+    const RESERVED_ID: &str = "18446744073709551615";
+    let known = |name: &str| variable(name).filter(|value| !value.is_empty());
+    let domains = policy.allowed_domains.join(",");
+    let mut run = Run::read(&|name| match name {
+        "GITHUB_JOB" => Some("apply".to_owned()),
+        "GH_AW_WORKFLOW_ID" => Some("agentic-job".to_owned()),
+        "GH_AW_WORKFLOW_NAME" => {
+            Some(known("GITHUB_WORKFLOW").unwrap_or_else(|| "w".repeat(MAX_WORKFLOW_NAME)))
+        }
+        "GH_AW_JOB_CHECK_RUN_ID" => Some(RESERVED_ID.to_owned()),
+        "GITHUB_RUN_ID" | "GITHUB_RUN_ATTEMPT" | "GITHUB_REPOSITORY_ID" => {
+            Some(known(name).unwrap_or_else(|| RESERVED_ID.to_owned()))
+        }
+        "GITHUB_REPOSITORY" => {
+            Some(known(name).unwrap_or_else(|| format!("{}/{}", "o".repeat(39), "r".repeat(100))))
+        }
+        "GH_AW_SAFE_OUTPUTS_URLS" => Some(URL_POLICY.to_owned()),
+        "GH_AW_ALLOWED_DOMAINS" => Some(domains.clone()),
+        _ => known(name),
+    })?;
+    run.provenance_footer = Some(template.clone());
+    let run_url = run.run_url();
+    let partial = stop_reason.map_or_else(String::new, |reason| format!(
+        "**Partial work.** The run was stopped at {reason} before the task was done; this is what it handed back.\n\n"
+    ));
+    let output_repo = known("OUTPUT_REPO").unwrap_or_else(|| run.repository.clone());
+    let parent = if items
+        .iter()
+        .any(|item| native_body(item) == Some(CREATE_ISSUE))
+    {
+        run.issue_parent(&output_repo)?
+    } else {
+        None
+    };
+    let verified = policy
+        .safe_outputs
+        .push_to_pull_request_branch
+        .as_ref()
+        .filter(|push| {
+            push.author.is_some()
+                && stop_reason.is_none()
+                && items.iter().any(|item| {
+                    item.get("type").and_then(Value::as_str) == Some(PUSH_TO_PULL_REQUEST_BRANCH)
+                })
+        })
+        .map(|push| check::verified_push_note(&push.head));
+    Ok(items.into_iter().enumerate().filter_map(|(index, item)| {
+        let body = item.get("body").and_then(Value::as_str).unwrap_or_default();
+        if check::secondary_target(item, policy).is_some() {
+            return super::secondary::render_body(body, Some(template), "", &run_url)
+                .err()
+                .map(|err| err.to_string());
+        }
+        let output = native_body(item)?;
+        let marker = format!("{}: {}/{index}/{}", check::APPLIED_MARKER, run.run_id, "f".repeat(16));
+        let sanitize = |body: &str| run.sanitize_body(body, &Mentions::All);
+        let with_marker = |prefix: &str, body: &str| format!("{prefix}{body}\n\n{marker}");
+        let guarded = |prefix, body| sanitize(&with_marker(prefix, body));
+        let rendered = match output {
+            ADD_COMMENT => {
+                let body = guarded(&partial, body);
+                comment_body(&run, &body, verified.as_deref().unwrap_or_default(), None, None)
+            }
+            CREATE_ISSUE | CREATE_PULL_REQUEST => {
+                let (raw, parent) = if output == CREATE_PULL_REQUEST {
+                    let body = prepare_pull_request(&format!("{partial}{body}"), &run_url);
+                    (with_marker("", &body), None)
+                } else {
+                    (with_marker(&partial, body), parent)
+                };
+                let title = item.get("title").and_then(Value::as_str).unwrap_or_default();
+                let body = match without_title_heading(js_trim(title), &raw) {
+                    Ok(body) => body,
+                    Err(err) => return Some(format!("a {output} body: {err:#}")),
+                };
+                issue_or_pull_body(&run, &sanitize(&body), parent, None, None)
+            }
+            CLOSE_ISSUE => close_body(&run, &guarded(&partial, body), None),
+            CLOSE_PULL_REQUEST => close_body(&run, &guarded("", body), None),
+            CREATE_REVIEW_COMMENT => run.with_visible_footer(&sanitize(js_trim(body))),
+            _ => return None,
+        };
+        let final_body = hide_applied(&rendered);
+        let length = utf16_len(&final_body);
+        if length > MAX_BODY_UNITS {
+            return Some(format!(
+                "a {output} body with the configured provenance footer exceeds {MAX_BODY_UNITS} UTF-16 units (got {length}); shorten the body or footer"
+            ));
+        }
+        if output == ADD_COMMENT {
+            let error = comment_limits(&rendered).or_else(|| {
+                let added = comment_mention_count(&rendered);
+                if added == 0 {
+                    return None;
+                }
+                // Apply can preserve mentions of the live target's author.
+                // A body that already exceeds the cap fails before adding
+                // the footer, so only reserve mentions up to that cap here.
+                let unwrapped = run.sanitize_body(body, &Mentions::Deferred);
+                let possible = comment_mention_count(&unwrapped).min(MAX_MENTIONS);
+                comment_mention_limit(added + possible)
+            }).or_else(|| {
+                policy.advisory.as_ref()?.body(&final_body).err().map(|err| err.to_string())
+            });
+            return error.map(|error| format!("a {output} body with the configured provenance footer: {error}"));
+        }
+        None
+    }).collect())
+}
+
 /// `enforceCommentLimits`: why BODY is no comment gh-aw's handler posts.
 fn comment_limits(body: &str) -> Option<String> {
     let length = utf16_len(body);
@@ -2295,6 +2453,19 @@ fn comment_limits(body: &str) -> Option<String> {
              {length}). Reduce the comment body to {MAX_BODY_UNITS} characters or fewer."
         ));
     }
+    if let Some(error) = comment_mention_limit(comment_mention_count(body)) {
+        return Some(error);
+    }
+    let links = LINK_RE.find_iter(body).count();
+    (links > MAX_LINKS).then(|| {
+        format!(
+            "E008: Comment contains {links} links, maximum is {MAX_LINKS}. Reduce the number of \
+             URLs to {MAX_LINKS} or fewer."
+        )
+    })
+}
+
+fn comment_mention_count(body: &str) -> usize {
     let mut mentions = 0;
     outside_code(body, &mut |segment, _, _| {
         mentions += MENTION_RE
@@ -2302,17 +2473,14 @@ fn comment_limits(body: &str) -> Option<String> {
             .count();
         segment.to_owned()
     });
-    if mentions > MAX_MENTIONS {
-        return Some(format!(
-            "E007: Comment contains {mentions} mentions, maximum is {MAX_MENTIONS}. Reduce the \
-             number of @mentions to {MAX_MENTIONS} or fewer."
-        ));
-    }
-    let links = LINK_RE.find_iter(body).count();
-    (links > MAX_LINKS).then(|| {
+    mentions
+}
+
+fn comment_mention_limit(mentions: usize) -> Option<String> {
+    (mentions > MAX_MENTIONS).then(|| {
         format!(
-            "E008: Comment contains {links} links, maximum is {MAX_LINKS}. Reduce the number of \
-             URLs to {MAX_LINKS} or fewer."
+            "E007: Comment contains {mentions} mentions, maximum is {MAX_MENTIONS}. Reduce the \
+         number of @mentions to {MAX_MENTIONS} or fewer."
         )
     })
 }
@@ -2554,14 +2722,12 @@ fn buffer_review_comment(
     let Some(head) = pull["head"]["sha"].as_str().filter(|sha| !sha.is_empty()) else {
         return Outcome::failed(op, "Pull request head commit SHA not found".to_owned());
     };
-    let body = sanitize_with(
+    let body = run.sanitize_body(
         js_trim(&comment.body),
-        MAX_SANITIZED,
         &Mentions::Allowing {
             aliases: defaults,
             max: MAX_ALLOWED_MENTIONS,
         },
-        &|host| run.keeps_link(host),
     );
     // Each comment reads on its own in the diff, apart from the review's
     // body: a policy's footer ends it too.
@@ -3135,29 +3301,22 @@ fn issue_outcome(
             ),
         );
     }
-    let body = sanitize_with(
+    let body = run.sanitize_body(
         &issue.body,
-        MAX_SANITIZED,
         &Mentions::Allowing {
             aliases: defaults,
             max: MAX_ALLOWED_MENTIONS,
         },
-        &|host| run.keeps_link(host),
     );
     // `formatIssueBody`: the footer and the workflow's marker after it.
-    let mut lines: Vec<String> = body.split('\n').map(str::to_owned).collect();
-    if let Some(parent) = issue.parent {
-        lines.push(format!("Related to #{parent}"));
-    }
     let history = history_url(run, repo, "issues", true);
-    lines.extend([
-        String::new(),
-        footer(run, issue.triggering.as_deref(), Some(&history)),
-        String::new(),
-        format!("<!-- gh-aw-workflow-id: {} -->", run.workflow_id),
-        String::new(),
-    ]);
-    let body = with_provenance(run, js_trim(&lines.join("\n")));
+    let body = issue_or_pull_body(
+        run,
+        &body,
+        issue.parent,
+        issue.triggering.as_deref(),
+        Some(&history),
+    );
     if utf16_len(&body) > MAX_BODY_UNITS {
         return Outcome::failed(
             op,
@@ -3533,14 +3692,12 @@ fn comment(
     aliases.extend(defaults.iter().cloned());
     let aliases = dedupe(aliases);
     let body = item.get("body").and_then(Value::as_str).unwrap_or_default();
-    let body = sanitize_with(
+    let body = run.sanitize_body(
         body,
-        MAX_SANITIZED,
         &Mentions::Allowing {
             aliases: &aliases,
             max: MAX_ALLOWED_MENTIONS,
         },
-        &|host| run.keeps_link(host),
     );
     if let Some(error) = comment_limits(&body) {
         return Outcome::failed(op, error);
@@ -3552,15 +3709,13 @@ fn comment(
     let verified = verified_push
         .map(check::verified_push_note)
         .unwrap_or_default();
-    let body = format!(
-        "{verified}{body}\n\n{}",
-        footer(
-            run,
-            triggering.as_deref(),
-            Some(&history_url(run, repo, "issues", false))
-        )
+    let body = comment_body(
+        run,
+        &body,
+        &verified,
+        triggering.as_deref(),
+        Some(&history_url(run, repo, "issues", false)),
     );
-    let body = with_provenance(run, &body);
     if let Some(error) = comment_limits(&body) {
         return Outcome::failed(op, error);
     }
@@ -3634,6 +3789,19 @@ fn comment(
     }
 }
 
+fn comment_body(
+    run: &Run,
+    body: &str,
+    prefix: &str,
+    triggering: Option<&str>,
+    history: Option<&str>,
+) -> String {
+    with_provenance(
+        run,
+        &format!("{prefix}{body}\n\n{}", footer(run, triggering, history)),
+    )
+}
+
 /// Opens the pull request PR and adds its LABELS, as gh-aw's handler
 /// does: labels the forge will not add are a warning, not a failure.
 fn pull_request_outcome(
@@ -3701,24 +3869,36 @@ fn pull_request_outcome(
 /// gh-aw's handler writes it: sanitized, with the footer, the workflow's
 /// marker and the run's provenance.
 fn pull_request_body(body: &str, defaults: &[String], repo: &str, run: &Run) -> Result<String> {
-    let body = sanitize_with(
+    let body = run.sanitize_body(
         body,
-        MAX_SANITIZED,
         &Mentions::Allowing {
             aliases: defaults,
             max: MAX_ALLOWED_MENTIONS,
         },
-        &|host| run.keeps_link(host),
     );
     let triggering = run.triggering(CREATE_PULL_REQUEST)?;
     let history = history_url(run, repo, "pullrequests", false);
-    let mut lines: Vec<String> = body.split('\n').map(str::to_owned).collect();
-    lines.push(String::new());
-    lines.push(footer(run, triggering.as_deref(), Some(&history)));
-    lines.push(String::new());
-    lines.push(format!("<!-- gh-aw-workflow-id: {} -->", run.workflow_id));
-    lines.push(String::new());
-    Ok(with_provenance(run, js_trim(&lines.join("\n"))))
+    Ok(issue_or_pull_body(
+        run,
+        &body,
+        None,
+        triggering.as_deref(),
+        Some(&history),
+    ))
+}
+
+fn issue_or_pull_body(
+    run: &Run,
+    body: &str,
+    parent: Option<u64>,
+    triggering: Option<&str>,
+    history: Option<&str>,
+) -> String {
+    let related = parent.map_or_else(String::new, |parent| format!("\nRelated to #{parent}"));
+    let footer = footer(run, triggering, history);
+    let workflow = &run.workflow_id;
+    let text = format!("{body}{related}\n\n{footer}\n\n<!-- gh-aw-workflow-id: {workflow} -->");
+    with_provenance(run, js_trim(&text))
 }
 
 /// `generateTemporaryId`: `aw_` and eight letters or digits.
@@ -4005,9 +4185,7 @@ fn close_item(
     if js_trim(&close.body).is_empty() {
         return Outcome::failed(op, "No comment body provided".to_owned());
     }
-    let body = sanitize_with(&close.body, MAX_SANITIZED, &Mentions::All, &|host| {
-        run.keeps_link(host)
-    });
+    let body = run.sanitize_body(&close.body, &Mentions::All);
     let (noun, path) = match close.kind {
         ItemKind::Issue => ("issue", format!("/repos/{repo}/issues/{number}")),
         ItemKind::PullRequest => ("pull request", format!("/repos/{repo}/pulls/{number}")),
@@ -4017,7 +4195,7 @@ fn close_item(
         Err(err) => return Outcome::failed(op, format!("{err:#}")),
     };
     let closed_already = entity["state"] == "closed";
-    let body = format!("{}\n\n{}\n", js_trim(&body), footer(run, triggering, None));
+    let body = close_body(run, &body, triggering);
     let comment = github.request(
         "POST",
         &format!("/repos/{repo}/issues/{number}/comments"),
@@ -4056,6 +4234,10 @@ fn close_item(
                 "alreadyClosed": closed_already, "commentPosted": posted}),
         },
     )
+}
+
+fn close_body(run: &Run, body: &str, triggering: Option<&str>) -> String {
+    format!("{}\n\n{}\n", js_trim(body), footer(run, triggering, None))
 }
 
 /// The manifest entry of a success (`extractCreatedItemFromResult`).
@@ -5133,6 +5315,65 @@ mod tests {
         policy
     }
 
+    #[test]
+    fn configured_provenance_body_limits() {
+        let mut policy = policy();
+        policy.provenance_footer = Some(format!("🦀 {}", "{run_url}".repeat(42)));
+        let server = "https://enterprise.example.com";
+        let repo = "example-org/example-with-a-long-name";
+        for output in [
+            ADD_COMMENT,
+            CREATE_PULL_REQUEST,
+            CREATE_ISSUE,
+            CLOSE_ISSUE,
+            CLOSE_PULL_REQUEST,
+            CREATE_REVIEW_COMMENT,
+        ] {
+            let refusals = |body: &str, server: &str, policy: &Policy| {
+                let request = json!({"type": output, "body": body});
+                configured_body_refusals(
+                    request.as_object(),
+                    policy,
+                    &|name| match name {
+                        "GITHUB_SERVER_URL" => Some(server.into()),
+                        "GITHUB_REPOSITORY" => Some(repo.into()),
+                        _ => None,
+                    },
+                    None,
+                    |body, _| body.to_owned(),
+                )
+                .unwrap()
+            };
+            // Read the rendered length for a body of known UTF-16 length,
+            // then remove just enough text to fit exactly.
+            let full = "界".repeat(MAX_BODY_UNITS);
+            let error = &refusals(&full, server, &policy)[0];
+            let rendered: usize = error
+                .split_once("(got ")
+                .unwrap()
+                .1
+                .split_once(')')
+                .unwrap()
+                .0
+                .parse()
+                .unwrap();
+            let body = format!("🦀{}", "界".repeat(2 * MAX_BODY_UNITS - rendered - 2));
+            assert!(refusals(&body, server, &policy).is_empty(), "{output}");
+            let over = format!("{body}x");
+            assert!(
+                refusals(&over, server, &policy)[0].contains("got 65537"),
+                "{output}"
+            );
+            assert!(
+                refusals(&over, "https://github.com", &policy).is_empty(),
+                "{output}"
+            );
+            let mut unset = policy.clone();
+            unset.provenance_footer = None;
+            assert!(refusals(&over, server, &unset).is_empty(), "{output}");
+        }
+    }
+
     /// What the loopback forge was sent, in order.
     type Sent = Arc<Mutex<Vec<Request>>>;
 
@@ -5764,6 +6005,50 @@ mod tests {
 
     fn comment_item() -> Value {
         json!({"type": ADD_COMMENT, "body": "Done."})
+    }
+
+    #[test]
+    fn advisory_footer_budget_matches_the_writer() {
+        let mut policy = crate::advisory::tests::policy();
+        let template = "{run_url} ".repeat(42);
+        policy.provenance_footer = Some(template.trim_end().to_owned());
+        let advisory = policy.advisory.as_ref().unwrap();
+        let mut run = run(1, "https://api.github.com");
+        run.provenance_footer.clone_from(&policy.provenance_footer);
+        for (bytes, accepted) in [(44_000, true), (46_000, false)] {
+            let body = "x".repeat(bytes);
+            let item = json!({"type": ADD_COMMENT, "body": body});
+            let env = |name: &str| match name {
+                "GITHUB_SERVER_URL" => Some(run.server.clone()),
+                "GITHUB_REPOSITORY" => Some(run.repository.clone()),
+                "GITHUB_RUN_ID" => Some(run.run_id.clone()),
+                "GITHUB_RUN_ATTEMPT" => Some(run.run_attempt.clone()),
+                "GITHUB_WORKFLOW" => Some(run.workflow_name.clone()),
+                _ => None,
+            };
+            let errors = configured_body_refusals(
+                [item.as_object().unwrap()],
+                &policy,
+                &env,
+                None,
+                |body, _| body.to_owned(),
+            )
+            .unwrap();
+            let mut guarded = item.as_object().unwrap().clone();
+            guarded.insert(
+                "body".into(),
+                json!(format!(
+                    "{body}\n\nagentic-job-applied: 4242/0/0123456789abcdef"
+                )),
+            );
+            let rendered = comment_body(&run, guarded["body"].as_str().unwrap(), "", None, None);
+            let final_body = advisory.body(&hide_applied(&rendered));
+            assert_eq!(final_body.is_ok(), accepted);
+            assert_eq!(errors.is_empty(), accepted, "{errors:?}");
+            if let Err(error) = final_body {
+                assert!(errors[0].ends_with(&error.to_string()), "{errors:?}");
+            }
+        }
     }
 
     #[test]

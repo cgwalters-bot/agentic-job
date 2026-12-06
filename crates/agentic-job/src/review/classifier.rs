@@ -270,6 +270,44 @@ pub(super) fn refuse(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// A compact result with the shortest values accepted by the validator. It may
+/// still need more escaping to survive collection unchanged.
+fn compact_result(bound: &Bound) -> String {
+    let json = serde_json::json!({
+        "schema": SCHEMA,
+        "repository": bound.repository,
+        "pr": bound.pr,
+        "reviewed_head": bound.head,
+        "title": bound.title,
+        "description": bound.description,
+        "semantic_diff": "x",
+        "description_assessment": "x",
+        "change_category": "x",
+        "risk": "x",
+        "evidence": "x",
+        "reason": "x",
+    })
+    .to_string()
+    .replace(FENCE, r"\u0061gent-board-draft-review")
+    .replace("<!--", r"\u003c!--");
+    // The verdict parser accepts REJECT as a shorter spelling of CHANGES.
+    format!("VERDICT: REJECT\n```{FENCE}\n{json}\n```")
+}
+
+pub(super) fn check_budget(bound: &Bound, budget: usize) -> Result<()> {
+    let text = compact_result(bound);
+    // A lower bound suffices to refuse; check the actual result at verdict.
+    let mut minimum = text.len();
+    if minimum <= budget {
+        minimum += safe_outputs::collect::sanitize::json_fence_escape_overhead(&text);
+    }
+    ensure!(
+        minimum <= budget,
+        "The review trailer leaves {budget} bytes for a draft classifier result, but the result needs at least {minimum}; shorten the title, description or provenance footer"
+    );
+    Ok(())
+}
+
 /// What the reviewer is told after the merge policy, before the pull
 /// request's own text, which follows as untrusted data.
 pub(super) fn task(bound: &Bound, budget: usize) -> String {
@@ -285,7 +323,10 @@ pub(super) fn task(bound: &Bound, budget: usize) -> String {
          - \"repository\": \"{}\", \"pr\": {}, \"reviewed_head\": \"{}\"\n\
          - \"title\" and \"description\": the pull request's title and body below, exactly, \
          as JSON strings (\"\" for an empty body); if either looks cut or altered, say so \
-         instead, as check refuses a result that does not match them\n\
+         instead, as check refuses a result that does not match them. Use JSON Unicode escapes \
+         in those strings for any literal {FENCE} label or HTML comment opener (escape the initial \
+         `a` as `\\u0061` or the `<` as `\\u003c`, respectively), and for characters that \
+         would change under Unicode normalization (for example a nonbreaking space)\n\
          - \"semantic_diff\": \"pass\" only if you inspected the diff and it does what it \
          says, else \"fail\" or \"unknown\"\n\
          - \"description_assessment\": \"matches\" only if the title and body describe the \
@@ -509,5 +550,37 @@ pub(super) mod tests {
         }
         // The pull request's own text is not in the trusted part.
         assert!(!task.contains("Correct spelling"));
+    }
+
+    #[test]
+    fn result_budget_counts_required_json_escapes_and_utf8() {
+        let mut draft = draft("o/r", 147);
+        let plain = compact_result(&Bound::of_pull(&draft).unwrap()).len();
+        let escapes = format!("\"\\\n界\u{a0}<!--{FENCE} \u{09c7}\u{09be}");
+        draft["title"] = json!(format!("{}{escapes}", draft["title"].as_str().unwrap()));
+        let bound = Bound::of_pull(&draft).unwrap();
+        let example = compact_result(&bound)
+            .replace('\u{a0}', r"\u00a0")
+            .replace('\u{09be}', r"\u09be");
+        assert!(result(&example).unwrap().binds(&bound));
+        let collected =
+            safe_outputs::collect::sanitize::sanitize(&example, 65000, false, &|_| true);
+        assert!(result(&collected).unwrap().binds(&bound));
+        let required = plain + escapes.len() + 3 + 4 + 5 + 5 + 3;
+        assert_eq!(example.len(), required);
+        assert!(check_budget(&bound, required).is_ok());
+        assert!(check_budget(&bound, required - 1).is_err());
+    }
+
+    #[test]
+    fn result_budget_does_not_require_a_greedy_encoding() {
+        let mut pull = draft("o/r", 147);
+        pull["body"] = json!("a\u{30a}\u{30a}");
+        let bound = Bound::of_pull(&pull).unwrap();
+        let example = compact_result(&bound).replace("a\u{30a}", "\\u0061\u{30a}");
+        let collected =
+            safe_outputs::collect::sanitize::sanitize(&example, 65000, false, &|_| true);
+        assert!(result(&collected).unwrap().binds(&bound));
+        assert!(check_budget(&bound, example.len()).is_ok());
     }
 }

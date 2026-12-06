@@ -694,11 +694,16 @@ pub fn submit(
     };
     let mut placed: Vec<Option<Comment>> =
         inline.iter().map(|i| review_comment(&lines, i)).collect();
+    let max_units = safe_outputs::apply::publish::MAX_BODY_UNITS;
     // Each comment reads on its own in the diff: the policy's footer ends
     // it too.
     if trailer.configured {
         for comment in placed.iter_mut().flatten() {
             comment.body = format!("{}\n\n{}", comment.body, trailer.footer);
+            ensure!(
+                comment.body.encode_utf16().count() <= max_units,
+                "An inline review comment with its configured provenance footer must be at most {max_units} UTF-16 units"
+            );
         }
     }
     let unplaced = inline
@@ -729,6 +734,10 @@ pub fn submit(
         "{text}{}{}",
         inline_section(unplaced),
         trailer.suffix(&digest),
+    );
+    ensure!(
+        !trailer.configured || body.encode_utf16().count() <= max_units,
+        "A review body with its configured provenance footer must be at most {max_units} UTF-16 units"
     );
     // The pass reads a larger body as no result; enforce the exact cap too.
     ensure!(
@@ -824,12 +833,21 @@ pub fn submit(
         Some((message, _)) if !message.is_empty() => format!(" ({})", escape(message)),
         _ => String::new(),
     };
-    let comment = format!(
-        "{text}{}\n\nThe review could not be submitted: GitHub refused it with status 422{why}.\n\n{}\n\n{}",
-        inline_section(inline),
-        trailer.footer,
-        trailer.run_marker,
-    );
+    let findings = inline_section(inline);
+    let fallback = |why: &str| {
+        format!(
+            "{text}{findings}\n\nThe review could not be submitted: GitHub refused it with status 422{why}.\n\n{}\n\n{}",
+            trailer.footer, trailer.run_marker,
+        )
+    };
+    let mut comment = fallback(&why);
+    if trailer.configured && comment.encode_utf16().count() > max_units {
+        comment = fallback("");
+        ensure!(
+            comment.encode_utf16().count() <= max_units,
+            "The fallback review comment with its configured provenance footer must be at most {max_units} UTF-16 units"
+        );
+    }
     let data = api.post(
         &format!("repos/{repo}/issues/{pull}/comments"),
         &json!({"body": comment}),
@@ -1548,6 +1566,49 @@ mod tests {
         let mut bad = output.clone();
         bad["provenance_footer"] = json!("/merge");
         assert!(run_submit(&Fake::default(), &[], &bad).is_err());
+    }
+
+    #[test]
+    fn a_configured_footer_bounds_the_422_fallback() {
+        let limit = safe_outputs::apply::publish::MAX_BODY_UNITS;
+        let context = "VERDICT: APPROVE\n";
+        let refused = || Fake {
+            refuse: Some((422, r#"{"message":"Anchor was rejected"}"#, false)),
+            ..Default::default()
+        };
+        let server = format!("https://{}.{}.example.org", "a".repeat(60), "b".repeat(60));
+        let env = [("GITHUB_SERVER_URL", server.as_str())];
+        let url = format!("{server}/owner/repo/pull/12#issuecomment-9");
+        let mut output = checked(context);
+        output["provenance_footer"] = json!("{run_url} ".repeat(49).trim_end());
+        let first = refused();
+        assert_eq!(run_submit(&first, &env, &output).unwrap(), url);
+        let recorded = first.posted.borrow();
+        let small = recorded[0].1["body"].as_str().unwrap();
+        let diagnostic = " (Anchor was rejected)";
+        assert!(small.contains(diagnostic));
+        let budget = limit - small.encode_utf16().count() + diagnostic.len();
+        for excess in [0, 1] {
+            let text = format!("{context}{}", "x".repeat(budget + excess));
+            output["items"][0]["body"] = json!(text);
+            let fake = refused();
+            let result = run_submit(&fake, &env, &output);
+            let posted = fake.posted.borrow();
+            if excess == 0 {
+                assert_eq!(result.unwrap(), url);
+                let body = posted[0].1["body"].as_str().unwrap();
+                assert_eq!(body.encode_utf16().count(), limit);
+                assert!(!body.contains(diagnostic));
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("fallback review comment")
+                );
+                assert!(posted.is_empty());
+            }
+        }
     }
 
     // Under the policy's footer a re-run of all jobs, with its own agent

@@ -26,7 +26,7 @@ const MAX_JSON_BYTES: u64 = 4 << 20;
 const SHORT: usize = 12;
 
 /// Fixed prose only: never publish an untrusted producer's drop reason.
-const MISSING_NOTE: &str = "Test evidence: the trusted policy opted in, but no evidence was available \
+pub(crate) const MISSING_NOTE: &str = "Test evidence: the trusted policy opted in, but no evidence was available \
     in the checked hand-back (absent or dropped during collection). No repeated-test acceptance \
     is claimed.";
 
@@ -53,7 +53,7 @@ fn read(path: &std::path::Path) -> Result<Value> {
 }
 
 /// What the draft says of INFO, bound to TREE, with its logs at RUN_URL.
-fn note(info: &Info, run_url: &str) -> String {
+pub(crate) fn note(info: &Info, run_url: &str) -> String {
     let short = |id: &str| id.chars().take(SHORT).collect::<String>();
     let mut line = info.line();
     // Upper-case its first word: it opens a paragraph here.

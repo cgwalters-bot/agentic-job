@@ -845,6 +845,67 @@ fn verdict_of(
     Ok((verdict, contents))
 }
 
+pub(crate) fn partial_work_reason(stopped: bool, exit: &str) -> Option<&'static str> {
+    stopped.then_some(match exit {
+        "124" => "its timeout",
+        _ => "a request, task or spending limit, or an error that ended the agent's turn",
+    })
+}
+
+/// Size the final accepted bodies, after check itself has finished adding
+/// text and before the workflow adds its publication-only context.
+fn check_publication_bodies(verdict: &mut Verdict, policy: &Policy, stopped: bool) {
+    let env = |name: &str| std::env::var(name).ok();
+    if env("APPLY_STAGED").as_deref() != Some("true") {
+        let stop_reason = partial_work_reason(stopped, &env("AGENT_EXIT").unwrap_or_default());
+        let issue = env("ISSUE").and_then(|issue| issue.parse::<u64>().ok());
+        let item_repo = env("ITEM_REPO").unwrap_or_default();
+        let output_repo = env("STACK_REPO")
+            .filter(|repo| !repo.is_empty())
+            .or_else(|| env("OUTPUT_REPO"))
+            .unwrap_or_default();
+        let refusals = crate::apply::publish::configured_body_refusals(
+            &verdict.items,
+            policy,
+            &env,
+            stop_reason,
+            |body, run_url| {
+                use crate::apply::{issue_reference, test_evidence as applied_evidence};
+                let mut body = issue.map_or_else(
+                    || body.to_owned(),
+                    |issue| {
+                        issue_reference::reference_body(
+                            body,
+                            &item_repo,
+                            item_repo.eq_ignore_ascii_case(&output_repo),
+                            issue,
+                        )
+                    },
+                );
+                let note = verdict
+                    .test_evidence
+                    .as_ref()
+                    .map(|info| applied_evidence::note(info, run_url));
+                if let Some(note) = note.as_deref().or(verdict
+                    .test_evidence_missing
+                    .then_some(applied_evidence::MISSING_NOTE))
+                {
+                    body.push_str("\n\n");
+                    body.push_str(note);
+                }
+                body
+            },
+        );
+        match refusals {
+            Ok(refusals) => verdict.errors.extend(refusals),
+            Err(err) => verdict
+                .errors
+                .push(format!("publication body sizing: {err:#}")),
+        }
+    }
+    verdict.ok &= verdict.errors.is_empty();
+}
+
 /// The hand-back's test evidence, if any, held to the policy and bound to
 /// PATCH, the run's own pull request's checked patch: none to bind it to,
 /// a replacement series or a push, which has no draft to summarize it in,
@@ -972,6 +1033,9 @@ pub fn run(args: &Args) -> Result<Exit> {
                 }
             }
         }
+    }
+    if verdict.ok {
+        check_publication_bodies(&mut verdict, &policy, args.stopped);
     }
     if policy.forge != crate::policy::Forge::Github
         && verdict

@@ -417,6 +417,45 @@ fn harden_unicode(text: &str) -> String {
     visible.nfkc().map(homoglyph).collect()
 }
 
+/// Whether a literal character on its own survives collector hardening.
+fn changes_literal(c: char) -> bool {
+    if c.is_ascii() {
+        return c == '\x7f'; // serde_json already escapes lower controls.
+    }
+    if is_hiding(c) {
+        return true;
+    }
+    let mut normalized = std::iter::once(c).nfkc().map(homoglyph);
+    normalized.next() != Some(c) || normalized.next().is_some()
+}
+
+/// Lower bound on extra bytes needed to preserve literals in compact JSON.
+/// A non-normalized substring cannot occur in a normalized string. Count
+/// disjoint pairs that must be split by an escape, including compositions
+/// with ASCII starters or with two starters. Do not charge for all the
+/// escapes of any one encoding: escaping an earlier character could avoid
+/// more than one later escape.
+pub fn json_fence_escape_overhead(json: &str) -> usize {
+    let extra = |c: char| 6 * c.len_utf16() - c.len_utf8();
+    let mut bytes = 0;
+    let mut previous: Option<(usize, char)> = None;
+    for (at, c) in json.char_indices() {
+        if changes_literal(c) {
+            bytes += extra(c);
+            previous = None;
+        } else if let Some((start, first)) = previous
+            && !(first.is_ascii() && c.is_ascii())
+            && !unicode_normalization::is_nfkc(&json[start..at + c.len_utf8()])
+        {
+            bytes += extra(first).min(extra(c));
+            previous = None;
+        } else {
+            previous = Some((at, c));
+        }
+    }
+    bytes
+}
+
 /// `removeXmlComments`, counting nested openers so that what follows an
 /// inner closer is still dropped.
 fn remove_xml_comments(s: &str) -> String {

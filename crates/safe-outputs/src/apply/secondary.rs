@@ -123,6 +123,25 @@ struct Run<'a> {
     provenance: &'a Provenance<'a>,
 }
 
+/// Render the secondary draft just as it will be sent, before any branch push.
+pub(super) fn render_body(
+    body: &str,
+    template: Option<&str>,
+    caller: &str,
+    run_url: &str,
+) -> Result<String> {
+    let rendered = with_footer(&mentions::filter(body, "github"), template, caller, run_url);
+    if template.is_some() {
+        let limit = super::publish::MAX_BODY_UNITS;
+        let length = rendered.encode_utf16().count();
+        ensure!(
+            length <= limit,
+            "a secondary {CREATE_PULL_REQUEST} body with the configured provenance footer exceeds {limit} UTF-16 units (got {length}); shorten the body or footer"
+        );
+    }
+    Ok(rendered)
+}
+
 /// The pull request of ITEM, with its patch read again and held to the
 /// secondary's rules, as check held it.
 fn pull_request(
@@ -230,12 +249,8 @@ fn pull_request(
                 base_commit,
                 branch,
                 title: title.to_owned(),
-                body: with_footer(
-                    &mentions::filter(body, "github"),
-                    policy.provenance_footer.as_deref(),
-                    caller,
-                    run_url,
-                ),
+                body: render_body(body, policy.provenance_footer.as_deref(), caller, run_url)
+                    .map_err(|err| vec![err.to_string()])?,
                 patch,
                 files,
             })
@@ -426,6 +441,42 @@ mod tests {
         let mut without = policy();
         without.secondary_pull_request = None;
         assert_eq!(plan_in(dir.path(), &without, RUN_ID, RUN), Ok(None));
+    }
+
+    #[test]
+    fn configured_footer_fits_before_opening_a_secondary_draft() {
+        let limit = super::super::publish::MAX_BODY_UNITS;
+        let mut policy = policy();
+        let tokens = 40;
+        policy.provenance_footer = Some("{run_url}".repeat(tokens));
+        let variable = |name: &str| match name {
+            "GITHUB_SERVER_URL" => Some("https://github.com".to_owned()),
+            "GITHUB_REPOSITORY" => Some("o/r".to_owned()),
+            "GITHUB_RUN_ID" => Some(RUN_ID.to_owned()),
+            _ => None,
+        };
+        for excess in [0, 1] {
+            let mut item = request();
+            item["body"] = json!("界".repeat(limit - tokens * RUN.len() - 2 + excess));
+            let refusals = super::super::publish::configured_body_refusals(
+                item.as_object(),
+                &policy,
+                &variable,
+                None,
+                |_, _| panic!("secondary draft must not use primary draft rendering"),
+            )
+            .unwrap();
+            let dir = checked(&[item]);
+            let planned = plan_in(dir.path(), &policy, RUN_ID, RUN);
+            if excess == 0 {
+                assert!(refusals.is_empty(), "{refusals:?}");
+                assert_eq!(planned.unwrap().unwrap().body.encode_utf16().count(), limit);
+            } else {
+                assert_eq!(refusals.len(), 1);
+                assert!(refusals[0].contains(&format!("(got {})", limit + excess)));
+                assert_eq!(planned.unwrap_err(), refusals);
+            }
+        }
     }
 
     /// Every refusal is decided before the forge is asked anything, and

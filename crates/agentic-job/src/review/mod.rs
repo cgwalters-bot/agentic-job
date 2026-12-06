@@ -155,7 +155,7 @@ pub enum Command {
         /// read it, which its result must name
         #[arg(long, value_name = "FILE")]
         pull_request: Option<PathBuf>,
-        /// The trusted policy, required for draft classifier reviews
+        /// The trusted policy for provenance sizing, required for draft classifier reviews
         #[arg(long, value_name = "FILE")]
         policy: Option<PathBuf>,
         /// Where a refusal is written as check's report, `{ok, errors}`
@@ -256,7 +256,13 @@ impl Command {
                         .classifier
                         .then(|| {
                             let bound = classifier::Bound::of_pull(&pull)?;
-                            let budget = classifier_budget(&env, &bound, policy.as_deref())?;
+                            let footer = read_provenance_footer(
+                                policy
+                                    .as_deref()
+                                    .context("A draft classifier review needs --policy")?,
+                            )?;
+                            let budget = classifier_budget(&env, &bound, footer.as_deref())?;
+                            classifier::check_budget(&bound, budget)?;
                             Ok::<_, anyhow::Error>(classifier::task(&bound, budget))
                         })
                         .transpose()?;
@@ -308,9 +314,14 @@ impl Command {
                 };
                 let checked = read_output(collected).and_then(|output| {
                     let labels = review_label_bound(command_env)?;
+                    let policy = policy.as_deref().map(read_policy).transpose()?;
+                    let footer = policy.as_ref().and_then(|p| p.provenance_footer.as_deref());
                     let budget = bound
                         .as_ref()
-                        .map(|bound| classifier_budget(command_env, bound, policy.as_deref()))
+                        .map(|bound| {
+                            ensure!(policy.is_some(), "A draft classifier review needs --policy");
+                            classifier_budget(command_env, bound, footer)
+                        })
                         .transpose()?;
                     let verdict = verdict::check_scoped(
                         &output,
@@ -332,6 +343,27 @@ impl Command {
                             "is deep"
                         };
                         eprintln!("::notice::The draft classifier result {kind} for the pass");
+                    }
+                    if let Some(policy) = &policy
+                        && command_env("APPLY_STAGED") != "true"
+                        && command_env("SUBMIT_REVIEW") != "true"
+                    {
+                        let folded = verdict::fold(output);
+                        let refusals = safe_outputs::apply::publish::configured_body_refusals(
+                            folded["items"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_object),
+                            policy,
+                            &|name| Some(command_env(name)),
+                            crate::check::partial_work_reason(
+                                command_env("STOPPED") == "true",
+                                &command_env("AGENT_EXIT"),
+                            ),
+                            |body, _| body.to_owned(),
+                        )?;
+                        ensure!(refusals.is_empty(), "{}", refusals.join("; "));
                     }
                     Ok(verdict)
                 });
@@ -417,22 +449,24 @@ const POLICY_FILE: &str = "policy.json";
 
 /// Read attribution from the trusted policy, not the accepted agent output.
 fn read_provenance_footer(path: &Path) -> Result<Option<String>> {
-    Ok(<crate::policy::Policy as crate::policy::Load>::load(path)?.provenance_footer)
+    Ok(read_policy(path)?.provenance_footer)
+}
+
+fn read_policy(path: &Path) -> Result<crate::policy::Policy> {
+    <crate::policy::Policy as crate::policy::Load>::load(path)
 }
 
 fn classifier_budget(
     env: &dyn Fn(&str) -> String,
     bound: &classifier::Bound,
-    policy: Option<&Path>,
+    footer: Option<&str>,
 ) -> Result<usize> {
-    let footer =
-        read_provenance_footer(policy.context("A draft classifier review needs --policy")?)?;
     let run = submit::Run {
         repo: bound.repository.clone(),
         pull: bound.pr,
         head: bound.head.clone(),
     };
-    submit::classifier_budget(env, &run, footer.as_deref())
+    submit::classifier_budget(env, &run, footer)
 }
 
 /// The policy job's event step: the decision, narrowed where the run is a

@@ -305,6 +305,86 @@ fn mail_patch(base: &str) -> String {
     )
 }
 
+#[test]
+fn external_draft_budget_includes_caller_and_publisher_provenance() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let footer = "{run_url} ".repeat(50);
+    let bounds = format!(
+        "native_handlers = ['create_pull_request']\n{BOUNDS}\n[provenance]\nfooter = {:?}\n",
+        footer.trim_end()
+    );
+    std::fs::write(dir.join("bounds.toml"), bounds).unwrap();
+    let raw = dir.join("raw");
+    std::fs::create_dir(&raw).unwrap();
+    let server = format!("https://{}.example.org", "h".repeat(60));
+    for (units, accepted) in [(59_150, true), (59_350, false)] {
+        let item = json!({"type":"create_pull_request", "title":"Change", "body":"界".repeat(units), "branch":"agent-run-7"});
+        let files = [
+            ("outputs.jsonl", format!("{item}\n")),
+            ("aw-agent-run-7.patch", mail_patch(BASE)),
+            (
+                "base.json",
+                json!({"repo":"owner/target", "ref":"main", "commit":BASE}).to_string(),
+            ),
+        ];
+        let mut digests = serde_json::Map::new();
+        for (name, content) in files {
+            std::fs::write(raw.join(name), &content).unwrap();
+            digests.insert(name.to_owned(), json!(sha256(content.as_bytes())));
+        }
+        std::fs::write(
+            dir.join("receipt.json"),
+            receipt(digests.into()).to_string(),
+        )
+        .unwrap();
+        let compiled = command(dir, &POLICY_ARGS);
+        status(&compiled, 0);
+        std::fs::write(dir.join("policy.json"), compiled.stdout).unwrap();
+        let collected = command(
+            dir,
+            &[
+                "collect",
+                "--policy",
+                "policy.json",
+                "--outputs",
+                "raw",
+                "--collected",
+                "collected.json",
+            ],
+        );
+        status(&collected, 0);
+        let checked = caller_command(BIN, dir)
+            .args(check_args("report.json", "90"))
+            .env("GITHUB_SERVER_URL", &server)
+            .env("GITHUB_WORKFLOW", "caller")
+            .env("GITHUB_REPOSITORY_ID", "100")
+            .output()
+            .unwrap();
+        let report: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["ok"], accepted, "{}", report["errors"]);
+        assert_eq!(checked.status.code(), Some(i32::from(!accepted)));
+        let body = report["items"][0]["body"].as_str().unwrap();
+        assert!(body.contains("External run: https://github.com/owner/external/actions/runs/7"));
+        if !accepted {
+            let error = report["errors"][0].as_str().unwrap();
+            let (limit, rendered) = error
+                .split_once("configured provenance footer exceeds ")
+                .and_then(|(_, rest)| rest.split_once(" UTF-16 units (got "))
+                .unwrap();
+            let limit: usize = limit.parse().unwrap();
+            let rendered: usize = rendered.split_once(')').unwrap().0.parse().unwrap();
+            assert!(rendered > limit);
+            let suffix = body.encode_utf16().count() - units;
+            assert!(
+                rendered - suffix <= limit,
+                "rendered {rendered}, suffix {suffix}, limit {limit}"
+            );
+        }
+    }
+}
+
 /// Run the workflow's check step with the real binary and a caller-owned
 /// receipt. Staging must not depend on the workflow's external run ID.
 /// At the CLI boundary, a staging error is distinct from a refusal.

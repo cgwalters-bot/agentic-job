@@ -49,12 +49,12 @@ impl Run {
             String::new()
         };
         let native = if forge == "github" {
-            "native_handlers = ['add_comment']\n"
+            "native_handlers = ['add_comment', 'create_issue']\n"
         } else {
             ""
         };
         let check_run = if forge == "github" {
-            "create_check_run = { max = 1, name = 'verdict' }\n"
+            "create_check_run = { max = 1, name = 'verdict' }\ncreate_issue = { max = 1 }\n"
         } else {
             ""
         };
@@ -89,6 +89,10 @@ impl Run {
     /// Collects and checks ITEMS as the check job does, leaving check's
     /// upload in `checked`, and returns its report.
     fn check(&self, items: &[Value]) -> Value {
+        self.check_with_args(items, &[])
+    }
+
+    fn check_with_args(&self, items: &[Value], extra: &[&str]) -> Value {
         let out = self.path("out");
         let checked = self.path("checked");
         for dir in [&out, &checked] {
@@ -117,6 +121,13 @@ impl Run {
             .arg(self.path("collected.json"))
             .arg("--report")
             .arg(&report)
+            .args(extra)
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .env("GITHUB_REPOSITORY", REPO)
+            .env("GITHUB_REPOSITORY_ID", "77")
+            .env("GITHUB_RUN_ID", "4242")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GITHUB_WORKFLOW", "agentic-job")
             .output()
             .unwrap();
         let report: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
@@ -126,6 +137,17 @@ impl Run {
             "{output:?} {report}"
         );
         report
+    }
+
+    fn guarded_comment(&self) -> [Value; 1] {
+        let collected: Value =
+            serde_json::from_slice(&std::fs::read(self.path("collected.json")).unwrap()).unwrap();
+        let mut item = collected["items"][0].clone();
+        let body = item["body"].as_str().unwrap();
+        item["body"] = json!(format!(
+            "{body}\n\nagentic-job-applied: 4242/0/0123456789abcdef"
+        ));
+        [item]
     }
 }
 
@@ -214,6 +236,190 @@ fn github_comments_end_with_the_footer() {
             ),
         }
         assert!(body.contains("<!-- gh-aw-agentic-workflow: "), "{body}");
+    }
+}
+
+#[test]
+fn repeated_title_does_not_consume_the_native_issue_body_budget() {
+    const LIMIT: usize = 65_536;
+    let footer = "{run_url} ".repeat(40);
+    let run = Run::new("github", "https://github.com", Some(footer.trim_end()));
+    let forge = Forge::new(|method, path| match (method, path) {
+        ("POST", "/repos/example/repo/issues") => (
+            201,
+            json!({"number": 7, "node_id": "I_7", "html_url": "https://github.com/example/repo/issues/7"}),
+        ),
+        _ => github_answer(method, path),
+    });
+    let title = "Title ".repeat(12);
+    let title = title.trim_end();
+    let handlers = json!({"create_issue": {"max": 1, "target-repo": REPO}});
+    let post = |units: usize| {
+        let item = json!({"type": "create_issue", "title": title,
+            "body": format!("# {title}\n\n{}", "界".repeat(units))});
+        let report = run.check(&[item]);
+        assert_eq!(report["errors"], json!([]), "{}", report["errors"]);
+        let result = publish(
+            BIN,
+            run.dir.path(),
+            REPO,
+            &forge,
+            &run.guarded_comment(),
+            &handlers,
+        );
+        assert_success("publish native issue", &result);
+        let seen = forge.seen.lock().unwrap();
+        let posted = seen
+            .iter()
+            .rev()
+            .find(|request| {
+                request.method == "POST" && request.path == "/repos/example/repo/issues"
+            })
+            .unwrap();
+        let body = posted.body["body"].as_str().unwrap();
+        assert!(
+            body.starts_with('界'),
+            "unexpected start of published body: {}",
+            body.chars().take(100).collect::<String>()
+        );
+        body.encode_utf16().count()
+    };
+    let overhead = post(50) - 50;
+    // Check reserves the not-yet-known apply check-run ID. The raw heading
+    // is longer than that reserve, but it does not reach the forge.
+    let headroom = 32;
+    assert_eq!(post(LIMIT - overhead - headroom), LIMIT - headroom);
+}
+
+#[test]
+fn successful_native_comment_fits_with_a_literal_footer() {
+    let footer = format!("> {}", "x".repeat(150));
+    let run = Run::new("github", "https://github.com", Some(&footer));
+    let items = [json!({"type": "add_comment", "body": "界".repeat(64_800)})];
+    let report = run.check(&items);
+    let guarded = run.guarded_comment();
+    let forge = Forge::new(github_answer);
+    let handlers = json!({"add_comment": {"max": 1, "target-repo": REPO, "target": "7"}});
+    let output = publish(BIN, run.dir.path(), REPO, &forge, &guarded, &handlers);
+    assert_success("agentic-job publish", &output);
+    let comments = forge.comments();
+    let [body] = &comments[..] else {
+        panic!("expected one publication: {output:?}");
+    };
+    let units = body.encode_utf16().count();
+    assert!(
+        (65_350..=65_536).contains(&units),
+        "published {units} units"
+    );
+    assert!(body.contains("<!-- agentic-job-applied: 4242/0/0123456789abcdef -->"));
+    assert!(!body.starts_with("**Partial work.**"));
+    assert_eq!(report["ok"], true, "{}", report["errors"]);
+    let stopped = run.check_with_args(&items, &["--stopped"]);
+    assert_eq!(stopped["ok"], false, "the partial note needs more room");
+    assert!(
+        stopped["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("configured provenance footer")
+    );
+}
+
+#[test]
+fn footer_links_and_mentions_count_against_the_native_comment_limits() {
+    let links = "{run_url} ".repeat(42);
+    let mentions = (0..11)
+        .map(|i| format!("@example-{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let handlers = json!({"add_comment": {"max": 1, "target-repo": REPO, "target": "7"}});
+    for (footer, count, author_mentions, error) in [
+        (links.trim_end(), 4, 0, None),
+        (links.trim_end(), 10, 0, Some("E008")),
+        (mentions.as_str(), 1, 0, Some("E007")),
+        ("Thanks, @operator.", 0, 9, None),
+        ("Thanks, @operator.", 0, 10, Some("E007")),
+    ] {
+        let accepted = error.is_none();
+        let run = Run::new("github", "https://github.com", Some(footer));
+        let body = (0..count)
+            .map(|index| format!("https://github.com/example/issue-{index}"))
+            .chain((0..author_mentions).map(|_| "@someone".to_owned()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let report = run.check(&[json!({"type": "add_comment", "body": body})]);
+        let forge = Forge::new(github_answer);
+        let output = publish(
+            BIN,
+            run.dir.path(),
+            REPO,
+            &forge,
+            &run.guarded_comment(),
+            &handlers,
+        );
+        assert_eq!(report["ok"], accepted, "{}", report["errors"]);
+        assert_eq!(forge.comments().len(), usize::from(accepted));
+        if let Some(error) = error {
+            assert!(report["errors"][0].as_str().unwrap().contains(error));
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(error)
+                    || String::from_utf8_lossy(&output.stdout).contains(error),
+                "{output:?}"
+            );
+        } else {
+            assert_success("agentic-job publish", &output);
+        }
+    }
+}
+
+#[test]
+fn check_refuses_a_native_body_that_publish_cannot_fit() {
+    let footer = format!("🦀 {}", "{run_url} ".repeat(42).trim_end());
+    let run = Run::new("github", "https://github.com", Some(&footer));
+    let forge = Forge::new(github_answer);
+    let handlers = json!({"add_comment": {"max": 1, "target-repo": REPO, "target": "7"}});
+    for (units, accepted) in [(61_000, true), (63_500, false)] {
+        let items =
+            [json!({"type":"add_comment", "body":format!("@unknown {}", "界".repeat(units))})];
+        let report = run.check(&items);
+        assert_eq!(report["ok"], accepted, "{}", report["errors"]);
+        let output = publish(
+            BIN,
+            run.dir.path(),
+            REPO,
+            &forge,
+            &run.guarded_comment(),
+            &handlers,
+        );
+        if accepted {
+            assert_success("agentic-job publish", &output);
+            let [body] = &forge.comments()[..] else {
+                panic!("expected a comment")
+            };
+            assert!(body.starts_with("`@unknown`"));
+            let published = body.encode_utf16().count();
+            assert!(published <= 65_536);
+            // Check reserves 20 digits for apply's unknown check run ID;
+            // this mock's ID has four. The mention uses two extra units.
+            let boundary = "界".repeat(units + (65_536 - published) - (20 - 4) + 2);
+            for (prefix, ok) in [("+unknown", true), ("@unknown", false)] {
+                let report = run
+                    .check(&[json!({"type":"add_comment", "body":format!("{prefix} {boundary}")})]);
+                assert_eq!(report["ok"], ok, "{}", report["errors"]);
+            }
+        } else {
+            assert!(
+                report["errors"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("configured provenance footer")
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("E006")
+                    || String::from_utf8_lossy(&output.stderr).contains("E006"),
+                "{output:?}"
+            );
+            assert_eq!(forge.comments().len(), 1);
+        }
     }
 }
 

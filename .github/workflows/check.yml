@@ -29,6 +29,10 @@ on:
           apply publishes no push of such a run; a false value only makes check stricter
         type: string
         default: ""
+      submit-review:
+        description: The review workflow will try to submit a review instead of publishing a folded comment
+        type: boolean
+        default: false
     outputs:
       detection-result:
         description: success only if trusted detection actually ran and succeeded; skipped otherwise
@@ -121,6 +125,8 @@ jobs:
       actions: read
     runs-on: ${{ fromJSON(fromJSON(inputs.policy).runner) }}
     timeout-minutes: 10
+    env:
+      APPLY_STAGED: ${{ fromJSON(inputs.policy).apply-staged }}
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
@@ -266,11 +272,15 @@ jobs:
           REVIEW_DRAFT_CLASSIFIER: ${{ fromJSON(inputs.policy).review-draft-classifier }}
           REVIEW_HEAD: ${{ fromJSON(inputs.policy).review-head }}
           BASE: ${{ fromJSON(inputs.policy).base }}
+          SUBMIT_REVIEW: ${{ inputs.submit-review }}
+          AGENT_EXIT: ${{ inputs.agent-exit }}
+          STOPPED: ${{ fromJSON(inputs.policy).proposals-artifact == '' && fromJSON(inputs.policy).external-run-id == '' && contains(fromJSON('["3", "124"]'), inputs.agent-exit) }}
         run: |
           snapshot=$JOB_DIR/dispatch-review.json
+          set -- --policy "$JOB_DIR/policy.json"
           if [ "$REVIEW_DRAFT_CLASSIFIER" = true ]; then
             [ "$REVIEW" = true ] || { echo '::error::draft classification requires a policy review'; exit 1; }
-            set -- --pull-request "$snapshot" --policy "$JOB_DIR/policy.json"
+            set -- "$@" --pull-request "$snapshot"
           elif [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
             echo '::error::unexpected draft classifier snapshot without policy opt-in'; exit 1
           fi
@@ -290,6 +300,11 @@ jobs:
           COMMENT_TARGET: ${{ fromJSON(inputs.policy).comment-target }}
           EXPECT_REFUSAL: ${{ fromJSON(inputs.policy).expect-check-refusal }}
           CONTINUATION: ${{ fromJSON(inputs.policy).continuation-context }}
+          ISSUE: ${{ fromJSON(inputs.policy).issue }}
+          ITEM_REPO: ${{ fromJSON(inputs.policy).item-repo || fromJSON(inputs.policy).output-repo || github.repository }}
+          OUTPUT_REPO: ${{ fromJSON(inputs.policy).output-repo || github.repository }}
+          STACK_REPO: ${{ fromJSON(inputs.policy).stack-base-repo }}
+          AGENT_EXIT: ${{ inputs.agent-exit }}
           # As apply decides a partial run: only where it reads the exit state.
           STOPPED: ${{ fromJSON(inputs.policy).proposals-artifact == '' && fromJSON(inputs.policy).external-run-id == '' && contains(fromJSON('["3", "124"]'), inputs.agent-exit) }}
         run: |
@@ -347,7 +362,8 @@ jobs:
       # A review's inline findings, for when apply posts its verdict as the
       # comment (review.yml submitted no review): in that comment's body
       # after the verdict line, not as a second review without a verdict
-      # (docs/review.md). The verdict step bounded the folded length. Made
+      # (docs/review.md). The verdict step bounds the folded length when it
+      # is the primary path; the publisher checks it if used as a fallback. Made
       # here, as apply runs no binary, and uploaded beside the unfolded
       # output, which the submit job places as the review's comments.
       - name: Fold a review's inline findings into its comment

@@ -4130,6 +4130,48 @@ fn sanitizers_keep_the_policy_domains() {
     }
 }
 
+#[test]
+fn body_preflight_gets_the_same_publication_context_as_apply() {
+    let check = definition("check.yml");
+    let apply = definition("apply.yml");
+    let apply_job = &apply["jobs"]["apply"];
+    let checked = named_step(&check, "Check the outputs against the policy");
+    for key in ["ISSUE", "ITEM_REPO", "OUTPUT_REPO", "STACK_REPO"] {
+        let expected = apply_job["env"][key].as_str().unwrap();
+        assert_eq!(checked["env"][key].as_str(), Some(expected), "{key}");
+    }
+    assert_eq!(
+        checked["env"]["AGENT_EXIT"].as_str(),
+        Some("${{ inputs.agent-exit }}")
+    );
+    assert_eq!(
+        check["jobs"]["check"]["env"]["APPLY_STAGED"].as_str(),
+        Some("${{ fromJSON(inputs.policy).apply-staged }}")
+    );
+    assert_eq!(
+        named_step(&check, "Validate the review verdict")["env"]["SUBMIT_REVIEW"].as_str(),
+        Some("${{ inputs.submit-review }}")
+    );
+    let review = definition("review.yml");
+    let submit = review["jobs"]["check"]["with"]["submit-review"]
+        .as_str()
+        .unwrap();
+    let condition = submit
+        .strip_prefix("${{ ")
+        .unwrap()
+        .strip_suffix(" }}")
+        .unwrap();
+    assert!(
+        review["jobs"]["submit"]["if"]
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains(condition)
+    );
+}
+
 /// Apply's result step only reads what the job wrote and writes step
 /// outputs and the summary: it gets no token, keeps the links the handlers
 /// keep, and runs whenever they ran, without failing the job.
@@ -5019,19 +5061,29 @@ fn refusals_reach_the_conclusion_comment() {
         if phase == "review" {
             // No comment is no verdict: the binary writes the report the
             // refusal step reads, and fails the step before its output.
+            std::os::unix::fs::symlink(BIN, dir.path().join("agentic-job")).unwrap();
+            std::fs::write(dir.path().join("policy.json"), json!({
+                "repo":"o/r", "clone_url":"https://github.com/o/r", "base":"main", "kind":"analysis",
+                "max_outputs":1, "safe_outputs":{"add_comment":{"max":1}}
+            }).to_string()).unwrap();
             let output = dir.path().join("verdict-output");
             let verdict = run_step(
                 "check.yml",
                 "Validate the review verdict",
                 dir.path(),
                 &[
-                    ("JOB_DIR", bin_dir()),
+                    ("JOB_DIR", tmp),
                     ("GH_AW_TMP", tmp),
                     ("TARGET", "12"),
                     ("GITHUB_OUTPUT", path(&output)),
                 ],
             );
             assert_eq!(verdict.status.code(), Some(1), "{verdict:?}");
+            assert!(
+                String::from_utf8_lossy(&verdict.stderr)
+                    .contains("Review must return exactly one comment or noop"),
+                "{verdict:?}"
+            );
             assert!(!output.exists());
         }
         let reasons = dir.path().join("reasons");
@@ -5577,6 +5629,22 @@ noop = {{ max = 1 }}
     }
     write_bounds(&footer);
     request();
+    let mut too_long = pr.clone();
+    too_long["body"] = json!("x".repeat(6300));
+    fs::write(&response, too_long.to_string()).unwrap();
+    let got = resolve("true", "workflow_dispatch");
+    assert!(!got.status.success(), "{got:?}");
+    assert!(
+        String::from_utf8_lossy(&got.stderr).contains("the result needs at least"),
+        "{got:?}"
+    );
+    assert!(!snapshot.exists());
+    assert!(
+        fs::read(root.join("review-task.md"))
+            .unwrap_or_default()
+            .is_empty()
+    );
+    fs::write(&response, pr.to_string()).unwrap();
     let got = resolve("true", "workflow_dispatch");
     assert!(got.status.success(), "{got:?}");
     assert_eq!(fs::read(&snapshot).unwrap(), fs::read(&response).unwrap());
@@ -5800,6 +5868,113 @@ noop = {{ max = 1 }}
         &off,
     );
     assert!(got.status.success(), "{got:?}");
+
+    // The fold itself can exhaust the remaining native-comment budget even
+    // when the verdict and every inline finding fit separately.
+    let policy_file = check_job.join("policy.json");
+    let mut ordinary_policy: serde_json::Value =
+        serde_json::from_slice(&fs::read(&policy_file).unwrap()).unwrap();
+    ordinary_policy["provenance_footer"] = json!(format!("🦀 {}", "{run_url}".repeat(49)));
+    fs::write(&policy_file, ordinary_policy.to_string()).unwrap();
+    let long_repo = format!("{}/{}", "o".repeat(39), "r".repeat(100));
+    let ordinary = |findings: usize, stopped: &str, submit_review: &str| {
+        let mut items = vec![
+            json!({"type":"add_comment", "body":format!("VERDICT: APPROVE\n{}", "界".repeat(50000))}),
+        ];
+        if findings > 0 {
+            items.push(json!({"type":"create_pull_request_review_comment", "path":"a.rs", "line":1, "body":"界".repeat(findings)}));
+        }
+        validate(
+            Some(json!(items)),
+            &[
+                ("REVIEW_DRAFT_CLASSIFIER", ""),
+                ("GITHUB_REPOSITORY", &long_repo),
+                ("STOPPED", stopped),
+                ("AGENT_EXIT", "124"),
+                ("SUBMIT_REVIEW", submit_review),
+            ],
+        )
+    };
+    let overlong = 9900;
+    let got = ordinary(overlong, "false", "false");
+    let error = String::from_utf8_lossy(&got.stderr);
+    let (_, rendered) = error
+        .split_once("configured provenance footer exceeds 65536 UTF-16 units (got ")
+        .unwrap_or_else(|| panic!("{got:?}"));
+    let rendered: usize = rendered.split_once(')').unwrap().0.parse().unwrap();
+    refuse(got);
+    let exact = overlong - (rendered - 65536);
+    let got = ordinary(exact, "false", "false");
+    assert!(got.status.success(), "{got:?}");
+    refuse(ordinary(exact + 1, "false", "false"));
+    refuse(ordinary(exact, "true", "false"));
+    let got = ordinary(exact + 1, "false", "true");
+    assert!(
+        got.status.success(),
+        "a direct review can place the finding inline: {got:?}"
+    );
+
+    fs::copy(job.join("policy.json"), &policy_file).unwrap();
+    let got = ordinary(overlong, "false", "false");
+    assert!(got.status.success(), "{got:?}");
+
+    // The collector composes adjacent Bengali starters as well as a
+    // combining mark after an ASCII starter. Both need a JSON escape.
+    let compact = |description: &str| {
+        let mut fields = fields.clone();
+        fields["description"] = json!(description);
+        fields["semantic_diff"] = json!("x");
+        fields["description_assessment"] = json!("x");
+        fields["change_category"] = json!("x");
+        fields["risk"] = json!("x");
+        fields["evidence"] = json!("x");
+        fields["reason"] = json!("x");
+        format!("VERDICT: REJECT\n```agent-board-draft-review\n{fields}\n```")
+    };
+    for (pair, mark, escape) in [
+        ("\u{09c7}\u{09be}", '\u{09be}', r"\u09be"),
+        ("n\u{0303}", '\u{0303}', r"\u0303"),
+    ] {
+        let mut boundary = pr.clone();
+        let padding = budget - compact(pair).len() - (escape.len() - mark.len_utf8());
+        boundary["body"] = json!(format!("{}{pair}", "x".repeat(padding + 1)));
+        fs::write(&response, boundary.to_string()).unwrap();
+        let got = resolve("true", "workflow_dispatch");
+        assert!(
+            !got.status.success()
+                && String::from_utf8_lossy(&got.stderr).contains("the result needs at least"),
+            "{got:?}"
+        );
+
+        let description = format!("{}{pair}", "x".repeat(padding));
+        boundary["body"] = json!(description);
+        fs::write(&response, boundary.to_string()).unwrap();
+        let got = resolve("true", "workflow_dispatch");
+        assert!(got.status.success(), "{got:?}");
+        fs::copy(&snapshot, &evidence).unwrap();
+        let literal = compact(&description);
+        let escaped = literal.replace(mark, escape);
+        assert_eq!(escaped.len(), budget);
+        for (body, accepted) in [(literal, false), (escaped, true)] {
+            let request = json!({"type":"add_comment", "body":body});
+            fs::write(raw.join("outputs.jsonl"), format!("{request}\n")).unwrap();
+            let got = run_step(
+                "check.yml",
+                "Ingest the outputs with agentic-job collect",
+                check_root,
+                &env,
+            );
+            assert!(got.status.success(), "{got:?}");
+            let got = validate(None, &[]);
+            assert_eq!(got.status.success(), accepted, "{got:?}");
+            if !accepted {
+                assert!(
+                    String::from_utf8_lossy(&got.stderr).contains("exact title and description"),
+                    "{got:?}"
+                );
+            }
+        }
+    }
 }
 
 /// The collector is agentic-job's, and gh-aw's is not set up: a line it
@@ -6915,9 +7090,9 @@ fn workflow_shapes() {
         assert!(at.is_sorted(), "{file} {name}: {texts:?} at {at:?}");
     }
     assert!(root().join(".github/agentic-job/hosted.toml").is_file());
-    // Of check's inputs, only the proposals' upload ID and digest and the
-    // agent's exit state are not the policy call's: the producer chooses no
-    // binary, policy or target, and a stop it claims also stops apply's push.
+    // Check trusts settings from policy and the caller's review route. The
+    // producer supplies only the proposal ID, digest and exit state; a stop
+    // it claims also stops apply's push.
     let text = workflow("check.yml");
     let doc = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
     let inputs: Vec<&str> = doc["on"]["workflow_call"]["inputs"]
@@ -6932,7 +7107,8 @@ fn workflow_shapes() {
             "policy",
             "safe-outputs-artifact-id",
             "safe-outputs-artifact-digest",
-            "agent-exit"
+            "agent-exit",
+            "submit-review"
         ]
     );
     // Only where apply's "Mark what a partial run opens or posts" refuses

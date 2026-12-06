@@ -181,6 +181,8 @@ attribution policy needs other text sets the top-level bounds key below;
 `{run_url}` becomes the run's link:
 
 ```toml
+native_handlers = ["add_comment"] # top level; include each GitHub body-bearing type you use
+
 [provenance]
 footer = "> Written by an LLM operated by Example Org on [this run]({run_url}); not yet reviewed."
 ```
@@ -199,9 +201,19 @@ route every type that carries a body through `native_handlers`; an
 `create_check_run` is refused. The footer must be at most 500 characters,
 without control characters other than newlines, a line starting with `/` or
 apply's applied marker. Two bounds files naming different footers are refused.
-Keep it short: check's size reserve is sized for gh-aw's line, and a draft
-classifier review whose 8,192 bytes cannot hold the expanded footer fails at
-submission.
+With a configured footer, `check` refuses oversized native GitHub bodies and secondary drafts
+using the trusted run's URL and the additions apply makes for that request.
+It reserves space for publication values not yet known, such as the apply
+job's check run ID. It counts footer links and mentions toward the comment
+limits, reserving room for body mentions that apply may keep for the target's
+author. It includes the advisory wrapper in the advisory byte limit.
+For a review published as a comment, `review verdict` also sizes the comment
+after folding inline findings into it. When a real review is attempted,
+submission checks its actual payloads and the publisher checks any fallback
+comment. A draft classifier task is refused before
+inference if a lower bound on the result (including required JSON escapes)
+exceeds the budget left after the trailer. The verdict still checks the
+agent's result against its budget, and submit keeps the final cap.
 
 ### Caller-bound publisher roles
 
