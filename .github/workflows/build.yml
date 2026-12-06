@@ -53,8 +53,9 @@ jobs:
       # The scripted agent too: a run with `agent: fake` needs it; and
       # secure-host, the image's. The world-write policy object goes with
       # them, its checksum in the manifest. The standalone safe-outputs
-      # CLI is for callers outside an agent run (#2398): staged with its
-      # own checksum for the release's manifest, but not one of the
+      # CLI is for callers outside an agent run (#2398), and pinned-agents
+      # for workstations installing the agents a run pins: each staged with
+      # its own checksum for the release's manifest, but not one of the
       # bootstrap's runtime set, which pin.yml's prebuilt artifact and
       # binary.sh's fallback build hold to the names above.
       - name: Stage the binaries and their checksums
@@ -66,8 +67,10 @@ jobs:
             cp "../target/$TARGET/release/$name" "$name-$TARGET"
             sha256sum "$name-$TARGET" > "$name-$TARGET.sha256"
           done
-          cp "../target/$TARGET/release/safe-outputs" "safe-outputs-$TARGET"
-          sha256sum "safe-outputs-$TARGET" > "safe-outputs-$TARGET.sha256"
+          for name in safe-outputs pinned-agents; do
+            cp "../target/$TARGET/release/$name" "$name-$TARGET"
+            sha256sum "$name-$TARGET" > "$name-$TARGET.sha256"
+          done
       # The manifest binds the source digest to the binary checksums.
       - name: The manifest of this build
         shell: bash

@@ -61,6 +61,12 @@ to `run --runner-home` with a clean environment and caller overrides from
 | Caller-installed OpenCode or Claude on a standalone host | Install in a trusted step before hardening and before credentials arrive, never from the target checkout. Leave `setup.agents` and `setup.npm` unset or empty in the standalone configuration. Put the executable on the effective `PATH` (`/usr/local/bin:/usr/bin:/bin` by default, overridden by `host.env.PATH`). Protect the search directories, executable, symlink targets and dependencies from changes by the runner user. |
 | External runner image | Install the agent and its dependencies in the image, including an `env` that supports `-C` (such as GNU `env`). For Claude, a trusted build step must produce `/etc/claude-code/managed-settings.json` from the same run configuration. See the [`managed_settings` Rust function](../crates/agentic-job/src/run/agent.rs#L1555-L1565); it takes the agent kind and inference endpoint, not a TOML file. `run` checks the exact bytes; keep the file unwritable by the runner. For Vibe, provide the virtual environment at `/opt/agentic-job/vibe`, the same path managed setup uses. |
 
+To install on a workstation exactly what the pinned default installs,
+take `pinned-agents-x86_64-unknown-linux-musl` from a release (its SHA-256
+is under `pinned-agents` in `release.json`) and run
+`pinned-agents install DIR SPEC` with a spec the workflow pins; the
+program is linked under `DIR/bin`.
+
 Leaving `npm` empty in the composed workflow is not the same as leaving
 `setup.npm` empty on a standalone host. The workflow can still select a
 pinned package that replaces or shadows the caller's executable. See

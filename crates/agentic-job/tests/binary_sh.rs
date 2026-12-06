@@ -23,9 +23,9 @@ use tempfile::TempDir;
 const REPOSITORY: &str = "example-org/tool";
 const TARGET: &str = "x86_64-unknown-linux-musl";
 const NAMES: [&str; 3] = ["agentic-job", "fake-agent", "secure-host"];
-/// The standalone CLI the release publishes beside the bootstrap's set,
+/// The standalone CLIs the release publishes beside the bootstrap's set,
 /// which `get` never requires, fetches or builds.
-const STANDALONE: &str = "safe-outputs";
+const STANDALONE: [&str; 2] = ["safe-outputs", "pinned-agents"];
 const OBJECT: &str = "world_write.bpf.o";
 const OBJECT_RECIPE: &str = "crates/secure-host/bpf/build.sh";
 const BYTES: &str = "binary";
@@ -529,7 +529,7 @@ fn checksums() -> Value {
     NAMES
         .iter()
         .chain([&OBJECT])
-        .chain([&STANDALONE])
+        .chain(&STANDALONE)
         .map(|name| ((*name).to_owned(), Value::from(sha256(BYTES))))
         .collect()
 }
@@ -869,7 +869,7 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
             // The standalone CLI belongs to the versioned release, never
             // to the verified artifact, so an artifact that holds it is
             // refused as a seventh file before verification.
-            write(&payload.join(format!("{STANDALONE}-{TARGET}")), BYTES);
+            write(&payload.join(format!("{}-{TARGET}", STANDALONE[0])), BYTES);
         }
         if bad == Some("extra") {
             write(&payload.join("unexpected"), "extra");
@@ -1097,7 +1097,9 @@ fn prebuilt_artifacts_verify_the_publishers_inventory() {
             .map(|name| ((*name).to_owned(), Value::from(sha256(BYTES))))
             .collect();
         if standalone_checksum {
-            sums.insert(STANDALONE.to_owned(), Value::from(sha256(BYTES)));
+            for name in STANDALONE {
+                sums.insert(name.to_owned(), Value::from(sha256(BYTES)));
+            }
         }
         let release = json!({
             "repository": REPOSITORY, "release": format!("build-{source}"),
@@ -1437,11 +1439,10 @@ fn manifest_binds_the_source_digest_to_the_checksums_of_the_build() {
         write(&dist.path().join(format!("{name}-{TARGET}")), name);
     }
     write(&dist.path().join(OBJECT), OBJECT);
-    // The standalone CLI, which pin checksums with the bootstrap's set.
-    write(
-        &dist.path().join(format!("{STANDALONE}-{TARGET}")),
-        STANDALONE,
-    );
+    // The standalone CLIs, which pin checksums with the bootstrap's set.
+    for name in STANDALONE {
+        write(&dist.path().join(format!("{name}-{TARGET}")), name);
+    }
     let dist_path = s(dist.path());
     let pinned = run(
         root,
@@ -1463,7 +1464,7 @@ fn manifest_binds_the_source_digest_to_the_checksums_of_the_build() {
     let sha256s: Map<String, Value> = NAMES
         .iter()
         .chain([&OBJECT])
-        .chain([&STANDALONE])
+        .chain(&STANDALONE)
         .map(|name| ((*name).to_owned(), Value::from(sha256(name))))
         .collect();
     assert_eq!(

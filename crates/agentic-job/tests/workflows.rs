@@ -8919,16 +8919,15 @@ fn the_image_holds_and_installs_the_secure_host_binary() {
     ));
     assert!(build.contains("cp \"../target/$TARGET/release/$name\" \"$name-$TARGET\""));
     assert!(build.contains("sha256sum \"$name-$TARGET\" > \"$name-$TARGET.sha256\""));
-    // The standalone CLI is staged with its own checksum, outside the
-    // bootstrap's loop, and the manifest pins it.
-    assert!(
-        build.contains("cp \"../target/$TARGET/release/safe-outputs\" \"safe-outputs-$TARGET\"")
-    );
-    assert!(build.contains("sha256sum \"safe-outputs-$TARGET\" > \"safe-outputs-$TARGET.sha256\""));
+    // The standalone CLIs are staged with their own checksums, outside
+    // the bootstrap's loop, and the manifest pins them.
+    assert!(build.contains("for name in safe-outputs pinned-agents; do"));
     let binary = workflow("secure-host/binary.sh");
     assert!(binary.contains("NAMES=(agentic-job fake-agent secure-host)\n"));
     assert!(!binary.contains("NAMES=(agentic-job fake-agent secure-host safe-outputs)"));
-    assert!(binary.contains("STANDALONE=(safe-outputs)"));
+    assert!(binary.contains("STANDALONE=(safe-outputs pinned-agents)"));
+    let release = workflow("release.yml");
+    assert!(release.contains("\"pinned-agents-$TARGET\" \"pinned-agents-$TARGET.sha256\""));
     // pin checksums the standalone with the bootstrap's set, while the
     // fallback build and `get` install and require only the set.
     assert!(binary.contains("for name in \"${NAMES[@]}\" \"$OBJECT\" \"${STANDALONE[@]}\"; do"));

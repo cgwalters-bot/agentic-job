@@ -57,14 +57,15 @@ BUILT_FROM=(Cargo.lock Cargo.toml crates skills workflow/review.md secure-host/b
 # is what the image holds: the host's side, with no agent code.
 NAMES=(agentic-job fake-agent secure-host)
 
-# The standalone safe-outputs CLI is for a caller outside an agent run
-# (#2398): a check and apply job of its own. It is staged with the
-# others and its checksum joins the release manifest, but it is not one
-# of the bootstrap's runtime set: `get` neither requires, fetches nor
-# builds it, and pin.yml's prebuilt artifact holds none of it, so the
+# The standalone CLIs: safe-outputs for a caller outside an agent run
+# (#2398), a check and apply job of its own, and pinned-agents for a
+# workstation that wants the agents a run installs. Each is staged with
+# the others and its checksum joins the release manifest, but neither is
+# one of the bootstrap's runtime set: `get` neither requires, fetches nor
+# builds them, and pin.yml's prebuilt artifact holds none of them, so the
 # inventory an opted-in reader verifies is the same six names in either
 # generation's hands.
-STANDALONE=(safe-outputs)
+STANDALONE=(safe-outputs pinned-agents)
 
 # One static binary, so that it runs on whatever the job's runner is.
 TARGET=x86_64-unknown-linux-musl
@@ -420,7 +421,7 @@ get() {
 }
 
 # release.json for the files of DIST, as a build of this source left
-# them: the bootstrap's set, and the standalone CLI's checksum with it.
+# them: the bootstrap's set, and the standalone CLIs' checksums with it.
 pin() {
   local dist=$1 release=$2 repository=${3:-$REPOSITORY} sums='{}' name file sum source
   [ -n "$dist" ] && [ -n "$release" ] || fail "pin: --dist DIR and --release TAG are required"

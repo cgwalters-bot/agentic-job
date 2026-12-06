@@ -147,7 +147,7 @@ jobs:
           name: agentic-job
       - name: The checksums match and the executables run
         run: |
-          sha256sum --check "agentic-job-$TARGET.sha256" "fake-agent-$TARGET.sha256" "secure-host-$TARGET.sha256" "safe-outputs-$TARGET.sha256"
+          sha256sum --check "agentic-job-$TARGET.sha256" "fake-agent-$TARGET.sha256" "secure-host-$TARGET.sha256" "safe-outputs-$TARGET.sha256" "pinned-agents-$TARGET.sha256"
           chmod +x "agentic-job-$TARGET" "secure-host-$TARGET" "safe-outputs-$TARGET"
           test "$("./agentic-job-$TARGET" --version)" = "agentic-job ${TAG#v}"
           test "$("./secure-host-$TARGET" --version)" = "secure-host ${TAG#v}"
@@ -205,7 +205,8 @@ jobs:
             "agentic-job-$TARGET" "agentic-job-$TARGET.sha256" \
             "fake-agent-$TARGET" "fake-agent-$TARGET.sha256" \
             "secure-host-$TARGET" "secure-host-$TARGET.sha256" \
-            "safe-outputs-$TARGET" "safe-outputs-$TARGET.sha256" release.json provenance.jsonl world_write.bpf.o
+            "safe-outputs-$TARGET" "safe-outputs-$TARGET.sha256" \
+            "pinned-agents-$TARGET" "pinned-agents-$TARGET.sha256" release.json provenance.jsonl world_write.bpf.o
           # Immutability locks assets at publication, not while still a draft.
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
 
