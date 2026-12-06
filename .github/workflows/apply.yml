@@ -384,7 +384,10 @@ jobs:
       # too where the caller's bounds set `in-repo-pull-requests` and their
       # `own-branch-repos` accept it, from the run's own `dispatch/` branch
       # (the branch prefix is passed for that) and never the default or a
-      # protected branch, so that later runs can stack on it.
+      # protected branch, so that later runs can stack on it. With `.github`
+      # exempted, only where that repository accepts it as well and for a
+      # patch whose paths in check's report are all outside `.github`, as
+      # the trial below holds the patch to those paths.
       #
       # A push goes to the same fork, and only to the branch of a pull
       # request apply opened from it, where the pull request is from that
@@ -410,7 +413,7 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
           "$RUNNER_TEMP/apply-binary/agentic-job" push target --config "$GH_AW_TMP/config.json" --outputs "$GH_AW_TMP/agent_output.json" \
-            --policy "$GH_AW_TMP/policy.json" \
+            --policy "$GH_AW_TMP/policy.json" --report "$REPORT" \
             --output-repo "$OUTPUT_REPO" --repo "$REPO" --calling-repo "$GITHUB_REPOSITORY" --base "$BASE" \
             --server "$GITHUB_SERVER_URL" --replacement "$REPLACEMENT" --branch-prefix "$BRANCH_PREFIX" >> "$GITHUB_OUTPUT"
       # The target's base branch as this job fetched it, not as anything
@@ -451,7 +454,9 @@ jobs:
       # applies exactly, the patch must change the files `check` saw it
       # name and no others, before the handlers apply and push it. A
       # report that cannot be read stops the job: only one that says
-      # there is no patch skips this.
+      # there is no patch skips this. `push target` above routes a new pull
+      # request with `.github` exempted by those same names, so every kind
+      # of patch has to be held to them here.
       # Materialize both lists so pipefail catches extraction failures;
       # process substitutions would hide them. check rejects control
       # characters in paths, and quotePath=false keeps UTF-8 names literal.

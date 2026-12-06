@@ -250,7 +250,9 @@ pub struct GithubOutputs {
     pub own_branch_repos: Vec<String>,
     /// Open a new pull request from a run's `dispatch/` branch of the
     /// output repository itself, not from the fork, where
-    /// [`Self::own_branch_repos`] accepts that repository.
+    /// [`Self::own_branch_repos`] accepts that repository and, with `.github`
+    /// exempted, the patch does not touch it and that repository accepts it
+    /// ([`crate::apply::push::IN_REPO_PULL_REQUESTS`]).
     #[serde(default, rename = "in-repo-pull-requests")]
     pub in_repo_pull_requests: bool,
     /// Experimental stack ceiling; zero disables stacks. No workflow publishes

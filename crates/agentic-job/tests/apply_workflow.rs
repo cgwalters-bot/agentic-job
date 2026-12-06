@@ -1189,6 +1189,13 @@ fn fork_routing_is_decided_before_fetching_the_patch_base() {
             .unwrap()
             .contains("--policy \"$GH_AW_TMP/policy.json\"")
     );
+    // Without check's report, a patch with `.github` exempted always forks.
+    assert!(
+        fork_step["run"]
+            .as_str()
+            .unwrap()
+            .contains("--report \"$REPORT\"")
+    );
     let policy = definition("policy.yml");
     assert_eq!(
         policy["on"]["workflow_call"]["outputs"]["push-item"]["value"].as_str(),
@@ -1301,6 +1308,15 @@ fn patch_guard_requires_checked_paths_and_related_base() {
         ("CRLF", "file.txt", vec!["file.txt"], false, 0),
         ("Unicode", "café.txt", vec!["café.txt"], false, 0),
         ("unchecked path", "file.txt", vec!["other.txt"], false, 1),
+        // A report that would have sent a `.github` patch to the repository
+        // itself (`push target --report`) stops it here.
+        (
+            "unchecked .github path",
+            ".github/workflows/ci.yml",
+            vec!["src/lib.rs"],
+            false,
+            1,
+        ),
         ("empty paths", "file.txt", vec![], false, 4),
         ("unrelated base", "file.txt", vec!["file.txt"], true, 1),
     ] {
@@ -1312,6 +1328,7 @@ fn patch_guard_requires_checked_paths_and_related_base() {
         git(root, &["init", "-q", repo.to_str().unwrap()]);
         identity(&repo);
         let cr = if case == "CRLF" { "\r" } else { "" };
+        fs::create_dir_all(repo.join(filename).parent().unwrap()).unwrap();
         fs::write(repo.join(filename), format!("before{cr}\n")).unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-qm", "base"]);

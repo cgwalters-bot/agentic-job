@@ -41,9 +41,15 @@
 //! the fork, where the caller's bounds set `in-repo-pull-requests` and their
 //! `own-branch-repos` accept that repository, so that a later run can stack
 //! on it: only a run's own [`IN_REPO_BRANCH_PREFIX`] branch, never the
-//! default branch or a protected one, and never with `.github` exempted:
-//! unlike a fix's branch, which a person opened, no pull request there asks
-//! for the agent's workflow files yet.
+//! default branch or a protected one, and never with a patch that touches
+//! `.github` while it is exempted: unlike a fix's branch, which a person
+//! opened, no pull request there asks for the agent's workflow files yet.
+//! That patch goes to the fork instead, so the choice is made per patch,
+//! from the paths check reported, which apply then holds the applied
+//! patch to before anything is pushed. Any other patch goes there too
+//! unless the output repository accepts it ([`IN_REPO_PULL_REQUESTS`]); a
+//! pull request that goes to the fork is never stopped by the output
+//! repository's branch rules.
 
 use std::path::{Path, PathBuf};
 
@@ -73,6 +79,14 @@ pub const OWNER_BRANCHES: &str = ".github/agentic-job/accept-owner-branches";
 /// that push with the repository's secrets, which accepting branches does
 /// not accept, and caller bounds cannot accept for it.
 pub const WORKFLOW_PUSHES: &str = ".github/agentic-job/accept-workflow-pushes";
+
+/// The same for a new pull request's branch pushed to the output
+/// repository itself (`in-repo-pull-requests`) with `.github` exempted, for
+/// a patch outside it: the repository's `push` and same-repository
+/// `pull_request` workflows run that patch's code with their secrets
+/// before review, which bounds that set both never accepted, as the
+/// exemption kept such a pull request on the fork.
+pub const IN_REPO_PULL_REQUESTS: &str = ".github/agentic-job/accept-in-repo-pull-requests";
 
 /// Where a new pull request's branch pushed to the output repository
 /// itself (`in-repo-pull-requests`) starts: the dispatch workflow's
@@ -341,6 +355,10 @@ pub struct TargetArgs {
     /// The policy's `branch-prefix`, which the handler puts before a new pull request's branch
     #[cfg_attr(feature = "clap", arg(long, default_value = ""))]
     pub branch_prefix: String,
+    /// check's report.json, whose patch paths decide whether a new pull request with `.github`
+    /// exempted may still go to the output repository itself; absent, it goes to the fork
+    #[cfg_attr(feature = "clap", arg(long, value_name = "FILE"))]
+    pub report: Option<PathBuf>,
 }
 
 /// What `push target` decides: the repository the handlers push to, if
@@ -484,11 +502,15 @@ pub fn target(
     }
     // A new pull request from a branch of the output repository, where the
     // caller opted in and its own bounds accept that repository's CI
-    // running the agent's commit; with `.github` exempted, from the fork.
+    // running the agent's commit; with `.github` exempted, only for a patch
+    // outside it where that repository accepts it, and otherwise from the
+    // fork as before.
     if !push
         && in_repo_pull_requests(&config)?
         && caller_accepts(&config, output)?
-        && !exempts_github(&config[CREATE_PULL_REQUEST])
+        && (!exempts_github(&config[CREATE_PULL_REQUEST])
+            || (!touches_github(read, args)?
+                && names_itself(github, output, IN_REPO_PULL_REQUESTS)?))
     {
         in_repo_branches(github, args, items, &me)?;
         return Ok(Target {
@@ -498,7 +520,8 @@ pub fn target(
     }
     ensure!(
         stack.is_none(),
-        "stack base is in the target repository but in-repository publication is not allowed"
+        "stack base is in the target repository but in-repository publication is not allowed, \
+         or with .github exempted the patch touches it or {output} lacks {IN_REPO_PULL_REQUESTS}"
     );
     let name = fork(None)?;
     ensure!(is_repo(&name), "the forge named the fork {name:?}");
@@ -526,6 +549,30 @@ fn in_repo_pull_requests(config: &Value) -> Result<bool> {
         .transpose()
         .context("invalid in-repo-pull-requests configuration")?
         .unwrap_or(false))
+}
+
+/// Whether the run's patch may touch `.github`: true unless ARGS name
+/// check's report and every path it lists for the patch is outside it.
+/// apply.yml's trial refuses a patch that changes other paths than those.
+fn touches_github(read: &dyn Fn(&Path, u64) -> Result<Vec<u8>>, args: &TargetArgs) -> Result<bool> {
+    let Some(report) = &args.report else {
+        return Ok(true);
+    };
+    let patch = &read_json(read, report)?["patch"];
+    // A replacement series, which only a push carries, is not judged here.
+    let Some(files) = patch["files"]
+        .as_array()
+        .filter(|files| !files.is_empty() && patch["commit_files"].is_null())
+    else {
+        return Ok(true);
+    };
+    Ok(files.iter().any(|file| {
+        file.as_str().is_none_or(|file| {
+            file.split('/')
+                .next()
+                .is_some_and(|top| top.eq_ignore_ascii_case(".github"))
+        })
+    }))
 }
 
 /// Holds each new pull request's branch pushed to the output repository
@@ -769,6 +816,8 @@ mod tests {
     const IN_REPO_BRANCH: &str = "GET /repos/o/r/branches/dispatch/implement/agent-run-7";
     const IN_REPO_RULES: &str = "GET /repos/o/r/rules/branches/dispatch/implement/agent-run-7";
     const CLASSIC_RULES: &str = "POST /graphql";
+    const IN_REPO_ACCEPTS: &str =
+        "GET /repos/o/r/contents/.github/agentic-job/accept-in-repo-pull-requests";
 
     fn sha(c: char) -> String {
         c.to_string().repeat(40)
@@ -840,6 +889,8 @@ mod tests {
         replacement: bool,
         branch: &'static str,
         branch_prefix: &'static str,
+        /// check's report.json, if apply passes it.
+        report: Option<Value>,
     }
 
     impl Case {
@@ -853,6 +904,7 @@ mod tests {
                 replacement: false,
                 branch: "agent-run-7",
                 branch_prefix: "",
+                report: None,
             }
         }
 
@@ -901,6 +953,15 @@ mod tests {
             );
         }
 
+        /// [`Self::in_repo`] with `.github` exempted, `o/r` accepting that,
+        /// and check's report listing FILES for the patch.
+        fn in_repo_exempt(&mut self, files: &[&str]) {
+            self.in_repo();
+            self.config[CREATE_PULL_REQUEST]["unprotected_dot_folders"] = json!([".github"]);
+            self.set(IN_REPO_ACCEPTS, 200, naming(&["o/r"]));
+            self.report = Some(json!({"patch": {"files": files}}));
+        }
+
         fn same_network_fork(&mut self) {
             self.new_pull_request();
             self.edit("GET /repos/o/r", "fork", json!(true));
@@ -938,6 +999,11 @@ mod tests {
             )
             .unwrap();
             std::fs::write(root.path().join("config.json"), self.config.to_string()).unwrap();
+            let report = self.report.map(|report| {
+                let path = root.path().join("report.json");
+                std::fs::write(&path, report.to_string()).unwrap();
+                path
+            });
             let args = TargetArgs {
                 config: root.path().join("config.json"),
                 outputs: root.path().join("agent_output.json"),
@@ -948,6 +1014,7 @@ mod tests {
                 server: format!("file://{}", root.path().display()),
                 replacement: self.replacement,
                 branch_prefix: self.branch_prefix.into(),
+                report,
             };
             let (github, requests) = forge(self.routes);
             let target = target(&github, &args, stack, &read);
@@ -992,6 +1059,29 @@ mod tests {
                 assert_eq!(asked, ["GET /user"]);
             }
             assert!(!asked.iter().any(|path| path == FORK));
+        }
+    }
+
+    #[test]
+    fn stack_in_the_target_with_github_exempted() {
+        let stack = StackBase {
+            repo: "o/r".into(),
+            commit: sha('a'),
+        };
+        for (file, stacked) in [("src/lib.rs", true), (".github/workflows/ci.yml", false)] {
+            let mut case = Case::new();
+            case.in_repo_exempt(&[file]);
+            let (result, _) = case.run_stacked(Some(&stack));
+            if stacked {
+                assert_eq!(result.unwrap(), pushed_to("o/r", None));
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("with .github exempted the patch touches it")
+                );
+            }
         }
     }
 
@@ -1104,10 +1194,61 @@ mod tests {
             ),
             // A workflow file the agent wrote would run on its own branch.
             (
-                ".github exempted",
+                ".github exempted, without check's report",
                 |c| {
-                    c.in_repo();
-                    c.config[CREATE_PULL_REQUEST]["unprotected_dot_folders"] = json!([".github"]);
+                    c.in_repo_exempt(&["src/lib.rs"]);
+                    c.report = None;
+                },
+                Ok("bot/r"),
+            ),
+            (
+                ".github exempted, a patch outside it",
+                |c| c.in_repo_exempt(&["src/lib.rs", "docs/.github/x"]),
+                Ok("o/r"),
+            ),
+            // Bounds that set both kept every new pull request on the fork.
+            (
+                ".github exempted, without o/r's acceptance, under a ruleset",
+                |c| {
+                    c.in_repo_exempt(&["src/lib.rs"]);
+                    c.routes.remove(IN_REPO_ACCEPTS);
+                    c.set(
+                        IN_REPO_RULES,
+                        200,
+                        json!([{"type": "required_status_checks"}]),
+                    );
+                },
+                Ok("bot/r"),
+            ),
+            (
+                ".github exempted, an acceptance naming another repository",
+                |c| {
+                    c.in_repo_exempt(&["src/lib.rs"]);
+                    c.set(IN_REPO_ACCEPTS, 200, naming(&["bot/r"]));
+                },
+                Ok("bot/r"),
+            ),
+            (
+                ".github exempted, a patch touching it",
+                |c| c.in_repo_exempt(&["src/lib.rs", ".github/workflows/ci.yml"]),
+                Ok("bot/r"),
+            ),
+            (
+                ".github exempted, a patch touching it in another case",
+                |c| c.in_repo_exempt(&[".GitHub/workflows/ci.yml"]),
+                Ok("bot/r"),
+            ),
+            (
+                ".github exempted, a report naming no paths",
+                |c| c.in_repo_exempt(&[]),
+                Ok("bot/r"),
+            ),
+            (
+                ".github exempted, a replacement series",
+                |c| {
+                    c.in_repo_exempt(&["src/lib.rs"]);
+                    c.report.as_mut().unwrap()["patch"]["commit_files"] =
+                        json!([[".github/workflows/ci.yml"]]);
                 },
                 Ok("bot/r"),
             ),
@@ -1238,6 +1379,11 @@ mod tests {
                     assert_eq!(
                         asked.iter().any(|a| a == ACTIONS),
                         forked,
+                        "{what}: {asked:?}"
+                    );
+                    // Nor are o/r's branch rules read to stop a fork's.
+                    assert!(
+                        !forked || !asked.iter().any(|a| a == IN_REPO_RULES),
                         "{what}: {asked:?}"
                     );
                 }

@@ -257,6 +257,35 @@ Such a workflow runs with the head repository's secrets before review, so check
 first that no organization secret it can read also reaches the calling
 repository. See [apply safeguards](workflow.md#what-the-apply-job-does-before-it-writes).
 
+To open new pull requests from branches of the repository itself, so later
+runs can stack on them, name the repository in `own-branch-repos` and opt in:
+
+```toml
+[github.outputs]
+own-branch-repos = ["example-org/example"]
+in-repo-pull-requests = true
+```
+
+The applying account needs write access there. The
+caller's `branch-prefix` must start with `dispatch/`, as the dispatch workflow's
+does, so the branches are `dispatch/.../agent-run-N`. No ruleset may match them,
+and since apply cannot match classic protection patterns against a branch that
+does not exist yet, the repository must have no classic protection rules at all.
+A request that fails these checks stops before anything is pushed.
+
+Where the bounds exempt `.github`, a new pull request still goes to the fork
+unless the repository's default branch has
+`.github/agentic-job/accept-in-repo-pull-requests` naming it (`owner/repo`) on a
+line of its own. Its `push` and same-repository `pull_request` workflows then
+run the agent's code with their secrets before review, as they do for any
+in-repo pull request; bounds that exempt `.github` used to keep it on the fork,
+so the repository has to accept this itself. Add the file only where those
+workflows keep such code away from secrets, write permissions and OIDC. Even
+then a patch that touches `.github`, or a replacement series, goes to the fork,
+and a stacked pull request with such a patch on a base in the repository is
+refused. An account that owns the repository is refused for any new pull request
+with `.github` exempted.
+
 #### Replacing the complete series
 
 To rewrite GitHub PR history, opt in with `replacement_max_commits` under the
