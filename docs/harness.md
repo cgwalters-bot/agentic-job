@@ -199,7 +199,8 @@ if a limit or provider failure stopped the run.
 
 ### Reading a session in the summary
 
-The run summary includes a redacted session preview by default. Set
+The run summary includes a redacted session preview by default, with the
+agent's replies shown and each prompt, reasoning block and tool call folded. Set
 `render-session = false` in `[agent]` to disable both the preview and the
 rendered `session.md` in the `agent-run` artifact. Otherwise, open `session.md`
 for the full rendering (tool output is bounded). Also check the agent's own

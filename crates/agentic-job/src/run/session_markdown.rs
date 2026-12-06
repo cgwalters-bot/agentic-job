@@ -187,6 +187,13 @@ fn escape(text: &str, redactor: &Shared) -> String {
     out
 }
 
+/// Prompts and reasoning, folded so the agent's replies and tool calls are
+/// what a reader scrolls through: a run's brief alone is often hundreds of
+/// lines. LABEL is a fixed word; MARKDOWN is already escaped.
+fn collapsed(label: &str, markdown: &str) -> String {
+    format!("\n<details><summary>{label}</summary>\n\n{markdown}\n\n</details>\n")
+}
+
 fn prefix(text: &str, max: usize) -> &str {
     let mut end = text.len().min(max);
     while !text.is_char_boundary(end) {
@@ -299,11 +306,8 @@ pub(super) fn render(records: &[Record], redactor: &Shared) -> Session {
     let mut usages: Vec<(usize, Usage)> = Vec::new();
     let flush = |prose: &mut Option<(&str, String, Option<usize>)>, raw: &mut Vec<Raw>| {
         if let Some((kind, text, parent)) = prose.take() {
-            let markdown = if kind == "Reasoning" {
-                format!(
-                    "\n<details><summary>Reasoning</summary>\n\n{}\n\n</details>\n",
-                    escape(&text, redactor)
-                )
+            let markdown = if matches!(kind, "Reasoning" | "User") {
+                collapsed(kind, &escape(&text, redactor))
             } else {
                 // A subagent's prose is inside its call's block, not a turn
                 // of the agent's own that the preview must keep.
@@ -324,10 +328,7 @@ pub(super) fn render(records: &[Record], redactor: &Shared) -> Session {
             push(
                 &mut raw,
                 false,
-                format!(
-                    "\n### User\n\n{}\n",
-                    escape(&texts(&msg["params"]["prompt"]), redactor)
-                ),
+                collapsed("User", &escape(&texts(&msg["params"]["prompt"]), redactor)),
                 None,
             );
             continue;
@@ -524,7 +525,9 @@ mod tests {
 
     #[test]
     fn prose_tools_reasoning_and_hostile_markup() {
+        let prompt = json!({"ts": 0.0, "dir": "send", "msg": {"method": "session/prompt", "params": {"prompt": [{"type": "text", "text": "brief </details> # heading"}]}}});
         let records = vec![
+            serde_json::from_value(prompt).unwrap(),
             record(
                 0.0,
                 json!({"sessionUpdate":"agent_message_chunk","content":{"text":"hello "}}),
@@ -551,12 +554,16 @@ mod tests {
             &Shared::new(crate::redact::Redactor::new::<&str>([]).unwrap()),
         );
         assert!(s.full.contains("hello world"));
+        // The prompt is folded, its markup still escaped.
+        assert!(s.full.contains(
+            "<details><summary>User</summary>\n\nbrief &#60;&#47;details&#62; &#35; heading\n"
+        ));
         assert!(s.full.contains("Reasoning</summary>"));
         assert!(s.full.contains("3.0s, failed, exit 7"));
         assert!(!s.full.contains("<script>"));
         assert!(!s.full.contains("![x]"));
         assert!(!s.full.contains("```"));
-        assert_eq!(s.full.matches("</details>").count(), 2);
+        assert_eq!(s.full.matches("</details>").count(), 3);
         assert_eq!(s.preview(s.full.len()), s.full);
     }
 
@@ -1180,11 +1187,18 @@ mod tests {
             let calls: u64 = c.tools.iter().map(|(_, calls, _)| calls).sum();
             assert_eq!(
                 session.full.matches("\n<details><summary>").count() as u64
-                    - session.full.matches("<summary>Reasoning</summary>").count() as u64,
+                    - session.full.matches("<summary>Reasoning</summary>").count() as u64
+                    - session.full.matches("<summary>User</summary>").count() as u64,
                 calls,
                 "{dir}"
             );
-            assert!(session.full.contains("\n### User\n"), "{dir}");
+            assert!(
+                session
+                    .full
+                    .contains("\n<details><summary>User</summary>\n"),
+                "{dir}"
+            );
+            assert!(!session.full.contains("### User"), "{dir}");
             // The timeout cancelled its run before the agent said anything.
             assert_eq!(
                 session
