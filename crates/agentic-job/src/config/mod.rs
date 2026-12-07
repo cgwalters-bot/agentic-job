@@ -396,6 +396,8 @@ pub struct Commit {
     /// where the checkout's Justfile has it, else `cargo fmt --all`, run
     /// as the sandbox user ([`crate::run::handback`]). Off by default.
     pub format: bool,
+    /// Refuse new build cache directories in working-tree handbacks. Off by default.
+    pub refuse_build_caches: bool,
 }
 
 /// A remote MCP server, `[mcp.NAME]`: `run` serves it to the agent on

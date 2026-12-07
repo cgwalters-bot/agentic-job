@@ -168,6 +168,8 @@ All three files are TOML.
 
 The runner's `[commit] drop-trailers` applies only to the
 [message of a push patch](safe-outputs.md#what-the-agent-does).
+The opt-in `[commit] refuse-build-caches` setting applies only to
+[working-tree handbacks](safe-outputs.md#what-the-agent-does).
 
 The bounds file has these top-level keys: `hosts`, `allow_http`, `repos`,
 `item_sources`, `bases`, `private`, `max_outputs`, `max_patch_bytes`, `max_patch_files`,

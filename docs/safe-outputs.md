@@ -57,6 +57,13 @@ For a fixed comment target:
 
 Over 1 MiB or 1,000 nonblank request lines refuses the whole hand-back, patch
 included. `[commit] format = true` opts into Rust formatting without adding paths.
+Set `[commit] refuse-build-caches = true` to refuse working-tree handbacks
+that add files under a subdirectory containing `CACHEDIR.TAG` or a Cargo `target/`
+directory next to `Cargo.toml`, unless the base already tracks files there.
+`handback check` names the refused paths so you can ignore the cache directory
+and unstage any staged files from it. This setting is off by default and does
+not inspect prebuilt patch artifacts or explicit replacement series.
+
 `[commit] drop-trailers`, empty by default, names a few trailer keys such as
 `Generated-by`. Matching trailers and their folded lines are dropped from the
 last paragraph of a push's own `message` if Git confirms it is a trailer block.

@@ -434,17 +434,20 @@ fn validate(home: &Path, run: &RunFile) -> Result<Report> {
         let copy = Checkout { secondary, ..copy };
         let (results, outputs) = (scratch.path().join("run"), scratch.path().join("outputs"));
         std::fs::create_dir(&results)?;
-        let change = capture::collect(&capture::Request {
-            runner: &Unconfined,
-            home,
-            checkout: &copy,
-            policy,
-            commit: &run.commit,
-            run_id: &run.run_id,
-            harness: None,
-            run_dir: &results,
-            safe_outputs: &outputs,
-        })?;
+        let change = capture::collect_snapshot(
+            &capture::Request {
+                runner: &Unconfined,
+                home,
+                checkout: &copy,
+                policy,
+                commit: &run.commit,
+                run_id: &run.run_id,
+                harness: None,
+                run_dir: &results,
+                safe_outputs: &outputs,
+            },
+            &checkout,
+        )?;
         if let Some(why) = change.requests_dropped {
             report.problems.push(Problem {
                 at: home.join(AGENT_OUTPUTS).display().to_string(),
@@ -1453,6 +1456,83 @@ mod tests {
             "noop": {"max": 1},
             "missing_data": {"max": 1},
         })
+    }
+
+    #[test]
+    fn build_cache_paths_are_refused_only_when_enabled() {
+        for (fixture, base, added, refused) in [
+            (
+                "ignored tag with a staged descendant",
+                &[(".gitignore", "CACHEDIR.TAG\n")][..],
+                &[
+                    ("cache/CACHEDIR.TAG", "tag\n"),
+                    ("cache/sub/output", "built\n"),
+                ][..],
+                Some("cache/sub/output"),
+            ),
+            (
+                "Cargo target with no tag",
+                &[("lint/Cargo.toml", "[workspace]\n")][..],
+                &[("lint/target/debug/info", "built\n")][..],
+                Some("lint/target/debug/info"),
+            ),
+            (
+                "Cargo target already tracked at the base",
+                &[
+                    ("Cargo.toml", "[workspace]\n"),
+                    ("target/fixture", "fixture\n"),
+                ][..],
+                &[("target/fixture2", "fixture\n")][..],
+                None,
+            ),
+            (
+                "same-named directory without an adjacent manifest",
+                &[("Cargo.toml", "[workspace]\n")][..],
+                &[("tests/target/fixture", "fixture\n")][..],
+                None,
+            ),
+        ] {
+            let (dir, mut run) = home(pull_requests());
+            let write = |files: &[(&str, &str)]| {
+                for &(name, text) in files {
+                    let path = run.checkout.join(name);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, text).unwrap();
+                }
+            };
+            write(base);
+            sh(
+                &run.checkout,
+                "git add --all && git -c user.name=t -c user.email=t@example.invalid commit -qm Fixture",
+            );
+            run.base = sh(&run.checkout, "git rev-parse HEAD").trim().to_owned();
+            write(added);
+            sh(&run.checkout, "git add --all");
+            std::fs::write(dir.path().join(AGENT_OUTCOME), r#"{"summary":"Done."}"#).unwrap();
+            assert!(
+                validate(dir.path(), &run).unwrap().problems.is_empty(),
+                "{fixture}"
+            );
+
+            run.commit.refuse_build_caches = true;
+            let report = validate(dir.path(), &run).unwrap();
+            if let Some(path) = refused {
+                assert_eq!(report.problems.len(), 1, "{fixture}: {:?}", report.problems);
+                let what = &report.problems[0].what;
+                assert!(
+                    what.contains("build cache paths refused")
+                        && what.contains(path)
+                        && what.contains(".gitignore"),
+                    "{fixture}: {what}"
+                );
+            } else {
+                assert!(
+                    report.problems.is_empty(),
+                    "{fixture}: {:?}",
+                    report.problems
+                );
+            }
+        }
     }
 
     /// What `check` refuses of what `run` hands back of the agent's work

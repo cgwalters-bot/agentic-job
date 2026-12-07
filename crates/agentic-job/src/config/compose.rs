@@ -369,6 +369,7 @@ fn compose(args: &Args) -> Result<String> {
         }
         if let Some(commit) = table.get_mut("commit").and_then(Value::as_table_mut) {
             commit.remove("format");
+            commit.remove("refuse-build-caches");
             commit.remove("allow-base-secret-lines");
             commit.remove("replay-redacted-endpoints");
             commit.remove("drop-trailers");
@@ -931,6 +932,7 @@ mod tests {
     fn host_config_omits_run_only_commit_settings_for_the_released_image() {
         for key in [
             "format",
+            "refuse-build-caches",
             "allow-base-secret-lines",
             "replay-redacted-endpoints",
         ] {
@@ -943,6 +945,7 @@ mod tests {
                 assert_eq!(
                     match key {
                         "format" => commit.format,
+                        "refuse-build-caches" => commit.refuse_build_caches,
                         "allow-base-secret-lines" => commit.allow_base_secret_lines,
                         _ => commit.replay_redacted_endpoints,
                     },

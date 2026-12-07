@@ -22,6 +22,8 @@
 //! pull request's body is written for reviewers and stays out of history.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -174,6 +176,19 @@ const ABSENT_STATUS: i32 = 3;
 /// reads, so that they cannot push the status past what the runner keeps.
 const LIMIT_SCRIPT: &str =
     r#"limit=$1; shift; { "$@" 2>/dev/null; echo "$?" >&2; } | head -c "$limit""#;
+/// Probe only ancestors of staged additions, without reading marker contents.
+/// Git reports a tree at a directory that was already tracked at the base.
+const CACHE_DIRS_SCRIPT: &str = r#"
+source=$1; shift
+while IFS= read -r -d '' dir; do
+    path=$source/$dir
+    tag=$path/CACHEDIR.TAG manifest=${path%/*}/Cargo.toml
+    if [[ ( -f $tag && ! -L $tag ) || ( ${dir##*/} == target && -f $manifest && ! -L $manifest ) ]]; then
+        entry=$("$@" -- "$dir") || exit 1
+        if [[ $entry != '040000 tree '* ]]; then printf '%s\0' "$dir"; fi
+    fi
+done
+"#;
 /// Formats the Rust of the checkout `$1` ([`config::Commit::format`]):
 /// nothing without a Cargo.toml, `just fmt` where the checkout's own
 /// Justfile (not one `just` finds above it) has that recipe, else `cargo fmt --all`, which exits [`NO_RUSTFMT_STATUS`]
@@ -1332,7 +1347,12 @@ fn build_patch(
 
 /// Stage the working tree, but leave untracked binary build litter out.
 /// Already staged or tracked binaries still reach `check`, which refuses them.
-fn stage_patch(git: &Git<'_>, base: &str, status: &[u8]) -> Result<Vec<String>, String> {
+fn stage_patch(
+    git: &Git<'_>,
+    base: &str,
+    status: &[u8],
+    cache_source: Option<&Path>,
+) -> Result<Vec<String>, String> {
     if !git.ok(&["reset", "-q", "--soft", base]) {
         return Err("git reset failed".into());
     }
@@ -1381,8 +1401,94 @@ fn stage_patch(git: &Git<'_>, base: &str, status: &[u8]) -> Result<Vec<String>, 
     {
         return Err("git reset of untracked binary files failed".into());
     }
+    if let Some(source) = cache_source {
+        refuse_build_caches(git, base, source)?;
+    }
     omitted.sort();
     Ok(omitted)
+}
+
+/// Stop a working-tree handback from picking up local build output alongside
+/// the intended change. This is not an admission rule for standalone patches.
+/// Only subdirectories are candidates: the checkout itself is the repository,
+/// not a new cache directory inside it.
+fn refuse_build_caches(git: &Git<'_>, base: &str, source: &Path) -> Result<(), String> {
+    let failed = || "cannot check for build caches within the Git limits".to_owned();
+    let added = git
+        .limited(
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "--diff-filter=A",
+                "--no-renames",
+                "-z",
+                base,
+            ],
+            MAX_STATUS_BYTES + 1,
+        )
+        .filter(|out| out.len() <= MAX_STATUS_BYTES && (out.is_empty() || out.ends_with(&[0])))
+        .ok_or_else(failed)?;
+    let paths = || added.split(|&b| b == 0).filter(|path| !path.is_empty());
+    let parents = |path| std::iter::successors(parent_dir(path), |dir| parent_dir(dir));
+    let mut seen = HashSet::new();
+    let mut input = Vec::new();
+    for path in paths() {
+        for dir in parents(path).take_while(|dir| seen.insert(*dir)) {
+            if input.len() + dir.len() + 1 > MAX_STATUS_BYTES {
+                return Err(failed());
+            }
+            input.extend_from_slice(dir);
+            input.push(0);
+        }
+    }
+    if input.is_empty() {
+        return Ok(());
+    }
+
+    let source = source.to_str().ok_or_else(failed)?;
+    let mut argv = vec![
+        "timeout",
+        GIT_TIMEOUT_S,
+        "bash",
+        "-c",
+        CACHE_DIRS_SCRIPT,
+        "bash",
+        source,
+    ];
+    argv.extend(git.argv(&["--literal-pathspecs", "ls-tree", "--full-tree", base]));
+    let out = git
+        .runner
+        .run(&argv, &input, input.len())
+        .map_err(|_| failed())?;
+    if !out.success() {
+        return Err(failed());
+    }
+    let caches: HashSet<_> = out.stdout.split(|&b| b == 0).collect();
+    let mut refused = paths().filter(|path| parents(path).any(|dir| caches.contains(dir)));
+    const MAX_SHOWN: usize = 16;
+    let names: Vec<_> = refused
+        .by_ref()
+        .take(MAX_SHOWN)
+        .map(|path| format!("{:?}", OsStr::from_bytes(path)))
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let more = if refused.next().is_some() {
+        " (and more)"
+    } else {
+        ""
+    };
+    Err(format!(
+        "build cache paths refused: {}{more}; ignore the cache directories in .gitignore and unstage any already-staged cache files",
+        names.join(", ")
+    ))
+}
+
+fn parent_dir(path: &[u8]) -> Option<&[u8]> {
+    let slash = path.iter().rposition(|&b| b == b'/')?;
+    Some(&path[..slash])
 }
 
 /// Whether the change has Rust in it: a new or changed `.rs` file in
@@ -1713,7 +1819,13 @@ fn missing(
 /// a change or a memory that cannot be handed back is dropped, with the
 /// reason in the result.
 pub fn collect(request: &Request<'_>) -> Result<Change> {
-    let mut change = collect_change(request)?;
+    collect_snapshot(request, request.checkout)
+}
+
+/// In a preview, the snapshot excludes ignored files. Probe cache markers
+/// in the original checkout so ignoring just the tag cannot hide its cache.
+pub(crate) fn collect_snapshot(request: &Request<'_>, source: &Checkout) -> Result<Change> {
+    let mut change = collect_change(request, source)?;
     // Collected whatever became of the change, of an analysis run too.
     if let Some(rules) = &request.policy.memory {
         match pack_memory(request.runner, &request.home.join(MEMORY_DIR), rules) {
@@ -1907,7 +2019,7 @@ fn pack_memory(
     Ok(Some(json))
 }
 
-fn collect_change(request: &Request<'_>) -> Result<Change> {
+fn collect_change(request: &Request<'_>, source: &Checkout) -> Result<Change> {
     let Request {
         runner,
         checkout,
@@ -2074,7 +2186,17 @@ fn collect_change(request: &Request<'_>) -> Result<Change> {
         } else {
             Ok(())
         };
-        formatting.and_then(|()| stage_patch(&git, base, status.as_deref().unwrap_or_default()))
+        formatting.and_then(|()| {
+            stage_patch(
+                &git,
+                base,
+                status.as_deref().unwrap_or_default(),
+                request
+                    .commit
+                    .refuse_build_caches
+                    .then_some(source.dir.as_path()),
+            )
+        })
     } else {
         Ok(Vec::new())
     };
@@ -2217,7 +2339,17 @@ fn collect_change(request: &Request<'_>) -> Result<Change> {
         policy.kind,
     ) {
         let tree_base = tree.base_commit.as_str();
-        match secondary_patch(request, tree, &author, outputs.secondary.as_ref()) {
+        let cache_source = source
+            .secondary
+            .as_deref()
+            .filter(|_| request.commit.refuse_build_caches);
+        match secondary_patch(
+            request,
+            tree,
+            &author,
+            outputs.secondary.as_ref(),
+            cache_source,
+        ) {
             Err(why) => {
                 let why = format!("the change to {}, for its pull request: {why}", target.repo);
                 change.secondary_patch = json!({"base": tree_base, "error": why});
@@ -2297,6 +2429,7 @@ fn secondary_patch(
     tree: &Checkout,
     author: &(String, String),
     message: Option<&(String, String)>,
+    cache_source: Option<&Checkout>,
 ) -> Result<SecondaryChange, String> {
     let Some(target) = &request.policy.secondary_pull_request else {
         return Ok(SecondaryChange::Unchanged);
@@ -2325,7 +2458,12 @@ fn secondary_patch(
     if status.is_empty() && head == base {
         return Ok(SecondaryChange::Unchanged);
     }
-    let omitted = stage_patch(&git, base, &status)?;
+    let omitted = stage_patch(
+        &git,
+        base,
+        &status,
+        cache_source.map(|tree| tree.dir.as_path()),
+    )?;
     // Untracked binary litter alone, or commits that leave the tree as it
     // was: nothing to propose.
     if git.ok(&["diff", "--cached", "--quiet"]) {
@@ -3577,6 +3715,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn build_cache_refusal_leaves_no_patch() {
+        let home = Home::new();
+        let policy = policy(Kind::Branch, pull_requests());
+        let commit = config::Commit {
+            refuse_build_caches: true,
+            ..Default::default()
+        };
+        let repo = &home.checkout.dir;
+        std::fs::create_dir(repo.join("cache")).unwrap();
+        std::fs::write(repo.join("cache/CACHEDIR.TAG"), "tag\n").unwrap();
+        std::fs::write(repo.join("cache/output"), "built\n").unwrap();
+        std::fs::write(repo.join("a.txt"), "intended change\n").unwrap();
+        std::fs::write(home.path(AGENT_OUTCOME), r#"{"summary":"Change a.txt"}"#).unwrap();
+        let change = home.collect(&policy, &commit);
+        let why = change.dropped.unwrap();
+        assert!(why.contains("build cache paths refused"), "{why}");
+        assert!(why.contains("cache/CACHEDIR.TAG"), "{why}");
+        assert!(why.contains("cache/output"), "{why}");
+        assert!(home.handed_back().is_empty());
+    }
+
     /// A change with a pull request body that tries everything `check`
     /// refuses in one is handed back as a patch `check` accepts, with only
     /// the title and trailers as its message.
@@ -3587,10 +3747,7 @@ mod tests {
         let commit = config::Commit {
             author: Some("A Bot <bot@example.com>".into()),
             trailers: vec!["Generated-by: AI".into()],
-            drop_trailers: Vec::new(),
-            format: false,
-            allow_base_secret_lines: false,
-            replay_redacted_endpoints: false,
+            ..Default::default()
         };
         sh(
             &home.checkout.dir,
@@ -4154,7 +4311,7 @@ mod tests {
         assert_eq!(policy.continuation.as_ref().unwrap().attempt, 2);
         let mut wrong = policy;
         wrong.continuation.as_mut().unwrap().head = "b".repeat(40);
-        let result = collect_change(&Request {
+        let result = collect(&Request {
             runner: &Unconfined,
             home: home.dir.path(),
             checkout: &home.checkout,
