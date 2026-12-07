@@ -1843,8 +1843,9 @@ An account has no fork of its own repository, so apply refuses an output
 repository owned by the user `GET /user` names, unless the repository
 accepts its owner's branches through either the caller's `own-branch-repos`
 bounds or its default-branch `.github/agentic-job/accept-owner-branches`
-file. A fix push uses the same two sources, and with `.github` exempted
-also needs `.github/agentic-job/accept-workflow-pushes`; see the
+file. A fix push uses the same two sources, and with `.github` exempted a
+patch that touches it also needs
+`.github/agentic-job/accept-workflow-pushes`; see the
 [acceptance policy and CI trade-off](safe-outputs.md#pushing-to-a-pull-requests-branch).
 
 Then a new pull request's branch is pushed to that repository itself and

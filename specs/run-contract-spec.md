@@ -446,7 +446,9 @@ branch is its head repository's default branch, protected, or one a ruleset
 applies to, and a head repository its identity cannot push to, naming that
 reason. It MUST refuse the `.github` exemption in the calling repository.
 For one not from its own fork (which RC-021 checks and turns
-Actions off in), it MUST also refuse the `.github` exemption unless that head
+Actions off in), it MUST also refuse the `.github` exemption, unless check's
+report shows every path of the patch outside `.github` (a replacement
+series never does) or that head
 repository's default branch has the file
 `.github/agentic-job/accept-workflow-pushes` naming it on a line of its own,
 which neither caller bounds nor `accept-owner-branches` stand in for. For

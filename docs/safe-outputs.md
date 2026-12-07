@@ -257,8 +257,9 @@ Agent-written `.github` files need bounds whose `[unprotected_files]` names the
 repository in `repos` with `dot_folders = [".github"]`. Even then, a fix push of them is always refused in
 the calling repository. Outside apply's own fork, the head repository must
 accept the push as above (`own-branch-repos` or its default branch's
-`.github/agentic-job/accept-owner-branches`) and its default branch must also
-have `.github/agentic-job/accept-workflow-pushes` naming that repository
+`.github/agentic-job/accept-owner-branches`), and for a patch that touches
+`.github` (a replacement series always counts) its default branch must also have
+`.github/agentic-job/accept-workflow-pushes` naming that repository
 (`owner/repo`) on a line of its own; caller bounds cannot replace that file.
 Such a workflow runs with the head repository's secrets before review, so check
 first that no organization secret it can read also reaches the calling

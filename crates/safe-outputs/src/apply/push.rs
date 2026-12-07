@@ -25,10 +25,11 @@
 //! - a repository the user cannot push to is refused here, with that
 //!   reason, rather than by the forge mid-apply;
 //! - with `.github` exempted, a workflow file the agent wrote runs there
-//!   with them: outside the user's fork, which has Actions off, only where
-//!   the head repository accepts that apart from its branches
-//!   ([`WORKFLOW_PUSHES`]), and never in the calling repository, which
-//!   holds the run's own;
+//!   with them: outside the user's fork, which has Actions off, a patch
+//!   that may touch `.github` only where the head repository accepts that
+//!   apart from its branches ([`WORKFLOW_PUSHES`]), judged from check's
+//!   report as for a new pull request below, and never in the calling
+//!   repository, which holds the run's own;
 //! - a branch of the output repository itself, or of another's fork of
 //!   it, only where the caller's bounds accept it or that repository does
 //!   ([`OWNER_BRANCHES`] naming it on its default branch), and of no
@@ -74,10 +75,11 @@ use crate::{CREATE_PULL_REQUEST, PUSH_TO_PULL_REQUEST_BRANCH};
 /// holds the target's file, which names the target.
 pub const OWNER_BRANCHES: &str = ".github/agentic-job/accept-owner-branches";
 
-/// The same for a fix push with `.github` exempted, to a head repository
-/// other than apply's own fork: a workflow file the agent wrote runs on
-/// that push with the repository's secrets, which accepting branches does
-/// not accept, and caller bounds cannot accept for it.
+/// The same for a fix push with `.github` exempted, of a patch that may
+/// touch it, to a head repository other than apply's own fork: a workflow
+/// file the agent wrote runs on that push with the repository's secrets,
+/// which accepting branches does not accept, and caller bounds cannot
+/// accept for it.
 pub const WORKFLOW_PUSHES: &str = ".github/agentic-job/accept-workflow-pushes";
 
 /// The same for a new pull request's branch pushed to the output
@@ -356,7 +358,8 @@ pub struct TargetArgs {
     #[cfg_attr(feature = "clap", arg(long, default_value = ""))]
     pub branch_prefix: String,
     /// check's report.json, whose patch paths decide whether a new pull request with `.github`
-    /// exempted may still go to the output repository itself; absent, it goes to the fork
+    /// exempted may still go to the output repository itself, and whether a push with it
+    /// exempted needs the head repository's workflow opt-in; absent, the patch may touch it
     #[cfg_attr(feature = "clap", arg(long, value_name = "FILE"))]
     pub report: Option<PathBuf>,
 }
@@ -460,7 +463,7 @@ pub fn target(
         // publication; it must not silently fall back to a fork.
     }
     let head = if push {
-        let head = head(github, &config, args, &me)?;
+        let head = head(github, &config, args, &me, read)?;
         if !head.own {
             return Ok(Target {
                 repo: Some(head.repo),
@@ -559,7 +562,8 @@ fn touches_github(read: &dyn Fn(&Path, u64) -> Result<Vec<u8>>, args: &TargetArg
         return Ok(true);
     };
     let patch = &read_json(read, report)?["patch"];
-    // A replacement series, which only a push carries, is not judged here.
+    // A replacement series, which only a push carries, is not judged here:
+    // it may touch `.github`.
     let Some(files) = patch["files"]
         .as_array()
         .filter(|files| !files.is_empty() && patch["commit_files"].is_null())
@@ -664,7 +668,13 @@ fn require_no_classic_protection(github: &Github, repo: &str, branch: &str) -> R
 /// The pull request the policy's push goes to, read again with apply's
 /// token, and its head repository held to the rules in the module's
 /// documentation.
-fn head(github: &Github, config: &Value, args: &TargetArgs, me: &str) -> Result<Head> {
+fn head(
+    github: &Github,
+    config: &Value,
+    args: &TargetArgs,
+    me: &str,
+    read: &dyn Fn(&Path, u64) -> Result<Vec<u8>>,
+) -> Result<Head> {
     let push = &config[PUSH_TO_PULL_REQUEST_BRANCH];
     let target = pull_number(&push["target"])
         .context("a push is to be applied, and the policy names no pull request for it")?;
@@ -769,7 +779,9 @@ fn head(github: &Github, config: &Value, args: &TargetArgs, me: &str) -> Result<
         );
     }
     ensure!(
-        own || !exempts_github(push) || names_itself(github, name, WORKFLOW_PUSHES)?,
+        own || !exempts_github(push)
+            || !touches_github(read, args)?
+            || names_itself(github, name, WORKFLOW_PUSHES)?,
         "{what} is from {name}, not {me}'s fork with Actions turned off: a workflow file the agent \
          wrote would run there with its secrets, so it is pushed to with .github exempted from \
          protection only where {WORKFLOW_PUSHES} naming {name} is on its default branch"
@@ -1564,6 +1576,18 @@ mod tests {
                 pushed_to("o/r", None),
             ),
             (
+                "a branch of the repository itself, which accepts it but not workflow pushes, \
+                 with .github exempted and a patch outside it",
+                |c| {
+                    c.from("o/r", false);
+                    c.set(OWN_ACCEPTS, 200, naming(&["o/r"]));
+                    c.config[PUSH_TO_PULL_REQUEST_BRANCH]["unprotected_dot_folders"] =
+                        json!([".github"]);
+                    c.report = Some(json!({"patch": {"files": ["src/a.rs", "x/.github/y"]}}));
+                },
+                pushed_to("o/r", None),
+            ),
+            (
                 "the same where the output repository calls the run itself",
                 |c| {
                     c.from("o/r", false);
@@ -1814,6 +1838,32 @@ mod tests {
                     c.config["own_branch_repos"] = json!([["o/*"]]);
                     c.config[PUSH_TO_PULL_REQUEST_BRANCH]["unprotected_dot_folders"] =
                         json!([".github"]);
+                },
+                "accept-workflow-pushes naming o/r",
+            ),
+            (
+                ".github exempted, a patch touching it, in the repository itself that accepts \
+                 only its branches",
+                |c| {
+                    c.from("o/r", false);
+                    c.set(OWN_ACCEPTS, 200, naming(&["o/r"]));
+                    c.config[PUSH_TO_PULL_REQUEST_BRANCH]["unprotected_dot_folders"] =
+                        json!([".github"]);
+                    c.report =
+                        Some(json!({"patch": {"files": ["src/a.rs", ".GitHub/workflows/x.yml"]}}));
+                },
+                "accept-workflow-pushes naming o/r",
+            ),
+            (
+                ".github exempted, a replacement series, in the repository itself that accepts \
+                 only its branches",
+                |c| {
+                    c.from("o/r", false);
+                    c.set(OWN_ACCEPTS, 200, naming(&["o/r"]));
+                    c.config[PUSH_TO_PULL_REQUEST_BRANCH]["unprotected_dot_folders"] =
+                        json!([".github"]);
+                    c.report = Some(json!({"patch": {"files": ["src/a.rs"],
+                        "commit_files": [["src/a.rs"]]}}));
                 },
                 "accept-workflow-pushes naming o/r",
             ),
