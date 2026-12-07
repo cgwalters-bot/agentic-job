@@ -1,0 +1,26 @@
+name: gh-aw safe-outputs drift
+
+on:
+  schedule:
+    - cron: '41 8 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  report:
+    # Don't run a manually selected branch's code. Scheduling is opt-in so
+    # forks don't make recurring upstream requests unless they enable it.
+    if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'workflow_dispatch' || vars.GH_AW_DRIFT_REPORT == 'true') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Keep the processes parsing network data behind the repository's
+      # usual host and egress controls, without a policy exemption.
+      - uses: cgwalters-forge/actions/secure-host@b5c7747cf89f6b2030090380cc672277366d07a2 # main, with secure-host:v0.6.17
+      - run: cargo run --locked -p agentic-job --bin safe-outputs-drift

@@ -439,6 +439,17 @@ jq -n --slurpfile policy policy.json '{policy: $policy[0], server: "https://forg
 `item_kind` is `issue` or `pull-request`. Inline GitLab findings also need
 `review_head`. Never take a credential destination from producer output.
 
+## Check gh-aw release drift
+
+The [gh-aw safe-outputs drift workflow](../.github/workflows/safe-outputs-drift.yml)
+compares the latest stable gh-aw release with the corpus, validation and
+publication pins. The job summary lists changed paths, not behavior changes;
+it doesn't replace the pinned parity checks or update the pins.
+
+Dispatch it on the default branch, or set the repository Actions variable
+`GH_AW_DRIFT_REPORT` to `true` for weekly runs. For a local read-only run, use
+`cargo run --locked -p agentic-job --bin safe-outputs-drift` from the checkout root.
+
 ## Further reference
 
 | Topic | Reference |
