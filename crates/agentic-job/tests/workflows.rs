@@ -6380,14 +6380,14 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         &[],
     ),
     // CI runs the proposed workflow on pull requests and merge groups,
-    // never with a fork's code and the base's secrets; a fork's pull
+    // never with a pull request's code and the base's secrets; a pull
     // request without a queue fails the one required check.
     (
         "ci.yml",
         "",
         &[
             r"\non:\n  pull_request:\n  merge_group:\n  push:\n    branches: \[main\]\n\n",
-            r"(?m)^      e2e:.*steps\.queue\.outputs\.enabled == 'true' \|\| github\.event\.pull_request\.head\.repo\.full_name != github\.repository.*$",
+            r"(?m)^      e2e: \$\{\{ \(github\.event_name == 'pull_request' \|\| .*$",
             r"(?m)^      fork-e2e:.*steps\.queue\.outputs\.enabled != 'true'.*steps\.paths\.outputs\.e2e != 'false'.*$",
             r"\n          BRANCH: \$\{\{ github\.event\.pull_request\.base\.ref \}\}\n",
             r"\n  ci:\n    if: \$\{\{ always\(\) \}\}\n    needs: required-checks\n",
@@ -7954,9 +7954,10 @@ fn gated(gate: &str) -> &'static [&'static str] {
 }
 
 /// The gates skip what a queue tested and run everything otherwise: a pull
-/// request with a queue defers the host and end-to-end jobs to it, a
-/// fork's without one cannot run the end-to-end jobs and must fail, and a
-/// push skips only what its merge group passed.
+/// request with a queue defers the host and end-to-end jobs to it, one
+/// without, of a fork or of a branch of the repository, cannot run the
+/// end-to-end jobs and must fail, and a push skips only what its merge
+/// group passed.
 #[test]
 fn ci_gates_skip_what_a_queue_tested_and_run_everything_otherwise() {
     let doc = definition("ci.yml");
@@ -7993,13 +7994,8 @@ fn ci_gates_skip_what_a_queue_tested_and_run_everything_otherwise() {
             }
             let tested = passed == "true";
             let deferred = pull && queue == "true";
-            let unavailable = pull && fork;
-            let e2e = if tested || deferred || unavailable {
-                "false"
-            } else {
-                paths
-            };
-            let fork_e2e = unavailable && !deferred && paths != "false";
+            let e2e = if tested || pull { "false" } else { paths };
+            let fork_e2e = pull && !deferred && paths != "false";
             for (key, wanted) in [
                 ("full", (!tested).to_string()),
                 ("host", (!tested && !deferred).to_string()),
@@ -8017,7 +8013,7 @@ fn ci_gates_skip_what_a_queue_tested_and_run_everything_otherwise() {
 }
 
 /// Every ci.yml job that can write runs only under the end-to-end gate,
-/// which is false for a fork's pull request and with a queue, or only
+/// which is false for every pull request, or only
 /// on a push to main: never with a pull request's code before the queue.
 #[test]
 fn privileged_ci_jobs_run_only_under_the_e2e_gate_or_on_push() {
@@ -8055,6 +8051,140 @@ fn privileged_ci_jobs_run_only_under_the_e2e_gate_or_on_push() {
         );
     }
     assert!(privileged >= 10, "{privileged}");
+}
+
+/// No `push` or `pull_request` entry point runs a branch of this
+/// repository's code, agent pull requests' included, with write
+/// permissions, OIDC or secrets: a push runs only on main, and every job a
+/// pull request reaches, a reusable call included, has read-only
+/// permissions and is passed no secret. A called workflow cannot widen its
+/// caller job's permissions or read a secret it is not passed, so the call
+/// site is the effective gate. A job's `if` keeps it off a pull request
+/// only when it is false for every value of the outputs it reads, beside
+/// ci.yml's end-to-end gate, which
+/// `ci_gates_skip_what_a_queue_tested_and_run_everything_otherwise` shows
+/// is false for every pull request. It checks these workflows as they are
+/// here, not a pull request's change to them, and leaves out the
+/// `pull_request_target` and `workflow_dispatch` entry points.
+#[test]
+fn push_and_pull_request_entry_points_run_no_write_oidc_or_secret_job() {
+    // Any use of the secrets context in an expression but the job token.
+    let secrets = |text: &str| {
+        let expression = Regex::new(r"(?s)\$\{\{(.*?)\}\}").unwrap();
+        let secret = Regex::new(r"\bsecrets\b(\.\w+)?").unwrap();
+        expression.captures_iter(text).any(|found| {
+            secret
+                .captures_iter(&found[1])
+                .any(|used| used.get(1).map(|name| name.as_str()) != Some(".GITHUB_TOKEN"))
+        })
+    };
+    let path = Regex::new(r"'[^']*'|[A-Za-z_][\w.-]*").unwrap();
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(root().join(".github/workflows")).unwrap() {
+        let file = entry.unwrap().file_name().into_string().unwrap();
+        if !file.ends_with(".yml") {
+            continue;
+        }
+        let doc = definition(&file);
+        let events = doc["on"]
+            .as_hash()
+            .unwrap_or_else(|| panic!("{file}: `on` is not a map of events"));
+        let on = |event| events.keys().any(|key| key.as_str() == Some(event));
+        if on("push") {
+            let push = &doc["on"]["push"];
+            let filters = push.as_hash().unwrap();
+            assert!(
+                filters
+                    .keys()
+                    .all(|key| matches!(key.as_str(), Some("branches" | "paths"))),
+                "{file}: push filters {filters:?}"
+            );
+            let branches: Vec<_> = push["branches"]
+                .as_vec()
+                .unwrap()
+                .iter()
+                .map(yaml_rust2::Yaml::as_str)
+                .collect();
+            assert_eq!(branches, [Some("main")], "{file}");
+            entries.push(file.clone());
+        }
+        if !on("pull_request") {
+            continue;
+        }
+        entries.push(file.clone());
+        let text = workflow(&file);
+        let (head, _) = text.split_once("\njobs:\n").unwrap();
+        assert!(!secrets(head), "{file}: workflow-level secret");
+        let mut known = vec![
+            ("github.event_name", Expr::text("pull_request")),
+            ("github.ref", Expr::text("refs/pull/1/merge")),
+        ];
+        if file == "ci.yml" {
+            known.push(("needs.changes.outputs.e2e", Expr::text("false")));
+        }
+        for (name, spec) in doc["jobs"].as_hash().unwrap() {
+            let name = name.as_str().unwrap();
+            let condition = spec["if"].as_str().unwrap_or("true");
+            let condition = condition
+                .strip_prefix("${{ ")
+                .and_then(|inner| inner.strip_suffix(" }}"))
+                .unwrap_or(condition)
+                .replace("always()", "true");
+            let (literals, unknown): (Vec<&str>, Vec<&str>) = path
+                .find_iter(&condition)
+                .map(|found| found.as_str())
+                .filter(|token| {
+                    !matches!(*token, "true" | "false" | "null")
+                        && !known.iter().any(|(known, _)| known == token)
+                })
+                .partition(|token| token.starts_with('\''));
+            // Each output may be any literal it is compared with.
+            let mut values = vec!["", "true", "false"];
+            values.extend(literals.iter().map(|text| text.trim_matches('\'')));
+            let combinations = values.len().pow(u32::try_from(unknown.len()).unwrap());
+            let reached = (0..combinations).any(|mut index| {
+                let mut context = known.clone();
+                for token in &unknown {
+                    context.push((token, Expr::text(values[index % values.len()])));
+                    index /= values.len();
+                }
+                evaluate(&condition, &context).truthy()
+            });
+            if !reached {
+                continue;
+            }
+            let permissions = if spec["permissions"].is_badvalue() {
+                &doc["permissions"]
+            } else {
+                &spec["permissions"]
+            };
+            let read_only = permissions.as_str() == Some("read-all")
+                || permissions.as_hash().is_some_and(|granted| {
+                    granted
+                        .values()
+                        .all(|access| matches!(access.as_str(), Some("read" | "none")))
+                });
+            assert!(read_only, "{file}: {name} has {permissions:?}");
+            assert!(
+                spec["secrets"].is_badvalue(),
+                "{file}: {name} passes secrets"
+            );
+            assert!(!secrets(job(&text, name)), "{file}: {name} reads a secret");
+        }
+    }
+    entries.sort();
+    entries.dedup();
+    assert_eq!(
+        entries,
+        [
+            "ci.yml",
+            "pin.yml",
+            "safe-outputs-cli.yml",
+            "site.yml",
+            "specs.yml"
+        ],
+        "inventory every push and pull_request entry point"
+    );
 }
 
 #[test]

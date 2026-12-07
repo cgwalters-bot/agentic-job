@@ -28,10 +28,13 @@ jobs:
       contents: read
       actions: read # look up the merge group's run of a pushed commit
     # Queue detection and path classification run inline with read-only access.
-    # With a queue, PRs need no write-capable E2E jobs. Without one, a fork
-    # still cannot run those jobs and must not silently bypass the only gate.
-    # pull_request and merge_group both run the proposed workflow; a merge
-    # group's holds this repository's write-capable job token.
+    # No pull request runs the write-capable E2E jobs, a branch of this
+    # repository included: agent runs push their pull requests' branches
+    # here (.github/agentic-job/accept-in-repo-pull-requests), and their
+    # code must not get write tokens or OIDC before review. The queue runs
+    # them; without one, a pull request must not silently bypass the only
+    # gate. pull_request and merge_group both run the proposed workflow; a
+    # merge group's holds this repository's write-capable job token.
     #
     # GitHub runs at most 20 jobs at once for the account, so each job this
     # workflow need not run shortens every other run's wait. Three gates,
@@ -42,8 +45,8 @@ jobs:
       analysis-base: ${{ steps.merge-base.outputs.branch }}
       full: ${{ steps.queued.outputs.passed != 'true' }}
       host: ${{ steps.queued.outputs.passed != 'true' && (github.event_name != 'pull_request' || steps.queue.outputs.enabled != 'true') }}
-      e2e: ${{ (github.event_name == 'pull_request' && (steps.queue.outputs.enabled == 'true' || github.event.pull_request.head.repo.full_name != github.repository) || steps.queued.outputs.passed == 'true') && 'false' || steps.paths.outputs.e2e }}
-      fork-e2e: ${{ github.event_name == 'pull_request' && steps.queue.outputs.enabled != 'true' && github.event.pull_request.head.repo.full_name != github.repository && steps.paths.outputs.e2e != 'false' }}
+      e2e: ${{ (github.event_name == 'pull_request' || steps.queued.outputs.passed == 'true') && 'false' || steps.paths.outputs.e2e }}
+      fork-e2e: ${{ github.event_name == 'pull_request' && steps.queue.outputs.enabled != 'true' && steps.paths.outputs.e2e != 'false' }}
       review: ${{ steps.review.outputs.installed }}
     steps:
       - id: merge-base
@@ -2398,10 +2401,10 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
-      - name: "A fork's pull request cannot run the end-to-end jobs"
+      - name: "A pull request cannot run the end-to-end jobs"
         if: ${{ needs.changes.outputs.fork-e2e == 'true' }}
         run: |
-          echo '::error::Without a merge queue this fork pull request cannot run the required write-capable end-to-end jobs. Enable the queue or test from a branch of this repository.'
+          echo '::error::Without a merge queue this pull request cannot run the required write-capable end-to-end jobs. Target a base branch with a merge queue.'
       # A job may be skipped only when the gate it is under says "false".
       - name: Every job succeeded
         env:

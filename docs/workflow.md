@@ -863,10 +863,11 @@ No caller-specific repository, account or network is required by agentic-job.
   dispatch's review profile are not covered there. Restoring that coverage is
   follow-up to [#464](https://github.com/cgwalters-forge/agentic-job/issues/464). The slash-command, label and schedule examples are
   live here with the scripted agent.
-- With a merge queue configured, pull requests (including forks) skip CI's
-  write-capable end-to-end jobs; the queue runs them before landing. Without
-  a queue, non-documentation fork pull requests still fail the gate because
-  their read-only token cannot run those jobs. No PAT is forwarded to them.
+- Pull requests, of forks and of this repository's branches alike, never run
+  CI's write-capable end-to-end jobs; the merge queue runs them before
+  landing. Without a queue on the base, as for a pull request stacked on
+  another's branch, a non-documentation pull request fails the gate until it
+  is retargeted to a queued base. No PAT is forwarded to them.
 - Not yet verified: `apply-environment` (the live caller passes a variable,
   but its resolved value is not confirmed by the cited evidence).
 - This repository has a merge queue: successful `merge_group` run
@@ -922,7 +923,10 @@ There are no workflow-level path exclusions. Following
 the read-only `changes` job queries the base branch's effective rules. With a
 `merge_queue` rule, pull requests run the non-writing checks only, and
 `merge_group` runs the end-to-end callers with this repository's job tokens.
-Without a queue, same-repository pull requests also run those callers. A rules
+No pull request runs those callers, a same-repository one included: agent runs
+push their pull requests' branches here, and that code must not get write
+tokens or OIDC before review. Without a queue, a non-documentation pull
+request fails the gate instead. A rules
 API failure fails the gate rather than guessing that testing can be deferred.
 With a queue, pull requests also leave the privileged host jobs (sandbox
 probes, secure-host, world-write, confined) to the merge
@@ -1860,9 +1864,9 @@ CI skips write/OIDC-capable E2E jobs on pull requests, forks included, and runs
 them on the merge group before landing (except documentation-only changes).
 In [ci.yml](../.github/workflows/ci.yml), `changes` detects the base's effective
 queue rule; `required-checks` permits only the corresponding gated skips and
-the required `ci` sentinel demands its success. Without a queue, a fork's
-non-documentation pull request fails that gate and needs same-repository
-branch testing instead. No PAT is forwarded to fork PRs. Queued execution is
+the required `ci` sentinel demands its success. Without a queue, any
+non-documentation pull request, of a fork or of a branch here, fails that
+gate. No PAT is forwarded to fork PRs. Queued execution is
 not proof of [event/review admission coverage](https://github.com/cgwalters-forge/agentic-job/issues/464), nor a
 substitute for [human approval before enqueueing](#ci-runner-use).
 The event callers and the review caller refuse a
