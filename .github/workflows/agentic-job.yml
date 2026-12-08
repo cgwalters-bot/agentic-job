@@ -33,7 +33,7 @@ on:
   workflow_call:
     inputs:
       role-bindings:
-        description: Caller-only JSON identities for status, review, fork_push and publication; empty preserves legacy credentials
+        description: Caller-only JSON identities for status, review, fork_push and publication; status, review and publication can opt into App minting with client_id
         type: string
         default: ""
       id:
@@ -400,6 +400,9 @@ on:
       REVIEW_APP_KEY:
         description: Private key of the review role's App, for a review binding with a client_id; apply's mint step only
         required: false
+      STATUS_APP_KEY:
+        description: Private key of the status role's App; notify and conclude mint steps only
+        required: false
       PUBLICATION_APP_KEY:
         description: Private key of the publication role's App, for a publication binding with a client_id; apply's mint step only
         required: false
@@ -487,6 +490,7 @@ jobs:
     secrets:
       SAFE_OUTPUTS_PAT: ${{ secrets.SAFE_OUTPUTS_PAT }}
       STATUS_TOKEN: ${{ secrets.STATUS_TOKEN }}
+      STATUS_APP_KEY: ${{ secrets.STATUS_APP_KEY }}
     with:
       role-bindings: ${{ inputs.role-bindings }}
       id: ${{ inputs.id }}
@@ -666,6 +670,7 @@ jobs:
       PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
       PUBLICATION_TOKEN: ${{ secrets.PUBLICATION_TOKEN }}
       REVIEW_APP_KEY: ${{ secrets.REVIEW_APP_KEY }}
+      STATUS_APP_KEY: ${{ secrets.STATUS_APP_KEY }}
       PUBLICATION_APP_KEY: ${{ secrets.PUBLICATION_APP_KEY }}
     with:
       role-bindings: ${{ inputs.role-bindings }}

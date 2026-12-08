@@ -232,7 +232,7 @@ fn optional_pat_is_forwarded_only_to_policy_and_apply() {
     assert!(!before.contains("secrets.SAFE_OUTPUTS_PAT"));
     matches(
         job(&text, "conclude"),
-        r"STATUS_TOKEN: \$\{\{ inputs.role-bindings == '' && secrets.SAFE_OUTPUTS_PAT ",
+        r"STATUS_TOKEN: \$\{\{ steps.status-app.outputs.token \|\| inputs.role-bindings == '' && secrets.SAFE_OUTPUTS_PAT ",
     );
     assert_eq!(
         apply["jobs"]["apply"]["environment"].as_str(),

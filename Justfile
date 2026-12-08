@@ -112,7 +112,7 @@ publication-corpus:
         git -C "$dir" checkout --quiet --detach FETCH_HEAD
     done
     AGENTIC_JOB_TEST_GH_AW="$scratch/gh-aw" AGENTIC_JOB_TEST_GITHUB_SCRIPT="$scratch/github-script" AGENTIC_JOB_BLESS_PUBLICATION=1 \
-        cargo test --locked -p agentic-job --test publication -- --ignored
+        cargo test --locked -p agentic-job --test publication handlers_publish_as_recorded -- --ignored --exact
 
 # Privileged integration proof: only on a fresh disposable supported host.
 # The checkout's binary loads the policy, as secure-host has it do.

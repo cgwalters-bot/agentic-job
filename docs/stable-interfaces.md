@@ -102,7 +102,7 @@ this repository's tests; and `inference-provider` and
 | --- | --- |
 | `SAFE_OUTPUTS_PAT` | The token the apply job writes with. Pass it explicitly, not with `inherit` ([the apply job and its token](workflow.md#the-apply-job-and-its-token)). |
 | `STATUS_TOKEN`, `REVIEW_TOKEN`, `PUSH_TOKEN`, `PUBLICATION_TOKEN` | One token per role when `role-bindings` is set; there is then no fallback to `SAFE_OUTPUTS_PAT` ([role credentials](workflow.md#caller-configured-role-credentials)). |
-| `REVIEW_APP_KEY`, `PUBLICATION_APP_KEY` | The private key of the App whose installation token apply mints for a review or publication binding with a `client_id` ([App installation tokens](workflow.md#app-installation-tokens)). |
+| `STATUS_APP_KEY`, `REVIEW_APP_KEY`, `PUBLICATION_APP_KEY` | The private key for a status, review or publication role binding with an optional `client_id`. Notify and conclude mint status tokens independently; apply mints review and publication tokens. Off by default ([App installation tokens](workflow.md#app-installation-tokens)). |
 
 The secrets `INFERENCE_API_KEY` and `MCP_TOKEN` are declared for
 compatibility but reach no job, and are not stable.

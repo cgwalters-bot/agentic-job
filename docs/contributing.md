@@ -13,7 +13,8 @@ for deterministic jobs as well as agents.
 ## Build and checks
 
 You need Linux with Git, [just](https://github.com/casey/just), a C linker,
-stable Rust 1.88 or newer (edition 2024), Node 22 and Python 3.11 or newer.
+stable Rust 1.88 or newer (edition 2024), Node 22, OpenSSL (to generate an
+ephemeral RSA test key) and Python 3.11 or newer.
 Cargo needs network access on a cold cache. Ordinary tests use local fixtures
 and loopback mock services, not a real inference service or forge credential.
 

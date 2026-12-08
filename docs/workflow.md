@@ -1612,7 +1612,7 @@ secrets:
   PUBLICATION_TOKEN: ${{ secrets.PUBLICATION_TOKEN }}
 ```
 
-These are existing, caller-minted tokens, not private keys, unless apply
+These are existing, caller-minted tokens, not private keys, unless the workflow
 mints them ([App installation tokens](#app-installation-tokens)). Explicitly forward
 the secrets even when an apply environment provides their same-name values.
 Status notify/conclude receive the status token; review, push and publication
@@ -1636,53 +1636,63 @@ Live App proof is not established here.
 
 #### App installation tokens
 
-Off by default, apply can mint the `review` and `publication` tokens from
-GitHub Apps itself instead of taking them as secrets. Add the App's
+Off by default, the workflow can mint the `status`, `review` and `publication`
+tokens from GitHub Apps instead of taking them as secrets. Add the App's
 `client_id` to the role's binding, beside its bot's `actor_id` and the
 `app_id` its token is checked against, and pass the App's private key as
-`REVIEW_APP_KEY` or `PUBLICATION_APP_KEY` in place of the role's token:
+`STATUS_APP_KEY`, `REVIEW_APP_KEY` or `PUBLICATION_APP_KEY` in place of the role's token:
 
 ```yaml
 with:
   role-bindings: >-
-    {"status":{"actor_id":101},
+    {"status":{"actor_id":101,"app_id":201,"client_id":"Iv23liStatus0"},
      "review":{"actor_id":102,"app_id":202,"client_id":"Iv23liExample0"},
      "fork_push":{"actor_id":103},
      "publication":{"actor_id":104}}
 secrets:
-  STATUS_TOKEN: ${{ secrets.STATUS_TOKEN }}
+  STATUS_APP_KEY: ${{ secrets.STATUS_APP_KEY }}
   REVIEW_APP_KEY: ${{ secrets.REVIEW_APP_KEY }}
   PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
   PUBLICATION_TOKEN: ${{ secrets.PUBLICATION_TOKEN }}
 ```
 
 A caller cannot mint in a job of its own and pass the token on, as GitHub
-drops masked job outputs. Apply mints with gh-aw's pinned
-`actions/create-github-app-token` step after the agent ended and before
-its first step that uses the role tokens. The token lasts an hour, longer
-than apply's 15-minute timeout. Nothing re-mints it, and the action
-revokes it when the job ends. Only the mint steps get the keys, and no
-other job does. `agentic-job app-token-scope` names each token's owner,
-repositories and permissions, from the checked outputs and a table taken
-from gh-aw's handler permissions. Review gets the item's repository.
+drops masked job outputs. The trusted `agentic-job` binary mints in each
+job that needs a token. Only mint steps receive keys. Tokens are masked,
+stay within the job, and are revoked by cleanup steps even if a check or
+write fails. If the runner cannot execute cleanup, GitHub expires the
+token after an hour.
+
+Apply mints after the agent has ended. It derives scope from checked
+outputs and a handler permission table that CI compares with gh-aw's
+pinned builders. Review gets the item's repository.
 Publication gets the output repository, a stacked run's base repository
 when it opens a pull request, and the run's `repo` when it labels or
 closes items there. Every token asks for `metadata: read` and what its
 role's outputs need, never `*` or all of an installation. A run whose
 repositories have more than one owner is refused, as are types without an
 entry (such as `document`, whose gist needs a user). Before any write,
-`check-apply-token` checks the identities as for any role. It also
-requires `GET /installation/repositories` to list exactly the minted
-repositories, and refuses a publication App with a secondary pull
+`check-apply-token` checks identities, requires the exact repository list
+from `GET /installation/repositories`, and compares the requested map
+with the grants the forge returned for that exact token. This refuses
+incomplete or broader grants even when the mint request was correct.
+It also refuses a publication App with a secondary pull
 request, which is opened from the publication user's fork.
+
+With `status.client_id`, `notify` and `conclude` mint separately just
+before an eligible status comment. Each token covers only the resolved
+item repository with `issues: write` (for issue and PR conversation
+comments) and `metadata: read`. Both jobs check its identity, grants and
+repository before writing. Reactions and the missing-data comment's
+routing are unchanged. Without a status `client_id`, status uses the
+same credentials as before.
 
 `fork_push` stays a user token. It pushes to a fork of the user that
 `GET /user` names, and an installation has no such user. A pull request's
 head is in that fork, which the publication App's token can't see; with a
 private output repository the fork is private, so opening the pull
-request may fail after the push. `status` stays a caller token too, as
-policy's notify job and conclude write it without a mint. A `client_id`
-on either is refused. No caller in this repository sets one.
+request may fail after the push. A `client_id` on `fork_push` is refused.
+No caller in this repository enables App minting.
 
 ### The apply job and its token
 

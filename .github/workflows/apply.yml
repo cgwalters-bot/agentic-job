@@ -28,7 +28,7 @@ on:
         type: string
         default: ""
       role-bindings:
-        description: Caller-only JSON binding status, review, fork_push and publication to numeric actor_id and optional app_id, and review and publication to an optional App client_id whose token apply mints; empty keeps legacy token selection
+        description: Caller-only role identities; status, review and publication may also name an App client_id for job-local minting
         type: string
         default: ""
       policy:
@@ -60,6 +60,9 @@ on:
       # the apply job's mint steps read them.
       REVIEW_APP_KEY:
         description: Private key of the review role's App, for a review binding with a client_id
+        required: false
+      STATUS_APP_KEY:
+        description: Private key of the status role's App, for conclude's mint step only
         required: false
       PUBLICATION_APP_KEY:
         description: Private key of the publication role's App, for a publication binding with a client_id
@@ -291,54 +294,29 @@ jobs:
             "$RUNNER_TEMP/apply-binary/agentic-job" external-release --policy "$GH_AW_TMP/policy.json" --report "$REPORT" --detection-result "$DETECTION"
           fi
       # A review or publication binding with a client_id has its token
-      # minted here (docs/workflow.md#app-installation-tokens), after the
-      # agent ended and before the first step that uses it, well inside the
-      # token's hour with this job's timeout; the action's post step
-      # revokes it. Policy's binary names each token's repositories and
-      # permissions from the checked outputs, never all of an installation:
-      # an empty `repositories` or no `permission-*` input would ask for
-      # that, so a step without repositories is skipped and every step asks
-      # for `metadata`. Only these steps get the App keys.
-      - name: Scope the App tokens of the roles
-        id: app-scope
-        if: ${{ inputs.role-bindings != '' && fromJSON(inputs.policy).apply-staged != 'true' }}
-        run: |
-          chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
-          "$RUNNER_TEMP/apply-binary/agentic-job" app-token-scope --outputs "$GH_AW_TMP/agent_output.json" --output-repo "$OUTPUT_REPO" \
-            --item-repo "$ITEM_REPO" --repo "$REPO" --stack-repo "$STACK_REPO" >> "$GITHUB_OUTPUT"
+      # minted here from checked outputs, after the agent ended and before
+      # apply uses the token. Only the mint steps get the keys.
       - name: Mint the review role's App token
         id: review-app
-        if: ${{ fromJSON(inputs.policy).apply-staged != 'true' && steps.app-scope.outputs.review-client-id != '' && steps.app-scope.outputs.review-repositories != '' }}
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ steps.app-scope.outputs.review-client-id }}
-          private-key: ${{ secrets.REVIEW_APP_KEY }}
-          skip-token-revoke: false
-          owner: ${{ steps.app-scope.outputs.review-owner }}
-          repositories: ${{ steps.app-scope.outputs.review-repositories }}
-          github-api-url: ${{ github.api_url }}
-          permission-contents: ${{ steps.app-scope.outputs.review-permission-contents }}
-          permission-issues: ${{ steps.app-scope.outputs.review-permission-issues }}
-          permission-metadata: read
-          permission-pull-requests: ${{ steps.app-scope.outputs.review-permission-pull-requests }}
+        if: ${{ fromJSON(inputs.policy).apply-staged != 'true' && inputs.role-bindings != '' && fromJSON(inputs.role-bindings).review.client_id }}
+        env:
+          APP_PRIVATE_KEY: ${{ secrets.REVIEW_APP_KEY }}
+        run: |
+          chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
+          "$RUNNER_TEMP/apply-binary/agentic-job" app-token review --outputs "$GH_AW_TMP/agent_output.json" --output-repo "$OUTPUT_REPO" \
+            --item-repo "$ITEM_REPO" --repo "$REPO" --stack-repo "$STACK_REPO"
       - name: Mint the publication role's App token
         id: publication-app
-        if: ${{ fromJSON(inputs.policy).apply-staged != 'true' && steps.app-scope.outputs.publication-client-id != '' && steps.app-scope.outputs.publication-repositories != '' }}
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ steps.app-scope.outputs.publication-client-id }}
-          private-key: ${{ secrets.PUBLICATION_APP_KEY }}
-          skip-token-revoke: false
-          owner: ${{ steps.app-scope.outputs.publication-owner }}
-          repositories: ${{ steps.app-scope.outputs.publication-repositories }}
-          github-api-url: ${{ github.api_url }}
-          permission-contents: ${{ steps.app-scope.outputs.publication-permission-contents }}
-          permission-issues: ${{ steps.app-scope.outputs.publication-permission-issues }}
-          permission-metadata: read
-          permission-pull-requests: ${{ steps.app-scope.outputs.publication-permission-pull-requests }}
+        if: ${{ fromJSON(inputs.policy).apply-staged != 'true' && inputs.role-bindings != '' && fromJSON(inputs.role-bindings).publication.client_id }}
+        env:
+          APP_PRIVATE_KEY: ${{ secrets.PUBLICATION_APP_KEY }}
+        run: |
+          chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
+          "$RUNNER_TEMP/apply-binary/agentic-job" app-token publication --outputs "$GH_AW_TMP/agent_output.json" --output-repo "$OUTPUT_REPO" \
+            --item-repo "$ITEM_REPO" --repo "$REPO" --stack-repo "$STACK_REPO"
       # Prevent a missing/misbound role from borrowing the legacy PAT. Reject
       # legacy handlers and replacement pushes before the first fork write.
-      # A minted token must cover exactly the repositories it was minted for.
+      # Check the grant receipt and repository list for each minted token.
       # Each step that reads the role tokens takes a minted one over the
       # caller's secret, as the job's env cannot name a step's output.
       - name: Check caller role credentials and routing
@@ -346,6 +324,8 @@ jobs:
         env:
           REVIEW_TOKEN: ${{ steps.review-app.outputs.token || secrets.REVIEW_TOKEN }}
           PUBLICATION_TOKEN: ${{ steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
+          REVIEW_APP_GRANT: ${{ steps.review-app.outputs.grant }}
+          PUBLICATION_APP_GRANT: ${{ steps.publication-app.outputs.grant }}
         run: |
           test "$(jq -r '.patch.commit_files == null' "$REPORT")" = true
           chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
@@ -1218,6 +1198,19 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+      - name: Revoke the apply App tokens
+        if: ${{ always() && (steps.review-app.outputs.token != '' || steps.publication-app.outputs.token != '') }}
+        continue-on-error: true
+        env:
+          REVIEW_APP_TOKEN: ${{ steps.review-app.outputs.token }}
+          PUBLICATION_APP_TOKEN: ${{ steps.publication-app.outputs.token }}
+        run: |
+          failed=0
+          for token in "$REVIEW_APP_TOKEN" "$PUBLICATION_APP_TOKEN"; do
+            APP_TOKEN="$token" "$RUNNER_TEMP/apply-binary/agentic-job" app-token revoke || failed=1
+          done
+          exit "$failed"
+
   # How an opted-in run ended, for whoever started it: the status
   # comment `notify` posted is edited to say so, or a reaction says it
   # where the caller asked for reactions alone. The results of the jobs
@@ -1235,6 +1228,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       WORKFLOW: ${{ github.workflow }}
+      STATUS_REPO: ${{ fromJSON(inputs.policy).notify-repo }}
     steps:
       # The pieces must be one commit's: a policy call pinned elsewhere
       # would have this commit's code check (or apply) the settings,
@@ -1350,14 +1344,25 @@ jobs:
           artifact-ids: ${{ fromJSON(inputs.policy).binary-artifact-id }}
           path: ${{ runner.temp }}/conclude-binary
           digest-mismatch: error
+      - name: Mint the status App token
+        id: status-app
+        if: ${{ fromJSON(inputs.role-bindings || '{}').status.client_id && ((fromJSON(inputs.policy).notify == 'comment' && fromJSON(inputs.policy).notified == 'true') || (needs.apply.outputs.missing-data == 'true' && fromJSON(inputs.policy).notify-item != '' && fromJSON(inputs.policy).notify-item != '*')) }}
+        continue-on-error: true
+        env:
+          APPLY_ROLE_BINDINGS: ${{ inputs.role-bindings }}
+          APP_PRIVATE_KEY: ${{ secrets.STATUS_APP_KEY }}
+        run: |
+          chmod +x "$RUNNER_TEMP/conclude-binary/agentic-job"
+          "$RUNNER_TEMP/conclude-binary/agentic-job" app-token status --item-repo "$STATUS_REPO"
       - name: Edit the status comment
         if: ${{ (fromJSON(inputs.policy).notify == 'comment' && fromJSON(inputs.policy).notified == 'true') || (needs.apply.outputs.missing-data == 'true' && fromJSON(inputs.policy).notify-item != '' && fromJSON(inputs.policy).notify-item != '*') }}
         continue-on-error: true
         env:
           ITEM: ${{ fromJSON(inputs.policy).notify-item }}
-          REPO: ${{ fromJSON(inputs.policy).notify-repo }}
+          REPO: ${{ env.STATUS_REPO }}
           APPLY_ROLE_BINDINGS: ${{ inputs.role-bindings }}
-          STATUS_TOKEN: ${{ inputs.role-bindings == '' && secrets.SAFE_OUTPUTS_PAT || inputs.role-bindings != '' && secrets.STATUS_TOKEN || '' }}
+          STATUS_TOKEN: ${{ steps.status-app.outputs.token || inputs.role-bindings == '' && secrets.SAFE_OUTPUTS_PAT || inputs.role-bindings != '' && !fromJSON(inputs.role-bindings).status.client_id && secrets.STATUS_TOKEN || '' }}
+          STATUS_APP_GRANT: ${{ steps.status-app.outputs.grant }}
           # Only with `notify: comment`: a missing-data status otherwise keeps to the marked comment.
           STATUS_COMMENT: ${{ fromJSON(inputs.policy).notify == 'comment' && fromJSON(inputs.policy).status-comment || '' }}
           STATUS_COMMENT_MODE: ${{ fromJSON(inputs.policy).status-comment-mode || 'edit' }}
@@ -1370,6 +1375,12 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/conclude-binary/agentic-job"
           "$RUNNER_TEMP/conclude-binary/agentic-job" status
+      - name: Revoke the status App token
+        if: ${{ always() && steps.status-app.outputs.token != '' }}
+        continue-on-error: true
+        env:
+          APP_TOKEN: ${{ steps.status-app.outputs.token }}
+        run: '"$RUNNER_TEMP/conclude-binary/agentic-job" app-token revoke'
       # A notify that failed before it found what to react to leaves no
       # id: nothing is reacted to then, and notify's failure says why.
       - name: A reaction that says how it ended

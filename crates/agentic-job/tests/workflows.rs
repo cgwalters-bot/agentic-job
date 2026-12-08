@@ -732,10 +732,14 @@ fn role_and_legacy_workflow_credential_expressions() {
         }
     }
     for (expression, role) in expressions {
-        // Publication's App token, minted only in role mode, comes first.
-        let minting = expression.contains("steps.publication-app.outputs.token");
-        assert_eq!(minting, role == "PUBLICATION_TOKEN", "{expression}");
-        for (configured, minted) in [(false, ""), (true, ""), (true, "minted-credential")] {
+        let minting = expression.contains("-app.outputs.token");
+        assert_eq!(minting, role != "PUSH_TOKEN", "{expression}");
+        for (configured, status_app, minted) in [
+            (false, false, ""),
+            (true, false, ""),
+            (true, true, ""),
+            (true, true, "minted-credential"),
+        ] {
             for pat in [None, Some(""), Some("legacy-credential")] {
                 for selected in ["", "role-credential"] {
                     // Evaluate the actual Actions boolean selection, not a
@@ -746,14 +750,16 @@ fn role_and_legacy_workflow_credential_expressions() {
                         .strip_suffix(" }}")
                         .unwrap()
                         .replace("inputs.role-bindings", "inputs.bindings")
-                        .replace("steps.publication-app", "steps.publication_app");
+                        .replace("steps.publication-app", "steps.publication_app")
+                        .replace("steps.status-app", "steps.status_app");
                     let data = serde_json::json!({
-                        "bindings": if configured { "configured" } else { "" },
+                        "bindings": if configured { serde_json::json!({"status": {"client_id": status_app.then_some("Example")}}).to_string() } else { String::new() },
                         "secrets": {"SAFE_OUTPUTS_PAT": pat, role: selected},
-                        "steps": {"publication_app": {"outputs": {"token": minted}}},
+                        "steps": {"publication_app": {"outputs": {"token": minted}},
+                            "status_app": {"outputs": {"token": minted}}},
                     });
                     let script = format!(
-                        "const d=JSON.parse(process.argv[1]); const inputs=d, secrets=d.secrets, steps=d.steps, github={{token:'job-token'}}; process.stdout.write(JSON.stringify({expression}));"
+                        "const d=JSON.parse(process.argv[1]); const fromJSON=JSON.parse, inputs=d, secrets=d.secrets, steps=d.steps, github={{token:'job-token'}}; process.stdout.write(JSON.stringify({expression}));"
                     );
                     let result = Command::new("node")
                         .args(["-e", &script, &data.to_string()])
@@ -762,6 +768,8 @@ fn role_and_legacy_workflow_credential_expressions() {
                     assert!(result.status.success(), "{result:?}");
                     let expected = if configured && minting && !minted.is_empty() {
                         minted
+                    } else if role == "STATUS_TOKEN" && status_app {
+                        ""
                     } else if configured {
                         selected
                     } else if role == "STATUS_TOKEN" {
@@ -838,27 +846,15 @@ fn caller_role_credentials_stay_out_of_agent_and_check_jobs() {
             .collect();
         assert_eq!(status.len(), 1, "{file}: {step}");
         assert_eq!(
-            status[0]["env"]["STATUS_TOKEN"].as_str(),
-            Some(
-                "${{ inputs.role-bindings == '' && secrets.SAFE_OUTPUTS_PAT || inputs.role-bindings != '' && secrets.STATUS_TOKEN || '' }}"
-            )
-        );
-        assert_eq!(
             status[0]["env"]["APPLY_ROLE_BINDINGS"].as_str(),
             Some("${{ inputs.role-bindings }}")
         );
     }
 }
 
-/// The App keys reach apply's mint steps alone, which ask for named
-/// repositories and permissions with gh-aw's pinned action before the
-/// role credentials are checked, and every later step that reads a role
-/// token takes the minted one first.
+/// Confine App keys to mint steps and check the grants before writes.
 #[test]
-fn app_tokens_are_minted_in_apply_alone() {
-    use agentic_job::apply::app_token::PERMISSIONS;
-    // gh-aw's pin of actions/create-github-app-token v3.4.0 at the commit cited on #5338.
-    const ACTION: &str = "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc";
+fn app_tokens_are_minted_and_revoked_in_their_own_jobs() {
     let wrapper = definition("agentic-job.yml");
     let wrapper_text = workflow("agentic-job.yml");
     let apply = definition("apply.yml");
@@ -888,47 +884,28 @@ fn app_tokens_are_minted_in_apply_alone() {
         assert_eq!(apply_text.matches(&reference).count(), 1, "{secret}");
         let id = format!("{prefix}-app");
         let mint = &steps[position(&id)];
-        assert!(position("app-scope") < position(&id) && position(&id) < check);
-        assert_eq!(mint["uses"].as_str(), Some(ACTION));
-        let scope = |output: &str| format!("${{{{ steps.app-scope.outputs.{prefix}-{output} }}}}");
+        assert!(position(&id) < check);
+        assert_eq!(
+            mint["env"]["APP_PRIVATE_KEY"].as_str(),
+            Some(reference.as_str())
+        );
+        assert!(
+            mint["run"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("app-token {prefix} --outputs"))
+        );
         assert_eq!(
             mint["if"].as_str().unwrap(),
             format!(
-                "${{{{ fromJSON(inputs.policy).apply-staged != 'true' && steps.app-scope.outputs.{prefix}-client-id != '' && steps.app-scope.outputs.{prefix}-repositories != '' }}}}"
+                "${{{{ fromJSON(inputs.policy).apply-staged != 'true' && inputs.role-bindings != '' && fromJSON(inputs.role-bindings).{prefix}.client_id }}}}"
             )
         );
-        let mut expected = vec![
-            ("client-id".to_owned(), scope("client-id")),
-            ("private-key".to_owned(), reference.clone()),
-            ("skip-token-revoke".to_owned(), "false".to_owned()),
-            ("owner".to_owned(), scope("owner")),
-            ("repositories".to_owned(), scope("repositories")),
-            (
-                "github-api-url".to_owned(),
-                "${{ github.api_url }}".to_owned(),
-            ),
-        ];
-        for name in PERMISSIONS {
-            let value = if *name == "metadata" {
-                "read".to_owned()
-            } else {
-                scope(&format!("permission-{name}"))
-            };
-            expected.push((format!("permission-{name}"), value));
-        }
-        let with: Vec<(String, String)> = mint["with"]
-            .as_hash()
-            .unwrap()
-            .iter()
-            .map(|(key, value)| {
-                let value = value
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| value.as_bool().map(|b| b.to_string()));
-                (key.as_str().unwrap().to_owned(), value.unwrap())
-            })
-            .collect();
-        assert_eq!(with, expected, "{id}");
+        let key = format!("{}_APP_GRANT", prefix.to_ascii_uppercase());
+        assert_eq!(
+            steps[check]["env"][key.as_str()].as_str().unwrap(),
+            format!("${{{{ steps.{id}.outputs.grant }}}}")
+        );
     }
     // Each step after the mints that reads the role tokens takes the
     // minted one over the caller's secret.
@@ -963,6 +940,75 @@ fn app_tokens_are_minted_in_apply_alone() {
             .unwrap()
             .contains(r#"--item-repo "$ITEM_REPO" --repo "$REPO" --stack-repo "$STACK_REPO""#)
     );
+    let revoke = steps.last().unwrap();
+    assert_eq!(revoke["name"].as_str(), Some("Revoke the apply App tokens"));
+    assert!(revoke["if"].as_str().unwrap().contains("always()"));
+    assert!(revoke["run"].as_str().unwrap().contains("app-token revoke"));
+
+    let secret = "${{ secrets.STATUS_APP_KEY }}";
+    for (call, file, job, comment, gate) in [
+        (
+            "policy",
+            "policy.yml",
+            "notify",
+            "A comment that says the run started",
+            "inputs.notify == 'comment' && steps.target.outputs.item != ''",
+        ),
+        (
+            "apply",
+            "apply.yml",
+            "conclude",
+            "Edit the status comment",
+            "needs.apply.outputs.missing-data == 'true'",
+        ),
+    ] {
+        assert_eq!(
+            wrapper["jobs"][call]["secrets"]["STATUS_APP_KEY"].as_str(),
+            Some(secret)
+        );
+        assert_eq!(workflow(file).matches(secret).count(), 1);
+        let doc = definition(file);
+        let status_job = &doc["jobs"][job];
+        let steps = status_job["steps"].as_vec().unwrap();
+        let adjacent = steps
+            .windows(3)
+            .find(|steps| steps[1]["name"].as_str() == Some(comment))
+            .unwrap();
+        let [mint, write, revoke] = adjacent else {
+            unreachable!()
+        };
+        assert_eq!(mint["id"].as_str(), Some("status-app"));
+        assert_eq!(mint["env"]["APP_PRIVATE_KEY"].as_str(), Some(secret));
+        let condition = mint["if"].as_str().unwrap();
+        assert!(condition.contains("fromJSON(inputs.role-bindings || '{}').status.client_id"));
+        assert!(condition.contains(gate));
+        assert!(
+            mint["run"]
+                .as_str()
+                .unwrap()
+                .contains(r#"app-token status --item-repo "$STATUS_REPO""#)
+        );
+        assert_eq!(
+            write["env"]["REPO"].as_str(),
+            Some("${{ env.STATUS_REPO }}")
+        );
+        assert_eq!(
+            write["env"]["STATUS_APP_GRANT"].as_str(),
+            Some("${{ steps.status-app.outputs.grant }}")
+        );
+        assert_eq!(
+            revoke["if"].as_str(),
+            Some("${{ always() && steps.status-app.outputs.token != '' }}")
+        );
+        assert_eq!(
+            revoke["env"]["APP_TOKEN"].as_str(),
+            Some("${{ steps.status-app.outputs.token }}")
+        );
+        assert!(status_job["outputs"]["token"].is_badvalue());
+    }
+    for job in ["agent", "check"] {
+        assert!(wrapper["jobs"][job]["secrets"]["STATUS_APP_KEY"].is_badvalue());
+    }
 }
 
 /// Runs the actual workflow or composite step, without job credentials or
@@ -4216,7 +4262,7 @@ fn no_result_reports_keep_notification_opt_outs_and_fixed_targets() {
     }
     assert_eq!(
         status["env"]["REPO"].as_str(),
-        Some("${{ fromJSON(inputs.policy).notify-repo }}")
+        Some("${{ env.STATUS_REPO }}")
     );
     assert_eq!(
         status["env"]["ITEM"].as_str(),
@@ -6090,7 +6136,7 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
             r"fromJSON\(inputs.policy\).notify != 'none' && fromJSON\(inputs.policy\).notified == 'true'",
             r"REPO: \$\{\{ fromJSON\(inputs.policy\).notify-repo \}\}",
             r#"conclude-binary/agentic-job" status\n"#,
-            r"STATUS_TOKEN: \$\{\{ inputs.role-bindings == '' && secrets.SAFE_OUTPUTS_PAT \|\| inputs.role-bindings != '' && secrets.STATUS_TOKEN \|\| '' \}\}",
+            r"STATUS_TOKEN: \$\{\{ steps.status-app.outputs.token \|\| inputs.role-bindings == '' && secrets.SAFE_OUTPUTS_PAT ",
         ],
         &["Post the refusal to the comment target"],
     ),

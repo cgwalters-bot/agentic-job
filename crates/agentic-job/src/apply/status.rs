@@ -378,6 +378,13 @@ pub fn run(_args: &Args) -> Result<Exit> {
     };
     let github = super::github::from_role_env(super::roles::Role::Status, token)?
         .with_max_response(MAX_PAGE_BYTES);
+    if let Some(credentials) = super::roles::read(&get)?
+        && let Some(scope) = super::app_token::status_scope(&credentials, &status.repo)?
+    {
+        let role = super::roles::Role::Status;
+        super::app_token::mint::check_grant(role, &scope, &credentials[&role].token)?;
+        super::app_token::check_repositories(role, &scope, &|path| github.get(path))?;
+    }
     // The credential's identity plus the marker keeps copied markers from
     // redirecting edits.
     let author = if configured {

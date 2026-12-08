@@ -660,6 +660,7 @@ jobs:
   # no token reaches it, and nothing is written to a real forge. Both
   # checkouts must be at apply.yml's pins (the test refuses others), so
   # bump these with them and record the corpus again (`just publication-corpus`).
+  # The Go permission builders at the same gh-aw pin need the full checkout.
   publication:
     needs: changes
     if: ${{ needs.changes.outputs.full == 'true' }}
@@ -674,7 +675,6 @@ jobs:
           repository: github/gh-aw
           ref: 462ed682857c4ab64d40f2c85e3738fa27834839
           path: gh-aw
-          sparse-checkout: actions/setup/js
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -691,6 +691,10 @@ jobs:
         run: cargo test --locked -p safe-outputs --lib collect::sanitize::tests::matches_gh_aw_sanitizer_core -- --ignored --exact
         env:
           AGENTIC_JOB_TEST_GH_AW: ${{ github.workspace }}/gh-aw
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: gh-aw/go.mod
+          cache: false
       - run: cargo test --locked --test publication -- --ignored
         env:
           AGENTIC_JOB_TEST_GH_AW: ${{ github.workspace }}/gh-aw

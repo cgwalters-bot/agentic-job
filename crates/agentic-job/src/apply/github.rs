@@ -22,13 +22,18 @@ pub(super) fn from_role_env(role: Role, var: &str) -> Result<Github> {
     let bindings = roles::read(&|key| std::env::var(key).ok())?;
     let api = std::env::var(API_URL_VAR).unwrap_or_else(|_| DEFAULT_API.to_owned());
     if let Some(bindings) = bindings {
+        let separate_status_mint = bindings[&Role::Status].identity.client_id.is_some();
         let client = Github::new(&api, String::new(), super::PROVENANCE)?
             .warning_with(warn)
             .with_roles(bindings);
-        // Apply validates the complete set before any fork or other write.
-        // Status jobs deliberately receive only the status credential.
+        // Apply validates its credentials before any write. An opted-in
+        // status App is minted and validated only in the status jobs.
         for checked in Role::ALL {
-            if role != Role::Status || checked == Role::Status {
+            if if role == Role::Status {
+                checked == Role::Status
+            } else {
+                checked != Role::Status || !separate_status_mint
+            } {
                 client.for_role(checked)?.check_identity()?;
             }
         }

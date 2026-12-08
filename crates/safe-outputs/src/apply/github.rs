@@ -218,7 +218,7 @@ pub fn is_transient(err: &anyhow::Error) -> bool {
     }
     err.downcast_ref::<Refused>().is_some_and(|refused| {
         let message = refused.message.trim_start().to_lowercase();
-        TRANSIENT_STATUSES.contains(&refused.status)
+        refused.has_transient_status()
             || message.starts_with("<!doctype html")
             || TRANSIENT_MESSAGES
                 .iter()
@@ -297,6 +297,11 @@ fn retry_failure(
 }
 
 impl Refused {
+    /// Whether the HTTP status itself is transient, regardless of the body.
+    pub fn has_transient_status(&self) -> bool {
+        TRANSIENT_STATUSES.contains(&self.status)
+    }
+
     /// The refusal TEXT says, which a forge's JSON error words with
     /// `message`, any `errors` and a `documentation_url`.
     fn of(status: u16, text: &str) -> Self {

@@ -2003,6 +2003,76 @@ fn checkout(var: &str, want: &str) -> PathBuf {
     path
 }
 
+#[test]
+#[ignore = "needs Go and the pinned gh-aw checkout; CI's publication job runs it"]
+fn app_token_permissions_match_pinned_builders() {
+    use agentic_job::apply::app_token::handler_permissions;
+
+    let gh_aw = checkout(GH_AW_VAR, pins()["gh_aw"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    let local: std::collections::BTreeMap<_, _> = handler_permissions()
+        .map(|(name, needs)| {
+            (
+                name,
+                needs
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = dir.path().join("overlay.json");
+    let virtual_test = gh_aw.join("pkg/workflow/agentic_job_app_token_permissions_test.go");
+    let test =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/app_token_permissions_test.go");
+    std::fs::write(
+        &overlay,
+        json!({"Replace": {virtual_test.to_str().unwrap(): test}}).to_string(),
+    )
+    .unwrap();
+    let out = Command::new("go")
+        .current_dir(gh_aw)
+        .env(
+            "AGENTIC_JOB_PERMISSION_HANDLERS",
+            local.keys().copied().collect::<Vec<_>>().join(" "),
+        )
+        .args(["test", "-mod=readonly", "-count=1", "-v", "-overlay"])
+        .arg(overlay)
+        .args(["./pkg/workflow", "-run", "^TestAgenticJobAppPermissions$"])
+        .output()
+        .expect("run gh-aw's permission builders");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut upstream: Value = serde_json::from_str(
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("AGENTIC_JOB_PERMISSIONS="))
+            .unwrap(),
+    )
+    .unwrap();
+    // gh-aw pushes and falls back to an issue by default. We do neither
+    // with the publication token, but do read contents for PR creation.
+    assert_eq!(
+        upstream["create_pull_request"],
+        json!({"contents":"write", "issues":"write", "pull-requests":"write"})
+    );
+    upstream["create_pull_request"] = json!({"contents":"read", "pull-requests":"write"});
+    // Fork-push handles the branch and its admission checks. Publication
+    // only changes the existing pull request's draft/ready state.
+    assert_eq!(
+        upstream["push_to_pull_request_branch"],
+        json!({"administration":"read", "contents":"write", "pull-requests":"write"})
+    );
+    upstream["push_to_pull_request_branch"] = json!({"pull-requests":"write"});
+    assert_eq!(upstream, json!(local));
+}
+
 /// Keep CI diagnostics useful without letting a large golden swamp the log.
 fn drift_diff(expected: &Path, actual: &Path) -> String {
     const MAX_LINES: usize = 120;

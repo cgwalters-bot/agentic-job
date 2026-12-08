@@ -81,6 +81,7 @@ pub fn run(args: &Args) -> Result<Exit> {
             "a secondary pull request needs a user's publication token, not an App's"
         );
         for (role, scope) in &scopes {
+            app_token::mint::check_grant(*role, scope, &credentials[role].token)?;
             let minted = github.for_role(*role)?;
             app_token::check_repositories(*role, scope, &|path| minted.get(path))?;
         }

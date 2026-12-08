@@ -29,7 +29,7 @@ on:
         type: string
         default: ""
       role-bindings:
-        description: Caller-only apply role identities; status uses STATUS_TOKEN instead of the legacy PAT
+        description: Caller-only apply role identities; status uses its own token or mints with an App client_id
         type: string
         default: ""
       id:
@@ -353,6 +353,9 @@ on:
     secrets:
       STATUS_TOKEN:
         description: Status role credential, only passed to notify
+        required: false
+      STATUS_APP_KEY:
+        description: Private key of the status role's App, for notify's mint step only
         required: false
       SAFE_OUTPUTS_PAT:
         description: Optional apply credential, for opted-in status comments and `require-safe-outputs-pat`
@@ -1278,6 +1281,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       WORKFLOW: ${{ github.workflow }}
+      STATUS_REPO: ${{ needs.policy.outputs.item != '' && github.repository || inputs.item-repo || inputs.output-repo || github.repository }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1321,6 +1325,16 @@ jobs:
             review_comment) path="pulls/comments/$ID/reactions" ;;
           esac
           gh api -X POST "repos/$GITHUB_REPOSITORY/$path" -f content=eyes --jq .content
+      - name: Mint the status App token
+        id: status-app
+        if: ${{ inputs.notify == 'comment' && steps.target.outputs.item != '' && fromJSON(inputs.role-bindings || '{}').status.client_id }}
+        continue-on-error: true
+        env:
+          APPLY_ROLE_BINDINGS: ${{ inputs.role-bindings }}
+          APP_PRIVATE_KEY: ${{ secrets.STATUS_APP_KEY }}
+        run: |
+          chmod +x notify-bin/agentic-job
+          notify-bin/agentic-job app-token status --item-repo "$STATUS_REPO"
       - name: A comment that says the run started
         id: comment
         if: ${{ inputs.notify == 'comment' }}
@@ -1329,11 +1343,18 @@ jobs:
           ITEM: ${{ steps.target.outputs.item }}
           WHAT: ${{ steps.target.outputs.what }}
           TEXT: ⏳ [${{ github.workflow }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) is running.
-          REPO: ${{ needs.policy.outputs.item != '' && github.repository || inputs.item-repo || inputs.output-repo || github.repository }}
+          REPO: ${{ env.STATUS_REPO }}
           APPLY_ROLE_BINDINGS: ${{ inputs.role-bindings }}
-          STATUS_TOKEN: ${{ inputs.role-bindings == '' && secrets.SAFE_OUTPUTS_PAT || inputs.role-bindings != '' && secrets.STATUS_TOKEN || '' }}
+          STATUS_TOKEN: ${{ steps.status-app.outputs.token || inputs.role-bindings == '' && secrets.SAFE_OUTPUTS_PAT || inputs.role-bindings != '' && !fromJSON(inputs.role-bindings).status.client_id && secrets.STATUS_TOKEN || '' }}
+          STATUS_APP_GRANT: ${{ steps.status-app.outputs.grant }}
           STATUS_COMMENT: ${{ inputs.status-comment }}
           STATUS_COMMENT_MODE: ${{ inputs.status-comment-mode }}
         run: |
           chmod +x notify-bin/agentic-job
           notify-bin/agentic-job status | tee -a "$GITHUB_OUTPUT"
+      - name: Revoke the status App token
+        if: ${{ always() && steps.status-app.outputs.token != '' }}
+        continue-on-error: true
+        env:
+          APP_TOKEN: ${{ steps.status-app.outputs.token }}
+        run: notify-bin/agentic-job app-token revoke

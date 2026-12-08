@@ -1,12 +1,11 @@
 //! `agentic-job app-token-scope`: what each role bound to an App
 //! (`client_id` in the caller's role bindings) may do with the
 //! installation token apply mints for it, from the checked outputs, for
-//! apply.yml's mint steps (docs/workflow.md#app-installation-tokens).
-//! Every token names its repositories and permissions: an empty
-//! `repositories` or no `permission-*` input would have the mint action
-//! cover the whole installation, with every permission the App has.
-//! After the mint, `check-apply-token` holds each token's repositories to
-//! the same list ([`check_repositories`]) before anything is written.
+//! the trusted mint steps (docs/workflow.md#app-installation-tokens).
+//! Every mint names its repositories and permissions to avoid granting
+//! the whole installation when a scope is omitted.
+
+pub mod mint;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -18,9 +17,7 @@ use super::github::is_repo;
 use super::roles::{self, Credential, Role};
 use crate::exit::Exit;
 
-/// The `permission-*` inputs apply.yml's mint steps pass, in its words
-/// (`actions/create-github-app-token`'s, hyphens for underscores); a
-/// scope names no other.
+/// Permissions in workflow spelling (hyphens rather than underscores).
 pub const PERMISSIONS: &[&str] = &["contents", "issues", "metadata", "pull-requests"];
 
 /// Every token can read its repositories' metadata, as GitHub grants an
@@ -52,13 +49,11 @@ enum Place {
 type Needs = &'static [(&'static str, &'static str)];
 
 /// What each native handler's role needs, from gh-aw's
-/// `PermissionBuilder`s (pkg/workflow/safe_output_handlers.go at the
-/// commit cited on #5338) with their default settings, but for
-/// `create_pull_request`: gh-aw's handler pushes the branch with the token
-/// and asks for `contents: write`, where apply pushes with the fork-push
-/// role's and opens the pull request alone. A push needs publication's
-/// `pull-requests: write` too, for `push finish` to mark the pull request
-/// ready or a draft.
+/// `PermissionBuilder`s at apply.yml's pin with their default settings.
+/// Apply does not fall back to an issue from a pull request, and pushes
+/// with the fork-push role, so publication reads contents but cannot
+/// write them. For a branch push, publication only marks the pull request
+/// ready or a draft (`push finish`).
 const TABLE: &[(&str, Role, Place, Needs)] = &[
     (
         "add_comment",
@@ -153,12 +148,39 @@ pub struct Scope {
 }
 
 pub fn run(args: &Args) -> Result<Exit> {
-    let credentials = roles::read(&|key| std::env::var(key).ok())?
-        .context("app-token-scope needs the caller's role bindings")?;
-    let items = read_items(&args.outputs)?;
-    let scopes = scopes(&credentials, &items, &args.output_repo, &args.places)?;
-    print!("{}", outputs(&scopes));
+    print!("{}", outputs(&apply_scopes(args)?));
     Ok(Exit::Success)
+}
+
+fn apply_scopes(args: &Args) -> Result<BTreeMap<Role, Scope>> {
+    let credentials = roles::read(&|key| std::env::var(key).ok())?
+        .context("App token scope needs the caller's role bindings")?;
+    let items = read_items(&args.outputs)?;
+    scopes(&credentials, &items, &args.output_repo, &args.places)
+}
+
+pub fn status_scope(credentials: &BTreeMap<Role, Credential>, repo: &str) -> Result<Option<Scope>> {
+    credentials[&Role::Status]
+        .identity
+        .client_id
+        .as_deref()
+        .map(|client_id| {
+            // The issue-comment API accepts Issues: write for both issue and PR comments.
+            scope(
+                Role::Status,
+                client_id,
+                &[repo],
+                BTreeMap::from([METADATA, ("issues", "write")]),
+            )
+        })
+        .transpose()
+}
+
+/// Per-handler permissions before adding the implicit installation metadata grant.
+pub fn handler_permissions() -> impl Iterator<Item = (&'static str, Needs)> {
+    TABLE
+        .iter()
+        .map(|(handler, _, _, needs)| (*handler, *needs))
 }
 
 /// The output types of the checked request file at PATH.
@@ -189,6 +211,7 @@ pub fn scopes(
 ) -> Result<BTreeMap<Role, Scope>> {
     let minted: Vec<(Role, &str)> = credentials
         .iter()
+        .filter(|(role, _)| matches!(role, Role::Review | Role::Publication))
         .filter_map(|(role, c)| Some((*role, c.identity.client_id.as_deref()?)))
         .collect();
     if minted.is_empty() {
@@ -459,7 +482,7 @@ mod tests {
     #[test]
     fn the_table_names_only_the_mint_steps_permissions() {
         for (output, role, _, needs) in TABLE {
-            assert!(role.mints(), "{output}");
+            assert!(matches!(role, Role::Review | Role::Publication), "{output}");
             for (name, level) in *needs {
                 assert!(PERMISSIONS.contains(name), "{output}: {name}");
                 assert!(["read", "write"].contains(level), "{output}: {level}");

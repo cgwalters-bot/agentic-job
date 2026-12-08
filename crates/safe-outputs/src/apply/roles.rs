@@ -49,14 +49,6 @@ impl Role {
         }
     }
 
-    /// Whether apply may mint this role's token from an App. Fork-push
-    /// pushes to a fork of the user `GET /user` names, which an
-    /// installation has none of; status is written from jobs that do
-    /// not mint (policy's notify and apply's conclude).
-    pub fn mints(self) -> bool {
-        matches!(self, Self::Review | Self::Publication)
-    }
-
     /// OP's role, by its kind alone, as [`Self::output`] routes requests.
     pub fn op(op: &Op) -> Self {
         match op {
@@ -119,8 +111,8 @@ pub fn read(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<BTreeMap<Role
         );
         if let Some(client_id) = &identity.client_id {
             ensure!(
-                role.mints(),
-                "role {role:?} cannot have a client_id: only review and publication tokens are minted"
+                role != Role::ForkPush,
+                "role {role:?} cannot have a client_id: fork pushes need a user token"
             );
             ensure!(
                 identity.app_id.is_some(),
@@ -670,11 +662,18 @@ mod tests {
                 ),
                 true,
             ),
-            // Only review and publication are minted.
+            // Status can mint, but a fork push still needs a user.
             (
                 mapping.to_string().replace(
                     "\"app_id\":11",
                     "\"app_id\":11,\"client_id\":\"Iv23liExample0\"",
+                ),
+                true,
+            ),
+            (
+                mapping.to_string().replace(
+                    "\"fork_push\":{\"actor_id\":3}",
+                    "\"fork_push\":{\"actor_id\":3,\"app_id\":13,\"client_id\":\"Iv23liExample0\"}",
                 ),
                 false,
             ),
