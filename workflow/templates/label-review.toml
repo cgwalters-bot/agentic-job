@@ -1,0 +1,22 @@
+# Set repos to the exact OWNER/REPO in the caller's trusted configuration.
+hosts = ["github.com"]
+repos = []
+bases = ["main"]
+max_outputs = 5
+max_patch_bytes = 1048576
+max_patch_files = 50
+
+[github.outputs]
+create_pull_request = { max = 1 }
+add_comment = { max = 1 }
+noop = { max = 1 }
+missing_tool = { max = 3 }
+missing_data = { max = 3 }
+
+[github.trigger]
+events = ["issues", "pull_request_target"]
+roles = ["admin", "maintain", "write"]
+bots = []
+forks = false
+commands = []
+labels = ["agent-review"]

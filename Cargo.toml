@@ -7,7 +7,6 @@ version = "0.6.24"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/cgwalters-forge/agentic-job"
 publish = false
 
 # Shared by every crate, so a version is chosen once.

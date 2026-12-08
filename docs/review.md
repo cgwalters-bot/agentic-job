@@ -327,10 +327,11 @@ jobs:
       SAFE_OUTPUTS_PAT: ${{ secrets.SAFE_OUTPUTS_PAT }}
 ```
 
-Copy [`workflow/review.toml`](../workflow/review.toml),
-[`workflow/review-command.toml`](../workflow/review-command.toml) and
-[`workflow/review.md`](../workflow/review.md) to the same paths. In **both**
-bounds files, name your repository and your
+Install the [`review.toml`](../workflow/templates/review.toml) and
+[`review-command.toml`](../workflow/templates/review-command.toml) templates in
+`workflow/` on the protected branch of your caller, beside a copy of
+[`workflow/review.md`](../workflow/review.md). In **both**
+bounds files, name your exact repository and your
 [escalation label](#bounded-security-escalation), and create that label:
 
 ```toml

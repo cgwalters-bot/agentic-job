@@ -16,8 +16,9 @@ produced before anything with a write token acts on it.
 
 To harden a job without an agent, start with a fresh, trusted runner from the
 [host guide](../docs/secure-host.md#example-harden-a-deterministic-job).
-Replace `COMMIT` with a reviewed commit and `make check` with your test
-command. Install any system packages before hardening the runner.
+Replace `SOURCE_OWNER/SOURCE_REPO` with the repository publishing the action,
+`COMMIT` with a reviewed commit and `make check` with your test command.
+Install any system packages before hardening the runner.
 
 ```yaml
 on: pull_request
@@ -30,7 +31,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: cgwalters-forge/agentic-job/secure-host@COMMIT
+      - uses: SOURCE_OWNER/SOURCE_REPO/secure-host@COMMIT
         with:
           egress: write-policy
       - run: make check

@@ -1077,7 +1077,7 @@ jobs:
       proposals-artifact: board-proposals
 ```
 
-Copy the [shipped bounds file](../.github/agentic-job/allow.toml) to the path
+Copy the [bounds template](../workflow/templates/allow.toml) to the path
 above, set its `repos` and the call's `repo` to your repository, and
 replace `COMMIT` with a reviewed commit. Put these jobs in a workflow with
 your chosen trigger. The producer above sends a noop; replace it with your
@@ -1417,27 +1417,28 @@ with their copy lists below, and a dedicated review caller:
   weekly run with no item, so `comment-target` names where a comment
   goes.
 
-Copy each selected caller and its companion files to the **same paths** in
-your repository:
+Copy each selected caller and its companion files to the paths shown in your
+repository. Install the bounds from the linked templates, not from this
+deployment's live allowlists:
 
 - **Slash command:** [`.github/workflows/example-command.yml`](../.github/workflows/example-command.yml),
-  [`.github/agentic-job/allow.toml`](../.github/agentic-job/allow.toml),
+   [bounds template](../workflow/templates/allow.toml) at `.github/agentic-job/allow.toml`,
   [`.github/agentic-job/hosted.toml`](../.github/agentic-job/hosted.toml) and
   [`.github/agentic-job/e2e/event.sh`](../.github/agentic-job/e2e/event.sh).
 - **Label:** [`.github/workflows/example-pull-request.yml`](../.github/workflows/example-pull-request.yml),
-  [`workflow/label-review.toml`](../workflow/label-review.toml),
+   [label bounds template](../workflow/templates/label-review.toml) at `workflow/label-review.toml`,
   [`.github/agentic-job/hosted.toml`](../.github/agentic-job/hosted.toml) and
   [`.github/agentic-job/e2e/event.sh`](../.github/agentic-job/e2e/event.sh).
   Create the `agent-review` label before using it. For issues as well as
   pull requests, use the [label caller in events.md](events.md#label-caller-and-activation-step).
 - **Schedule:** [`.github/workflows/example-schedule.yml`](../.github/workflows/example-schedule.yml),
-  [`.github/agentic-job/allow.toml`](../.github/agentic-job/allow.toml) and
+   [bounds template](../workflow/templates/allow.toml) at `.github/agentic-job/allow.toml` and
   [`.github/agentic-job/hosted.toml`](../.github/agentic-job/hosted.toml).
   Set `comment-target` to an existing issue in your repository. This caller
   uses the scripted agent's built-in file-changing session, not a setup script.
 - **Dedicated review:** [`.github/workflows/review.yml`](../.github/workflows/review.yml),
-  [`workflow/review.toml`](../workflow/review.toml),
-  [`workflow/review-command.toml`](../workflow/review-command.toml) and
+   [automatic bounds template](../workflow/templates/review.toml) at `workflow/review.toml`,
+   [command bounds template](../workflow/templates/review-command.toml) at `workflow/review-command.toml` and
   [`workflow/review.md`](../workflow/review.md).
   This runs on pull request events or `/review`, not a label, with a real
   agent. Unlike the others, `review.yml` composes `policy.yml`, `check.yml`

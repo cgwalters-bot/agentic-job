@@ -36,7 +36,8 @@ CI, whose [ci.yml](../.github/workflows/ci.yml) and
 | Check | Needs |
 | --- | --- |
 | Sandbox and secure-host tests (ignored `sandbox_fresh`, `sandbox_host`) | a fresh disposable machine with root and systemd; they change users, sudo, services and firewall rules |
-| Corpus and parity tests | the pinned old-tree and gh-aw checkouts |
+| Pinned handler and parity tests | the gh-aw checkout at the commits in CI |
+| Deployment replays | the historical old-tree and agent-board checkouts configured below |
 | Validation regeneration | gh-aw's compiled workflows |
 | Release-pin and proxy hash checks | downloads of published binaries and wheels |
 | End-to-end jobs | write access to a forge |
@@ -44,6 +45,20 @@ CI, whose [ci.yml](../.github/workflows/ci.yml) and
 Never run destructive host setup, the ignored sandbox tests or secure-host
 examples inside an existing sandbox, and do not broaden network access from
 one to make a check run.
+
+### Optional corpus replays
+
+Ordinary CI runs the pinned gh-aw handler and parity tests. To run the
+historical replays as well, add your exact `OWNER/REPO` key to
+[`.github/agentic-job/corpus.json`](../.github/agentic-job/corpus.json) on the
+protected `main` branch. Its `old-tree` and `agent-board` entries each take a public
+`repository` and a reviewed 40-character commit `ref`. Only configure the
+replays you intend to run: their checkouts contain code that the tests execute,
+not just data. CI validates proposed pins but selects test code from the base
+commit for pull requests and merge groups targeting `main`. On pushes to
+`main` it uses the landed configuration. If you configure a replay, checkout
+and test failures fail CI. The historical replay still requires the old tree
+that vendored the gh-aw collector at the matching CI pin.
 
 The default confinement probe tests do not require a locked or unlocked host.
 To check the live unlocked case, use only a disposable Linux runner prepared

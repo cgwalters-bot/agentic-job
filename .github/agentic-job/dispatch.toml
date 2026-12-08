@@ -1,4 +1,4 @@
-# Bounds for the shipped dispatch caller. Copy and replace the exact repo.
+# Live dispatch bounds. Other callers start with workflow/templates/dispatch.toml.
 hosts = ["github.com"]
 repos = ["cgwalters-forge/agentic-job"]
 bases = ["main"]

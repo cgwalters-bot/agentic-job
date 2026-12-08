@@ -90,7 +90,7 @@ To run on a label instead of opening or updating an item, copy the
 [pull request label example](../.github/workflows/example-pull-request.yml)
 and its [companion files](workflow.md#event-triggered-callers), following the
 pinning and bounds instructions there. Create `agent-review` in your repository.
-Keep its [label bounds](../workflow/label-review.toml) separate from callers that
+Keep its [label bounds](../workflow/templates/label-review.toml) separate from callers that
 need ordinary issue or pull request events. The example uses `agent: fake` to
 post a fixed test comment, not a real review.
 

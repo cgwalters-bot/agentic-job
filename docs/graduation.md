@@ -35,9 +35,10 @@ git grep -n -E 'secrets\.|vars\.' -- .github
 
 | Reference | Action |
 | --- | --- |
-| Package metadata (`repository` in `Cargo.toml` files) and the documentation link in `README.md` | Point at the new repository and site. |
+| Documentation link in `README.md` | Point at the new deployed site. |
 | Literal `uses: OLD_OWNER/agentic-job/...` in workflows, examples and usage docs (including [Quickstart](quickstart.md)) | Point at the new path with the same reviewed full-commit pins. Keep the deliberate `@main` in CI's public-action proof and review its exact workflow-ingress exception with the path change. |
 | Exact self-repository entries in `.github/agentic-job/**/*.toml` bounds and `workflow/{analysis,label-review,review-command,review}.toml` | Name the new repository exactly; do not widen to `NEW_OWNER/*`. |
+| Historical corpus replays in `.github/agentic-job/corpus.json` | Move the deployment's exact repository key if it should keep running the replays. Keep their reviewed pins unless the test sources need to move too. |
 | Self-repository key in `.github/agentic-job/hosted.toml`'s toolchain mapping | Rename the key; keep the tool list. |
 | Trust identities in `.github/agentic-job/workflows.toml` `[identities]` | Move the self paths; leave external hardening actions where they are. A renamed action is not trusted because its owner matches. |
 | Self-repository targets in end-to-end proofs and assertions about live configuration (including `crates/agentic-job/tests/workflows.rs`) | Update with the live paths and bounds they check. Keep fixed destinations and gates; rerun the proofs, including the public-action proof on a push to `main`. |

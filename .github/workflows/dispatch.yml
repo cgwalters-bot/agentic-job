@@ -1,4 +1,5 @@
-# Copy this file and .github/agentic-job/dispatch.toml at the same paths.
+# Copy this file and install workflow/templates/dispatch.toml as
+# .github/agentic-job/dispatch.toml, with your exact repository in repos.
 # Pin the reusable call, and the target job's checkout, to this source
 # commit; see docs/dispatch.md.
 name: dispatch

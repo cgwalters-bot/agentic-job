@@ -1,7 +1,7 @@
 # This repository's bounds: what a run started from here may ask for.
 # The policy job checks each run's request against it before anything
-# else happens (`agentic-job policy --allow`). A caller keeps a file like
-# this in its own repository and names it in the `allow` input.
+# else happens (`agentic-job policy --allow`). For a different caller, start
+# with workflow/templates/allow.toml rather than copying this deployment's grant.
 
 # The hosts a clone URL may name, exactly. The workflow clones from
 # github.com.

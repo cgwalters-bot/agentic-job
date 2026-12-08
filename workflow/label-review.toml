@@ -1,4 +1,5 @@
 # Dedicated bounds for the label caller; shared CI bounds admit ordinary PR events.
+# Other callers start with workflow/templates/label-review.toml.
 hosts = ["github.com"]
 repos = ["cgwalters-forge/agentic-job"]
 bases = ["main"]

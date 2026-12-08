@@ -628,15 +628,18 @@ fn standalone_proof_event_gates_and_duplicate_refusals() {
             .unwrap()
             .strip_suffix(" }}")
             .unwrap();
-        // Exercise the actual Actions boolean expression, not a copied gate.
+        // Exercise the actual Actions boolean expression against an explicit
+        // deployment table. Delete the legacy column only after trusted opt-in readback.
         let script = format!(
-            r#"for (const SAFE_OUTPUTS_CLI_PROOF of ['true', 'false', '', undefined])
-            for (const repository of ['cgwalters-forge/agentic-job', 'fork/agentic-job'])
+            r#"for (const [SAFE_OUTPUTS_CLI_PROOF, deployed, renamed] of [
+                [undefined, true, false], ['', true, false], ['false', true, false], ['true', true, true],
+            ])
+            for (const [repository, enabled] of [['cgwalters-forge/agentic-job', deployed], ['example-org/agentic-job', renamed]])
             for (const ref of ['refs/heads/main', 'refs/heads/topic', 'refs/pull/1/merge'])
             for (const event_name of ['push', 'workflow_dispatch', 'pull_request', 'pull_request_target', 'schedule', 'workflow_run'])
             for (const publish of [true, false, undefined]) {{
                 const vars = {{SAFE_OUTPUTS_CLI_PROOF}}, github = {{repository, ref, event_name}}, inputs = {{publish}};
-                const expected = (SAFE_OUTPUTS_CLI_PROOF === 'true' || repository === 'cgwalters-forge/agentic-job') && ref === 'refs/heads/main' &&
+                const expected = enabled && ref === 'refs/heads/main' &&
                     (event_name === 'push' || (event_name === 'workflow_dispatch' && publish === true));
                 require('node:assert/strict').equal(Boolean({expression}), expected, JSON.stringify({{vars, github, inputs}}));
             }}"#
@@ -7949,6 +7952,142 @@ const GATES: &[(&str, &[&str])] = &[
     ),
 ];
 
+#[test]
+fn corpus_replays_read_reviewed_pins_and_fail_on_invalid_configuration() {
+    let doc = definition("ci.yml");
+    let resolver = doc["jobs"]["changes"]["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .find(|step| step["id"].as_str() == Some("replays"))
+        .unwrap();
+    assert_eq!(
+        resolver["env"]["BASE"].as_str(),
+        Some(
+            "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}"
+        )
+    );
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    git(dir, &["init", "-q"]);
+    git(
+        dir,
+        &["commit", "-qm", "without replay config", "--allow-empty"],
+    );
+    let unconfigured = git(dir, &["rev-parse", "HEAD"]);
+    let file = ".github/agentic-job/corpus.json";
+    std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+    let commit_config = |config: &serde_json::Value| {
+        std::fs::write(dir.join(file), config.to_string()).unwrap();
+        git(dir, &["add", file]);
+        git(dir, &["commit", "-qm", "configure replays"]);
+        git(dir, &["rev-parse", "HEAD"])
+    };
+    let pin = "a".repeat(40);
+    let config = serde_json::json!({"example-org/agentic-job": {
+        "old-tree": {"repository": "example-org/old-tree", "ref": pin},
+        "agent-board": {"repository": "example-org/agent-board", "ref": pin}
+    }});
+    let configured = commit_config(&config);
+    let mut invalid = config;
+    invalid["example-org/agentic-job"]["agent-board"]["ref"] = serde_json::json!("main");
+    let invalid = commit_config(&invalid);
+    let run = |base: &str, base_ref: &str, repository: &str| {
+        let out = dir.join("output");
+        std::fs::write(&out, "").unwrap();
+        let result = Command::new("bash")
+            .args(["-eo", "pipefail", "-c", resolver["run"].as_str().unwrap()])
+            .current_dir(dir)
+            .env("BASE", base)
+            .env("BASE_REF", base_ref)
+            .env("GITHUB_REPOSITORY", repository)
+            .env("GITHUB_OUTPUT", &out)
+            .output()
+            .unwrap();
+        (result, std::fs::read_to_string(out).unwrap())
+    };
+    // A proposal may contain pins, but only main's base can select a replay.
+    git(dir, &["checkout", "--detach", &configured]);
+    let main = "refs/heads/main";
+    for (base, base_ref, repository) in [
+        (unconfigured.as_str(), main, "example-org/agentic-job"),
+        (configured.as_str(), main, "another-org/agentic-job"),
+        (
+            configured.as_str(),
+            "refs/heads/topic",
+            "example-org/agentic-job",
+        ),
+    ] {
+        let (result, out) = run(base, base_ref, repository);
+        assert!(result.status.success(), "{result:?}");
+        assert!(out.trim().is_empty(), "{out}");
+    }
+    let (result, out) = run(&configured, main, "example-org/agentic-job");
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        out,
+        format!(
+            "old-tree-repository=example-org/old-tree\nold-tree-ref={pin}\nagent-board-repository=example-org/agent-board\nagent-board-ref={pin}\n"
+        )
+    );
+    let deployed = "cgwalters-forge/agentic-job";
+    let (result, bootstrap) = run(&unconfigured, main, deployed);
+    assert!(result.status.success(), "{result:?}");
+    let pins = serde_json::from_str(&workflow(file)).unwrap();
+    let deployed_base = commit_config(&pins);
+    let (result, installed) = run(&deployed_base, main, deployed);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(bootstrap, installed);
+    assert!(!bootstrap.is_empty());
+
+    let (result, out) = run(&invalid, main, "example-org/agentic-job");
+    assert!(!result.status.success(), "{result:?}");
+    assert!(out.is_empty(), "{out}");
+    git(dir, &["checkout", "--detach", &invalid]);
+    let (result, out) = run(&configured, main, "example-org/agentic-job");
+    assert!(!result.status.success(), "{result:?}");
+    assert!(out.is_empty(), "{out}");
+
+    let steps = doc["jobs"]["corpus"]["steps"].as_vec().unwrap();
+    assert!(steps.iter().any(
+        |s| s["run"].as_str() == Some("just test-safe-output-handlers") && s["if"].is_badvalue()
+    ));
+    for (replay, command_prefix) in [
+        ("old-tree", "node --test"),
+        (
+            "agent-board",
+            "cargo test --locked --test workflows agent_board_",
+        ),
+    ] {
+        let condition = format!("${{{{ needs.changes.outputs.{replay}-repo != '' }}}}");
+        let checkout = steps
+            .iter()
+            .find(|s| s["with"]["path"].as_str() == Some(replay))
+            .unwrap();
+        let test = steps
+            .iter()
+            .find(|s| {
+                s["run"]
+                    .as_str()
+                    .is_some_and(|run| run.starts_with(command_prefix))
+            })
+            .unwrap();
+        for step in [checkout, test] {
+            assert_eq!(step["if"].as_str(), Some(condition.as_str()));
+            assert!(step["continue-on-error"].is_badvalue());
+        }
+        assert_eq!(
+            checkout["with"]["ref"].as_str(),
+            Some(format!("${{{{ needs.changes.outputs.{replay}-ref }}}}").as_str())
+        );
+        assert_eq!(
+            checkout["with"]["persist-credentials"].as_bool(),
+            Some(false)
+        );
+    }
+    assert!(doc["jobs"]["corpus"]["continue-on-error"].is_badvalue());
+}
+
 fn gated(gate: &str) -> &'static [&'static str] {
     GATES.iter().find(|(name, _)| *name == gate).unwrap().1
 }
@@ -8352,10 +8491,17 @@ fn the_aggregate_accepts_a_skip_only_under_a_gate_that_said_false() {
         for name in *names {
             let job = &doc["jobs"][*name];
             let condition_text = job["if"].as_str().unwrap_or_default();
-            assert!(
-                condition.is_match(condition_text),
-                "{name}: {condition_text}"
-            );
+            if *name == "corpus" {
+                assert_eq!(
+                    condition_text,
+                    "${{ needs.changes.outputs.full == 'true' || needs.changes.outputs.corpus-changed == 'true' }}"
+                );
+            } else {
+                assert!(
+                    condition.is_match(condition_text),
+                    "{name}: {condition_text}"
+                );
+            }
             let needs = job["needs"]
                 .as_vec()
                 .map_or_else(|| vec![&job["needs"]], |needs| needs.iter().collect());
@@ -8386,6 +8532,7 @@ fn the_aggregate_accepts_a_skip_only_under_a_gate_that_said_false() {
         let needs = Value::Object(needs).to_string();
         let mut env = vec![
             ("FULL", "true"),
+            ("CORPUS_CHANGED", ""),
             ("HOST", "true"),
             ("E2E", "true"),
             ("REVIEW", "true"),
@@ -8416,13 +8563,23 @@ fn the_aggregate_accepts_a_skip_only_under_a_gate_that_said_false() {
         &'a [(&'a str, &'a str)],
         bool,
     );
-    let cases: [Case; 14] = [
+    let cases: [Case; 15] = [
         ("everything ran", vec![], &[], true),
         (
             "push the queue passed",
             skipped([full, host, e2e].concat()),
             &push,
             true,
+        ),
+        (
+            "push with new replay pins cannot skip corpus",
+            skipped(["corpus"]),
+            &[
+                ("FULL", "false"),
+                ("CORPUS_CHANGED", "true"),
+                ("EVENT", "push"),
+            ],
+            false,
         ),
         (
             "PR with a queue",

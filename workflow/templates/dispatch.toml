@@ -1,0 +1,17 @@
+# Set repos to the exact OWNER/REPO in the caller's trusted configuration.
+hosts = ["github.com"]
+repos = []
+bases = ["main"]
+max_outputs = 32
+max_patch_bytes = 1048576
+max_patch_files = 50
+
+[github.outputs]
+create_pull_request = { max = 1 }
+add_comment = { max = 1 }
+noop = { max = 1 }
+add_labels = { max = 1, allowed = ["needs-human"] }
+missing_tool = { max = 1 }
+missing_data = { max = 1 }
+# The triage profile may close up to 30 issues in the exact repository above.
+close_issue = { max = 30 }

@@ -1,0 +1,12 @@
+{
+  "cgwalters-forge/agentic-job": {
+    "old-tree": {
+      "repository": "cgwalters-forge/cgwalters-devspace-sandbox",
+      "ref": "df1e867bb551ed8e36bd535f6d304a0861f54913"
+    },
+    "agent-board": {
+      "repository": "cgwalters-forge/agent-board",
+      "ref": "ca122be554c61d374da91260b29daab5bf8a65e8"
+    }
+  }
+}

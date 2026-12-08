@@ -653,6 +653,94 @@ fn run(case: &Case, out: &Path) -> Output {
 }
 
 #[test]
+fn policy_templates_match_live_bounds_apart_from_the_repository_grant() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for live in [
+        ".github/agentic-job/allow.toml",
+        ".github/agentic-job/dispatch.toml",
+        "workflow/label-review.toml",
+        "workflow/review.toml",
+        "workflow/review-command.toml",
+    ] {
+        let name = Path::new(live).file_name().unwrap();
+        let load = |path| {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .parse::<toml::Table>()
+                .unwrap()
+        };
+        let template = load(root.join("workflow/templates").join(name));
+        let mut deployed = load(root.join(live));
+        let allowed = deployed.insert("repos".into(), toml::Value::Array(vec![]));
+        assert_eq!(
+            allowed,
+            Some(toml::Value::Array(vec![toml::Value::String(
+                "cgwalters-forge/agentic-job".into()
+            )])),
+            "{live}"
+        );
+        assert_eq!(template, deployed, "{live}");
+    }
+}
+
+const EXAMPLE_CALLER: &str = "example-org/agentic-job";
+
+fn install_example_bounds(root: &Path, dir: &Path, live_path: &str) -> std::path::PathBuf {
+    let name = Path::new(live_path).file_name().expect("bounds filename");
+    let template = std::fs::read_to_string(root.join("workflow/templates").join(name))
+        .expect("read bounds template");
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        template.replace("repos = []", &format!("repos = [\"{EXAMPLE_CALLER}\"]")),
+    )
+    .expect("install configured bounds for the example caller");
+    path
+}
+
+#[test]
+fn renamed_caller_must_configure_exact_repository_admission() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = tempfile::tempdir().unwrap();
+    let template = root.join("workflow/templates/allow.toml");
+    let configured = install_example_bounds(&root, dir.path(), ".github/agentic-job/allow.toml");
+    for (bounds, repository, status) in [
+        (&template, EXAMPLE_CALLER, 2),
+        (&configured, EXAMPLE_CALLER, 0),
+        (&configured, "another-org/agentic-job", 1),
+        (&configured, "example-org/unrelated", 1),
+    ] {
+        let output = Command::new(BIN)
+            .arg("policy")
+            .arg("--allow")
+            .arg(bounds)
+            .args([
+                "--repo",
+                repository,
+                "--clone-url",
+                &format!("https://github.com/{repository}"),
+            ])
+            .args([
+                "--base",
+                "main",
+                "--kind",
+                "analysis",
+                "--outputs",
+                "noop",
+                "--max-outputs",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{repository}: {output:?}"
+        );
+    }
+}
+
+#[test]
 fn label_caller_bounds_feed_activation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let caller = std::fs::read_to_string(root.join(".github/workflows/example-pull-request.yml"))
@@ -666,16 +754,17 @@ fn label_caller_bounds_feed_activation() {
         ["workflow/label-review.toml"],
         "the executable caller must select dedicated label bounds"
     );
-    let bounds = root.join(bounds_inputs[0]);
-    for (action, label, admitted) in [
-        ("labeled", "agent-review", true),
-        ("labeled", "unrelated", false),
-        ("opened", "agent-review", false),
+    let config = tempfile::tempdir().unwrap();
+    let bounds = install_example_bounds(&root, config.path(), bounds_inputs[0]);
+    for (repository, action, label, admitted) in [
+        (EXAMPLE_CALLER, "labeled", "agent-review", true),
+        (EXAMPLE_CALLER, "labeled", "unrelated", false),
+        (EXAMPLE_CALLER, "opened", "agent-review", false),
     ] {
         let dir = tempfile::tempdir().expect("scratch directory");
         let payload = std::fs::read_to_string(data("pull_request-labeled.json"))
             .expect("event fixture")
-            .replace("octo/repo", "cgwalters-forge/agentic-job");
+            .replace("octo/repo", repository);
         let mut event: Value = serde_json::from_str(&payload).expect("fixture JSON");
         event["action"] = action.into();
         event["label"]["name"] = label.into();
@@ -691,7 +780,7 @@ fn label_caller_bounds_feed_activation() {
             .arg("--allow")
             .arg(&bounds)
             .args(["--event-name", "pull_request_target", "--actor", "alice"])
-            .args(["--repository", "cgwalters-forge/agentic-job"])
+            .args(["--repository", repository])
             .arg("--event")
             .arg(&event_path)
             .arg("--actor-permission")
@@ -710,9 +799,9 @@ fn label_caller_bounds_feed_activation() {
             &std::fs::read(dir.path().join("event.json")).expect("decision artifact"),
         )
         .expect("decision JSON");
-        let path = agentic_job::activate::label_path(&decision, "cgwalters-forge/agentic-job")
-            .expect("activation target");
-        assert_eq!(path.as_deref(), admitted.then_some("repos/cgwalters-forge/agentic-job/issues/15/labels/%61%67%65%6E%74%2D%72%65%76%69%65%77"));
+        let path =
+            agentic_job::activate::label_path(&decision, repository).expect("activation target");
+        assert_eq!(path.as_deref(), admitted.then_some("repos/example-org/agentic-job/issues/15/labels/%61%67%65%6E%74%2D%72%65%76%69%65%77"));
     }
 }
 
@@ -906,7 +995,7 @@ fn review_bounds(event_name: &str) -> &'static str {
 fn review_fixture(name: &str) -> Value {
     let text = std::fs::read_to_string(data(name))
         .unwrap_or_else(|err| panic!("{name}: {err}"))
-        .replace("octo/repo", "cgwalters-forge/agentic-job");
+        .replace("octo/repo", EXAMPLE_CALLER);
     serde_json::from_str(&text).unwrap_or_else(|err| panic!("{name}: {err}"))
 }
 
@@ -982,7 +1071,7 @@ fn review_caller_bounds_gate_roles() {
                     "base_sha": "2222222222222222222222222222222222222222",
                     "base_ref": "refs/heads/main"
                 },
-                "repository": {"full_name": "cgwalters-forge/agentic-job"},
+                "repository": {"full_name": EXAMPLE_CALLER},
                 "sender": {"login": case.actor, "type": "User"}
             });
         }
@@ -1003,9 +1092,9 @@ fn review_caller_bounds_gate_roles() {
         command
             .arg("event")
             .arg("--allow")
-            .arg(root.join(bounds))
+            .arg(install_example_bounds(&root, dir.path(), bounds))
             .args(["--event-name", case.event_name, "--actor", case.actor])
-            .args(["--repository", "cgwalters-forge/agentic-job"])
+            .args(["--repository", EXAMPLE_CALLER])
             .arg("--event")
             .arg(&event_path)
             .arg("--out")

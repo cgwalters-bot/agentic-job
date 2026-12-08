@@ -10,8 +10,8 @@ does not inventory the filesystem for setuid-root programs. The default
 check fails the step if a probe fails; a pass is evidence for the case
 probed, not proof that the runner image meets that prerequisite.
 
-On GitHub, the step is the action
-[`cgwalters-forge/agentic-job/secure-host`](../secure-host/README.md),
+On GitHub, the step is the
+[secure-host action](../secure-host/README.md),
 which runs the attested, digest-pinned image this repository builds. Its
 documents are the reference for what setup does to the host
 ([further reading](#further-reading)). This page covers using it, and
@@ -20,8 +20,9 @@ what agentic-job adds on top.
 ## Example: harden a deterministic job
 
 Use a fresh runner from a trusted image as described above. Install any
-system packages before the hardening step. Replace `COMMIT` with a reviewed
-commit and `make check` with your repository's test command:
+system packages before the hardening step. Replace `SOURCE_OWNER/SOURCE_REPO`
+with the repository publishing the action, `COMMIT` with a reviewed commit,
+and `make check` with your repository's test command:
 
 ```yaml
 on: pull_request
@@ -34,7 +35,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: cgwalters-forge/agentic-job/secure-host@COMMIT
+      - uses: SOURCE_OWNER/SOURCE_REPO/secure-host@COMMIT
         with:
           egress: write-policy
       - run: make check

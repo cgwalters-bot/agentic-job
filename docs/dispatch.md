@@ -25,9 +25,10 @@ gh workflow run dispatch.yml -f repo=OWNER/REPO -f item=1 \
   -f kind=triage -f task='Summarize the next step on this issue'
 ```
 
-If not installed, copy [dispatch.yml](../.github/workflows/dispatch.yml) and
-[dispatch.toml](../.github/agentic-job/dispatch.toml) to the same paths in
-your caller repository. In the workflow, set `jobs.run.uses` to
+If not installed, copy [dispatch.yml](../.github/workflows/dispatch.yml) to
+the same path and install the [dispatch bounds template](../workflow/templates/dispatch.toml)
+at `.github/agentic-job/dispatch.toml` in your caller repository. In the workflow,
+set `jobs.run.uses` to
 `SOURCE_OWNER/agentic-job/.github/workflows/agentic-job.yml@COMMIT` and set
 the `target` checkout's `repository` and `ref` to `SOURCE_OWNER/agentic-job`
 and that same full, reviewed commit SHA. In the bounds, set `repos` to your
@@ -257,14 +258,15 @@ use a [`[provenance]`](safe-outputs.md#provenance-footer) footer, all jobs
 need v0.6.19 or a compatible build. If your bounds need a feature newer
 than the pinned release, use a compatible image build in all jobs.
 
-Run this bounds-compatibility check before the trial (replace the paths,
-repository and URL with your own). It does not test the runner's optional
+Run this bounds-compatibility check before the trial. Replace `RELEASE_URL`
+with the default URL from the workflow or your mirror serving the same binary;
+replace the bounds path and target repository with your own. This does not test the runner's optional
 `--allow-sha256` bounds pin. Each step runs only if the one before it
 succeeded, so a download that fails its digest check is never run:
 
 ```sh
 mkdir agentic-job-check && cd agentic-job-check &&
-curl -q -fLO https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.19/agentic-job-x86_64-unknown-linux-musl &&
+curl -q -fL -o agentic-job-x86_64-unknown-linux-musl RELEASE_URL &&
 echo '65358e6c6a5dd12a9d741ee70b6d02956fabb352df191a08ffdbec515b3881a9  agentic-job-x86_64-unknown-linux-musl' | sha256sum --check &&
 chmod +x agentic-job-x86_64-unknown-linux-musl &&
 ./agentic-job-x86_64-unknown-linux-musl policy --allow /etc/agentic-job/bounds.toml --repo example/target --base main \
@@ -280,13 +282,13 @@ Without egress to GitHub, upload the binary to your forge's releases or
 generic package registry, and keep the copy of the
 [workflow](../workflow/forgejo/dispatch.yml) you fetched from a reviewed
 revision beside it, so both are reachable inside your network. Check each
-file's `sha256sum` against the release and the reviewed revision, then
-change only `AGENTIC_JOB_URL` in each job of the workflow you commit to the
-uploaded binary's URL; keep `AGENTIC_JOB_SHA256`. Because the download
+file's `sha256sum` against the release and the reviewed revision, then make a
+reviewed change on the protected default branch of your dispatch repository:
+set the shared install step's `env.AGENTIC_JOB_URL` to the mirror's binary URL
+(no credentials in the URL). Leave `AGENTIC_JOB_SHA256` unchanged. Neither
+dispatch inputs nor the target repository can select the source. Because the download
 ignores `.curlrc`, a mirror with a private CA needs that CA in the job
-image's trust store, or `CURL_CA_BUNDLE` set by the runner. The URL is not a
-repository variable, so changing where the runner downloads from takes a
-reviewed change to the protected default branch.
+image's trust store, or `CURL_CA_BUNDLE` set by the runner.
 
 #### Forgejo trial publisher
 

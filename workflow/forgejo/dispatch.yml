@@ -83,11 +83,11 @@ jobs:
       # by the runner's configuration, keeps using it: bounds may need a
       # newer build than the release. A stock image gets the pinned release.
       # The digest is checked before the file is made executable, so a
-      # changed release or mirror never runs. To mirror without egress,
-      # upload the same file to your forge and change only the URL; keep
-      # the digest. Each job runs on a runner of its own and installs the
-      # same way.
-      - name: Install agentic-job
+      # changed release or mirror never runs. A deployment can point at the
+      # same bytes on a mirror by reviewing one URL change on its protected
+      # branch. All three jobs use this same reviewed pin and step.
+      - &install-agentic-job
+        name: Install agentic-job
         id: install
         shell: bash
         env:
@@ -191,54 +191,7 @@ jobs:
       report: ${{ steps.verify.outputs.report }}
       patch: ${{ steps.verify.outputs.patch }}
     steps:
-      # As in produce.
-      - name: Install agentic-job
-        id: install
-        shell: bash
-        env:
-          AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.19/agentic-job-x86_64-unknown-linux-musl
-          AGENTIC_JOB_SHA256: 65358e6c6a5dd12a9d741ee70b6d02956fabb352df191a08ffdbec515b3881a9
-          # Bounds what a wrong URL can write; the release is far smaller.
-          MAX_DOWNLOAD_KIB: '65536'
-          DOWNLOAD_TIMEOUT: '120'
-          # Seconds for all attempts and waits, within the five-minute job.
-          DOWNLOAD_DEADLINE: '240'
-        run: |
-          bin="$RUNNER_TEMP/bin"
-          mkdir -m 700 -- "$bin"
-          if image=$(type -P agentic-job); then
-            # A relative PATH entry would leave the link dangling.
-            [[ $image == /* ]] || image="$PWD/$image"
-            echo "Using the image's $image instead of the pinned release"
-            ln -s -- "$image" "$bin/agentic-job"
-            exit 0
-          fi
-          # Curl can truncate its own output file before retrying. A file
-          # limit also covers lengthless bodies on curl older than 8.4.0.
-          # The outer timeout caps retries in flight, not just their starts.
-          max_bytes=$((MAX_DOWNLOAD_KIB * 1024))
-          : > "$bin/download"
-          (
-            set +o posix # Bash ulimit -f uses KiB outside POSIX mode.
-            inherited=$(ulimit -f) || exit
-            if [[ $inherited == unlimited ]] || (( inherited > MAX_DOWNLOAD_KIB )); then
-              ulimit -Sf "$MAX_DOWNLOAD_KIB" || exit
-            fi
-            trap '' XFSZ # Report writes beyond the limit as curl errors.
-            exec timeout --signal=KILL "$DOWNLOAD_DEADLINE" curl -q -fsSL --retry 3 \
-              --max-time "$DOWNLOAD_TIMEOUT" \
-              --max-filesize "$max_bytes" --output "$bin/download" -- "$AGENTIC_JOB_URL"
-          ) || {
-            status=$?
-            if (( status == 23 )) && [[ $(stat -c %s -- "$bin/download") == "$max_bytes" ]]; then
-              echo "::error::$AGENTIC_JOB_URL is over $max_bytes bytes"
-            fi
-            exit "$status"
-          }
-          echo "$AGENTIC_JOB_SHA256  $bin/download" | sha256sum --check --strict --quiet - ||
-            { echo "::error::$AGENTIC_JOB_URL is not the pinned agentic-job (sha256 $AGENTIC_JOB_SHA256)"; exit 1; }
-          chmod 700 -- "$bin/download"
-          mv -- "$bin/download" "$bin/agentic-job"
+      - *install-agentic-job
       - name: Check the hand-back against caller bounds
         id: verify
         shell: bash
@@ -315,54 +268,7 @@ jobs:
     timeout-minutes: 5
     enable-openid-connect: true
     steps:
-      # As in produce.
-      - name: Install agentic-job
-        id: install
-        shell: bash
-        env:
-          AGENTIC_JOB_URL: https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.19/agentic-job-x86_64-unknown-linux-musl
-          AGENTIC_JOB_SHA256: 65358e6c6a5dd12a9d741ee70b6d02956fabb352df191a08ffdbec515b3881a9
-          # Bounds what a wrong URL can write; the release is far smaller.
-          MAX_DOWNLOAD_KIB: '65536'
-          DOWNLOAD_TIMEOUT: '120'
-          # Seconds for all attempts and waits, within the five-minute job.
-          DOWNLOAD_DEADLINE: '240'
-        run: |
-          bin="$RUNNER_TEMP/bin"
-          mkdir -m 700 -- "$bin"
-          if image=$(type -P agentic-job); then
-            # A relative PATH entry would leave the link dangling.
-            [[ $image == /* ]] || image="$PWD/$image"
-            echo "Using the image's $image instead of the pinned release"
-            ln -s -- "$image" "$bin/agentic-job"
-            exit 0
-          fi
-          # Curl can truncate its own output file before retrying. A file
-          # limit also covers lengthless bodies on curl older than 8.4.0.
-          # The outer timeout caps retries in flight, not just their starts.
-          max_bytes=$((MAX_DOWNLOAD_KIB * 1024))
-          : > "$bin/download"
-          (
-            set +o posix # Bash ulimit -f uses KiB outside POSIX mode.
-            inherited=$(ulimit -f) || exit
-            if [[ $inherited == unlimited ]] || (( inherited > MAX_DOWNLOAD_KIB )); then
-              ulimit -Sf "$MAX_DOWNLOAD_KIB" || exit
-            fi
-            trap '' XFSZ # Report writes beyond the limit as curl errors.
-            exec timeout --signal=KILL "$DOWNLOAD_DEADLINE" curl -q -fsSL --retry 3 \
-              --max-time "$DOWNLOAD_TIMEOUT" \
-              --max-filesize "$max_bytes" --output "$bin/download" -- "$AGENTIC_JOB_URL"
-          ) || {
-            status=$?
-            if (( status == 23 )) && [[ $(stat -c %s -- "$bin/download") == "$max_bytes" ]]; then
-              echo "::error::$AGENTIC_JOB_URL is over $max_bytes bytes"
-            fi
-            exit "$status"
-          }
-          echo "$AGENTIC_JOB_SHA256  $bin/download" | sha256sum --check --strict --quiet - ||
-            { echo "::error::$AGENTIC_JOB_URL is not the pinned agentic-job (sha256 $AGENTIC_JOB_SHA256)"; exit 1; }
-          chmod 700 -- "$bin/download"
-          mv -- "$bin/download" "$bin/agentic-job"
+      - *install-agentic-job
       - name: Publish the checked draft from the bot's fork
         id: publish
         shell: bash

@@ -331,30 +331,10 @@ fn assert_downloaded(runner_temp: &Path) {
     assert!(meta.is_file(), "{installed:?}: {meta:?}");
 }
 
-/// The workflow as a caller mirroring the checkout's binary at `url`
-/// commits it.
-fn mirrored_dispatch_source(url: &str) -> String {
-    let mut source = dispatch_source();
-    for (name, value) in checkout_mirror(url) {
-        let pinned = regex::Regex::new(&format!("(?m)^( +{name}: ).*$")).unwrap();
-        assert_eq!(pinned.find_iter(&source).count(), JOBS.len(), "{name}");
-        source = pinned
-            .replace_all(&source, format!("${{1}}'{value}'"))
-            .into_owned();
-    }
-    let doc = dispatch(&source);
-    for job in JOBS {
-        assert_eq!(
-            step(&doc, job, "install")["env"]["AGENTIC_JOB_URL"].as_str(),
-            Some(url)
-        );
-    }
-    source
-}
-
 #[test]
 fn forgejo_dispatch_installs_only_the_pinned_binary() {
-    let doc = dispatch(&dispatch_source());
+    let source = dispatch_source();
+    let doc = dispatch(&source);
     // Every job installs the same release, so one pin moves them all.
     let produce = step(&doc, "produce", "install");
     for job in JOBS {
@@ -363,6 +343,8 @@ fn forgejo_dispatch_installs_only_the_pinned_binary() {
         assert_eq!(install["run"], produce["run"], "{job}");
     }
     let pinned = produce["env"]["AGENTIC_JOB_SHA256"].as_str().unwrap();
+    let url = produce["env"]["AGENTIC_JOB_URL"].as_str().unwrap();
+    assert_eq!(source.matches(url).count(), 1);
     assert!(
         regex::Regex::new("^[0-9a-f]{64}$")
             .unwrap()
@@ -372,15 +354,33 @@ fn forgejo_dispatch_installs_only_the_pinned_binary() {
         .prefix("forgejo install ")
         .tempdir()
         .unwrap();
-    // A mirror the workflow names installs despite conflicting curl defaults.
-    let mirrored = dispatch(&mirrored_dispatch_source(&file_url(Path::new(BIN))));
+    let default = temp.path().join("default");
+    std::fs::create_dir(&default).unwrap();
+    install_checkout_binary(&doc, "produce", &default);
+    // A reviewed one-line URL change reaches each job without changing the pin.
     let mirror = temp.path().join("mirror");
     std::fs::create_dir(&mirror).unwrap();
     std::fs::write(mirror.join(".curlrc"), "proto = \"=https\"\n").unwrap();
-    let curl_home = [("CURL_HOME", mirror.to_str().unwrap())];
+    let mirror_url = file_url(Path::new(BIN));
+    let [(_, _), (_, digest), (_, cap)] = checkout_mirror(&mirror_url);
+    let mirrored = dispatch(&source.replace(url, &mirror_url));
+    for job in JOBS {
+        let env = &step(&mirrored, job, "install")["env"];
+        assert_eq!(env["AGENTIC_JOB_URL"].as_str(), Some(mirror_url.as_str()));
+        assert_eq!(env["AGENTIC_JOB_SHA256"].as_str(), Some(pinned));
+    }
     assert_success(
         "mirror",
-        &install(&mirrored, "publish", &mirror, &curl_home),
+        &install(
+            &mirrored,
+            "publish",
+            &mirror,
+            &[
+                ("AGENTIC_JOB_SHA256", &digest),
+                ("MAX_DOWNLOAD_KIB", &cap),
+                ("CURL_HOME", mirror.to_str().unwrap()),
+            ],
+        ),
     );
     assert_downloaded(&mirror);
     let impostor = temp.path().join("impostor");
@@ -415,13 +415,10 @@ fn forgejo_dispatch_installs_only_the_pinned_binary() {
     }
     let wrong = WrongRelease::new();
     let output = install(
-        &doc,
+        &dispatch(&source.replace(url, &wrong.mirror.url)),
         "produce",
         temp.path(),
-        &[
-            ("AGENTIC_JOB_URL", &wrong.mirror.url),
-            ("no_proxy", "127.0.0.1"),
-        ],
+        &[("no_proxy", "127.0.0.1")],
     );
     assert!(!output.status.success(), "{output:?}");
     assert!(
@@ -456,7 +453,7 @@ fn forgejo_dispatch_caps_downloads_on_disk() {
     // Older curl can't enforce --max-filesize without Content-Length. Drop
     // just that option to exercise the same fallback with newer curl, too.
     let flag = "--max-filesize \"$max_bytes\" ";
-    assert_eq!(source.matches(flag).count(), JOBS.len());
+    assert_eq!(source.matches(flag).count(), 1);
     let fallback = dispatch(&source.replace(flag, ""));
     let body = "x".repeat(8 * CAP as usize);
     for (installer, headers, bytes, status) in [
@@ -3130,8 +3127,7 @@ create_pull_request = {{ max = 1 }}
         .parse::<u64>()
         .unwrap()
         * 1024;
-    // Fetch once on the host; the job containers only need loopback. Bind
-    // each job's mirror separately so one job cannot account for another's fetch.
+    // Fetch once on the host; the job containers only need loopback.
     let bytes = fetch_mirror(
         Command::new("curl"),
         url,
@@ -3139,24 +3135,8 @@ create_pull_request = {{ max = 1 }}
         "120",
         release["AGENTIC_JOB_SHA256"].as_str().unwrap(),
     );
-    let mirrors = JOBS.map(|_| Loopback::serve(Some((RELEASE_CONTENT_TYPE, Arc::clone(&bytes)))));
-    drop(bytes);
-    let mut parts = source.split(url);
-    let mut mirrored = parts.next().unwrap().to_owned();
-    for mirror in &mirrors {
-        mirrored.push_str(&mirror.url);
-        mirrored.push_str(parts.next().expect("missing release URL"));
-    }
-    assert!(parts.next().is_none(), "extra release URL");
-    let mirror_doc = dispatch(&mirrored);
-    for (job, mirror) in JOBS.into_iter().zip(&mirrors) {
-        assert_eq!(
-            step(&mirror_doc, job, "install")["env"]["AGENTIC_JOB_URL"].as_str(),
-            Some(mirror.url.as_str()),
-            "{job}"
-        );
-    }
-    put_file(&forge, workflow, &mirrored, "main");
+    let mirror = Loopback::serve(Some((RELEASE_CONTENT_TYPE, bytes)));
+    put_file(&forge, workflow, &source.replace(url, &mirror.url), "main");
     let stock_bounds = std::fs::read(&bounds).unwrap();
     let socket = DockerSocket::selected(&mut Command::new("docker"));
     let mut docker = Command::new("docker");
@@ -3194,9 +3174,9 @@ create_pull_request = {{ max = 1 }}
             ("publish", "success"),
         ],
     );
-    for ((id, name, _), mirror) in jobs.iter().zip(&mirrors) {
+    assert_eq!(mirror.gets(), JOBS.len());
+    for (id, name, _) in &jobs {
         let log = job_log(&forge, *id);
-        assert_eq!(mirror.gets(), 1, "{name}: {log}");
         assert!(
             !log.contains("instead of the pinned release"),
             "{name}: {log}"
@@ -3205,7 +3185,7 @@ create_pull_request = {{ max = 1 }}
             assert!(log.contains("Safe outputs: accepted"), "{log}");
         }
     }
-    drop(mirrors);
+    drop(mirror);
     let stock_branch = format!("agent-run-{run}");
     let published = pulls();
     let pulls_list = published.as_array().unwrap();

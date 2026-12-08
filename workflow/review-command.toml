@@ -1,4 +1,4 @@
-# review.toml for `/review`: the same bounds, for a comment by someone who
+# Live review.toml for `/review`: the same bounds, for a comment by someone who
 # can write, on any pull request, forks included.
 hosts = ["github.com"]
 repos = ["cgwalters-forge/agentic-job"]

@@ -187,11 +187,12 @@ of theirs can become a command to the runner.
 The action installs podman where it is missing, without recommended
 packages, so not necessarily its uid-mapping helpers or rootless
 networking (`passt`, `slirp4netns`). On Ubuntu, install them before the
-action:
+action. Use the repository publishing the action for `SOURCE_OWNER/SOURCE_REPO`
+and a reviewed full commit for `COMMIT`:
 
 ```yaml
 - run: sudo apt-get update && sudo apt-get install -y podman uidmap passt
-- uses: cgwalters-forge/agentic-job/secure-host@COMMIT
+- uses: SOURCE_OWNER/SOURCE_REPO/secure-host@COMMIT
 ```
 
 With the write policy on, nothing has to be told about a proxy: a

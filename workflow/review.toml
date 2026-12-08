@@ -1,5 +1,5 @@
-# Copy with review.yml, review-command.toml and review.md; set repos and
-# bases for the caller. The automatic events: any role's pull request,
+# Live automatic review bounds; portable copies start in workflow/templates/.
+# The automatic events: any role's pull request,
 # forks included; review.yml's `if:` narrows them to the owner, members
 # and collaborators, to protect the shared inference cap, and to bots whose
 # user id the REVIEW_BOT_IDS variable lists. Such a bot must also be named

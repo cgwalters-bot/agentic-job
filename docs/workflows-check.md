@@ -160,7 +160,8 @@ Enforcement is opt-in. To prevent a proposal from replacing the checker or
 exempting itself, copy the [ingress helper](../workflow/ingress.py) from the same
 revision as this page to `workflow/ingress.py` on the caller's base branch. The
 separate binary pin below supports the caller's `[identities]` table; it does
-not supply the helper.
+not supply the helper. Replace `SOURCE_OWNER/SOURCE_REPO` with the repository
+that publishes the checker, and `COMMIT` with its reviewed full commit SHA.
 Save this workflow as `.github/workflows/workflow-policy.yml`. It runs only the
 policy checker, not the static analyzers in this repository's [ingress check](workflow-ingress.md).
 
@@ -187,8 +188,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: cgwalters-forge/agentic-job
-          ref: 6531014325c39dfa58571053ceed6b2da07edd79
+          repository: SOURCE_OWNER/SOURCE_REPO
+          ref: COMMIT
           path: checker
           persist-credentials: false
       - run: cargo build --locked --release -p agentic-job

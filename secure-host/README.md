@@ -30,6 +30,8 @@ The concrete threat is build-produced code running beside a deployment
 secret. The consumer below follows the bounded shape in agentic-job's
 [Trusted artifact consumers](../docs/workflows-check.md#trusted-artifact-consumers):
 one reviewed download, a fixed file check, then trusted data validation.
+Replace `SOURCE_OWNER/SOURCE_REPO` with the repository publishing secure-host
+and each `<sha>` with a reviewed full commit for that action.
 
 ```yaml
 on: pull_request
@@ -44,7 +46,7 @@ jobs:
     steps:
       - uses: actions/checkout@<sha>
         with: {persist-credentials: false}
-      - uses: cgwalters-forge/agentic-job/secure-host@<sha>  # runs as root: pin it
+      - uses: SOURCE_OWNER/SOURCE_REPO/secure-host@<sha>  # runs as root: pin it
         with: {egress: write-policy}
       - run: make test artifact              # produces the single payload file, artifact; no root
       - id: hash

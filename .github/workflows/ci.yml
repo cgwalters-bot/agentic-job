@@ -48,6 +48,11 @@ jobs:
       e2e: ${{ (github.event_name == 'pull_request' || steps.queued.outputs.passed == 'true') && 'false' || steps.paths.outputs.e2e }}
       fork-e2e: ${{ github.event_name == 'pull_request' && steps.queue.outputs.enabled != 'true' && steps.paths.outputs.e2e != 'false' }}
       review: ${{ steps.review.outputs.installed }}
+      corpus-changed: ${{ steps.paths.outputs.corpus-changed }}
+      old-tree-repo: ${{ steps.replays.outputs.old-tree-repository }}
+      old-tree-ref: ${{ steps.replays.outputs.old-tree-ref }}
+      agent-board-repo: ${{ steps.replays.outputs.agent-board-repository }}
+      agent-board-ref: ${{ steps.replays.outputs.agent-board-ref }}
     steps:
       - id: merge-base
         if: ${{ github.event_name == 'merge_group' }}
@@ -116,6 +121,49 @@ jobs:
             done < "$RUNNER_TEMP/changed-paths"
           fi
           echo "e2e=$e2e" >> "$GITHUB_OUTPUT"
+          # The queue used its base's pins. Exercise newly landed pins too.
+          if [ "$GITHUB_EVENT_NAME" = push ] && changed=$(git diff --name-only "$BASE" "$HEAD" -- .github/agentic-job/corpus.json) && [ -n "$changed" ]; then
+            echo 'corpus-changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      # Only a reviewed deployment can select the third-party test code.
+      # A proposal's checkout cannot change what is fetched and executed.
+      - id: replays
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.base_ref) || github.event.merge_group.base_ref || github.ref }}
+        shell: bash
+        run: |
+          [[ "$BASE_REF" == refs/heads/main ]] || exit 0
+          config=.github/agentic-job/corpus.json
+          # Validate proposed pins as data only; select executable test code
+          # exclusively from the protected main branch, never the proposal.
+          replays() {
+            jq -ers --arg repo "$1" '
+              def replay: type == "object" and keys == ["ref", "repository"]
+                and (.repository | test("\\A[A-Za-z0-9-]+/[A-Za-z0-9_][A-Za-z0-9._-]*\\z"))
+                and (.ref | test("\\A[0-9a-f]{40}\\z"));
+              if length != 1 or (.[0] | type) != "object" then error("expected one replay config object") else .[0] end
+              | if all(.[]; type == "object" and all(to_entries[];
+                  (.key == "old-tree" or .key == "agent-board") and (.value | replay))) then .
+                else error("each replay needs a repository and full commit SHA") end
+              | .[$repo] // {} | to_entries
+              | map("\(.key)-repository=\(.value.repository)\n\(.key)-ref=\(.value.ref)") | join("\n")'
+          }
+          proposed=$(git ls-tree HEAD -- "$config")
+          if [[ -n "$proposed" ]]; then
+            git show "HEAD:$config" | replays '' > /dev/null
+          fi
+          git cat-file -e "$BASE^{commit}"
+          entry=$(git ls-tree "$BASE" -- "$config")
+          if [[ -n "$entry" ]]; then
+            git show "$BASE:$config" | replays "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REPOSITORY" == cgwalters-forge/agentic-job ]]; then
+            # Bootstrap only: the merge queue's base predates corpus.json.
+            # Keep the existing deployment's previous pins through that merge.
+            printf '%s\n' \
+              'old-tree-repository=cgwalters-forge/cgwalters-devspace-sandbox' 'old-tree-ref=df1e867bb551ed8e36bd535f6d304a0861f54913' \
+              'agent-board-repository=cgwalters-forge/agent-board' 'agent-board-ref=ca122be554c61d374da91260b29daab5bf8a65e8' >> "$GITHUB_OUTPUT"
+          fi
       # Bootstrap only: the first PR adding the review caller has no
       # base-branch task/bounds yet. Read the base commit's files; never
       # substitute its head's to make that run pass. A merge group or push
@@ -593,28 +641,18 @@ jobs:
         if: ${{ always() }}
         run: docker rm --force job-container
 
-  # crates/agentic-job/tests/corpus: `collect` and `check` against gh-aw's
-  # pinned handlers, with a mocked forge, and the old tree's check and the
-  # new one on the same requests and hand-backs. The old tree is fetched
-  # at the commit pinned below, and gh-aw's scripts at the commit
-  # the old tree vendored them from; neither is copied here.
+  # Pinned gh-aw handler coverage always runs in full CI. The optional
+  # deployment replays use reviewed pins from the changes job.
   corpus:
     needs: changes
-    if: ${{ needs.changes.outputs.full == 'true' }}
+    if: ${{ needs.changes.outputs.full == 'true' || needs.changes.outputs.corpus-changed == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
-      OLD_TREE: ${{ github.workspace }}/old-tree
       GH_AW: ${{ github.workspace }}/gh-aw
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: cgwalters-forge/cgwalters-devspace-sandbox
-          ref: df1e867bb551ed8e36bd535f6d304a0861f54913
-          path: old-tree
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -631,23 +669,34 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: just@1.58.0
-      - run: node --test crates/agentic-job/tests/corpus/corpus.test.mjs
+      - run: just test-safe-output-handlers
         env:
           AGENTIC_JOB: target/debug/agentic-job
           GH_AW_JS: ${{ env.GH_AW }}/actions/setup/js
-      - run: just test-safe-output-handlers
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ needs.changes.outputs.old-tree-repo != '' }}
+        with:
+          repository: ${{ needs.changes.outputs.old-tree-repo }}
+          ref: ${{ needs.changes.outputs.old-tree-ref }}
+          path: old-tree
+          persist-credentials: false
+      - run: node --test crates/agentic-job/tests/corpus/corpus.test.mjs
+        if: ${{ needs.changes.outputs.old-tree-repo != '' }}
         env:
+          OLD_TREE: ${{ github.workspace }}/old-tree
           AGENTIC_JOB: target/debug/agentic-job
           GH_AW_JS: ${{ env.GH_AW }}/actions/setup/js
       # Read-only replay of the actual scheduler's failed-composite path;
       # no forge token, service or inference endpoint is used by the test.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ needs.changes.outputs.agent-board-repo != '' }}
         with:
-          repository: cgwalters-forge/agent-board
-          ref: ca122be554c61d374da91260b29daab5bf8a65e8
+          repository: ${{ needs.changes.outputs.agent-board-repo }}
+          ref: ${{ needs.changes.outputs.agent-board-ref }}
           path: agent-board
           persist-credentials: false
       - run: cargo test --locked --test workflows agent_board_classifies_the_failed_host_composite -- --ignored --exact --nocapture
+        if: ${{ needs.changes.outputs.agent-board-repo != '' }}
         env:
           AGENTIC_JOB_TEST_AGENT_BOARD: ${{ github.workspace }}/agent-board
 
@@ -2410,6 +2459,7 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           FULL: ${{ needs.changes.outputs.full }}
+          CORPUS_CHANGED: ${{ needs.changes.outputs.corpus-changed }}
           HOST: ${{ needs.changes.outputs.host }}
           E2E: ${{ needs.changes.outputs.e2e }}
           REVIEW: ${{ needs.changes.outputs.review }}
@@ -2419,13 +2469,13 @@ jobs:
           # workflow call's ignore only where every line closes its quotes.
           FILTER: >-
             $fork_e2e == "false" and all(to_entries[]; .value.result == "success" or (.value.result == "skipped" and (
-            ($full == "false" and .key != "changes") or
+            ($full == "false" and .key != "changes" and (.key != "corpus" or $corpus_changed != "true")) or
             ($host == "false" and (.key | IN("sandbox", "secure-host", "secure-host-options", "world-write", "world-write-runtime", "secure-host-image", "secure-host-write-policy"))) or
             ($e2e == "false" and (.key | IN("proposals", "e2e-proposals", "e2e-deterministic", "e2e-scratch", "e2e-full", "e2e-limit", "e2e-write-policy", "e2e-event", "e2e-analysis", "e2e-analysis-refused", "e2e-secondary", "e2e-secondary-refused", "e2e-people", "e2e-items-scratch", "e2e-items", "e2e-threads-scratch", "e2e-threads", "e2e-check-run", "e2e-review", "e2e-dispatch", "e2e-compose", "e2e-dispatch-verify", "e2e-verify"))) or
             (.key == "e2e-check-run" and $event == "push") or
             (.key == "e2e-review" and $review != "true"))))
         run: >-
-          jq -e --arg full "$FULL" --arg host "$HOST" --arg e2e "$E2E" --arg review "$REVIEW" --arg fork_e2e "$FORK_E2E" --arg event "$EVENT"
+          jq -e --arg full "$FULL" --arg corpus_changed "$CORPUS_CHANGED" --arg host "$HOST" --arg e2e "$E2E" --arg review "$REVIEW" --arg fork_e2e "$FORK_E2E" --arg event "$EVENT"
           "$FILTER" <<<"$NEEDS"
 
   # Only this sentinel is required in the ruleset. Always report a failure
