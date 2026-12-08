@@ -1329,11 +1329,14 @@ jobs:
           [[ ! "$OVER_BUDGET" =~ ^[0-9]+(\.[0-9]+)?\ of\ [0-9]+(\.[0-9]+)?\ AIC$ ]] || [ "$reaction" = confused ] ||
             text="$text Its last reply took the agent over budget: it spent $OVER_BUDGET."
           printf '%s\n' "text=$text" "reaction=$reaction" | tee -a "$GITHUB_OUTPUT"
-      # The same bounded lookup at start and finish, including retries, by
-      # policy's binary, bound to this run's policy upload as the apply
-      # job binds it: the ID is the caller's, and an agent upload is
-      # executable code too. It holds the status token; nothing else here
-      # runs.
+      # As in apply, bind the binary to this run's policy upload before
+      # it can hold the status token. Retry only the metadata GET so a
+      # brief API outage after publication doesn't skip the status edit.
+      # Do not follow redirects. The five-minute job timeout bounds the
+      # lookup without cutting off a slow reply to make another request.
+      # Stop scheduling retries after four minutes; curl honors Retry-After.
+      # A caller-selected runner may lack curl: then read once with gh api,
+      # as before, which neither retries nor refuses redirects.
       - name: Require policy's binary
         if: ${{ (fromJSON(inputs.policy).notify == 'comment' && fromJSON(inputs.policy).notified == 'true') || (needs.apply.outputs.missing-data == 'true' && fromJSON(inputs.policy).notify-item != '' && fromJSON(inputs.policy).notify-item != '*') }}
         env:
@@ -1341,9 +1344,24 @@ jobs:
           NAME: ${{ fromJSON(inputs.policy).artifact-prefix }}agentic-job-binary
         run: |
           [[ "$BINARY" =~ ^[1-9][0-9]*$ ]] || { echo '::error::the policy binary artifact ID is required'; exit 1; }
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$BINARY" |
-            jq -e --arg name "$NAME" --arg run "$GITHUB_RUN_ID" \
-              '.name == $name and (.workflow_run.id | tostring) == $run' > /dev/null
+          metadata=$(mktemp)
+          trap 'rm -f "$metadata"' EXIT
+          rc=0 code='' tool=curl
+          if command -v curl > /dev/null; then
+            code=$(curl -q --silent --show-error --fail --retry 2 --retry-max-time 240 \
+              --header @- --output "$metadata" --write-out '%{http_code}' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$BINARY" <<< "Authorization: Bearer $GH_TOKEN") || rc=$?
+          else
+            tool='gh api'
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$BINARY" > "$metadata" && code=200 || rc=$?
+          fi
+          if [ "$rc" != 0 ] || [ "$code" != 200 ]; then
+            echo "::error::Conclude could not read policy binary metadata ($tool exit $rc, HTTP ${code:-unknown}). Status was not updated; see apply for the publication result."
+            exit 1
+          fi
+          jq -e --arg name "$NAME" --arg run "$GITHUB_RUN_ID" \
+            '.name == $name and (.workflow_run.id | tostring) == $run' "$metadata" > /dev/null ||
+            { echo '::error::Policy binary metadata does not match this run and artifact name'; exit 1; }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ (fromJSON(inputs.policy).notify == 'comment' && fromJSON(inputs.policy).notified == 'true') || (needs.apply.outputs.missing-data == 'true' && fromJSON(inputs.policy).notify-item != '' && fromJSON(inputs.policy).notify-item != '*') }}
         with:

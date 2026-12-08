@@ -1,6 +1,9 @@
 //! Apply's workflow shape and actual shell steps, without credentials or a forge.
 #![allow(clippy::unwrap_used)]
 
+#[path = "support/loopback.rs"]
+mod loopback;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -1018,8 +1021,7 @@ fn definition(file: &str) -> Yaml {
         .remove(0)
 }
 
-// Some guards are deliberately identical in apply and conclude. Select the
-// job explicitly so their equality can be checked rather than assumed.
+// Select the job explicitly when a step name appears in more than one job.
 fn step(doc: &Yaml, job: &str, name: &str) -> Yaml {
     let mut found = doc["jobs"][job]["steps"]
         .as_vec()
@@ -2447,10 +2449,189 @@ fn issue_linking_executes_only_policy_binary_artifacts_from_this_run() {
             ),
         );
     }
-    assert_eq!(
-        step(&doc, "conclude", "Require policy's binary")["run"],
-        require["run"]
-    );
+}
+
+#[test]
+fn conclude_retries_only_transient_metadata_reads_after_apply() {
+    use loopback::Forge;
+
+    let doc = definition("apply.yml");
+    let require = step(&doc, "conclude", "Require policy's binary");
+    let edit = step(&doc, "conclude", "Edit the status comment");
+    assert_eq!(require["if"], edit["if"]);
+    assert!(!require["if"].as_str().unwrap().contains("always()"));
+
+    const NAME: &str = "p-agentic-job-binary";
+    const ARTIFACT: &str = "/repos/o/r/actions/artifacts/42";
+    const COMMENT_LIST: &str = "/repos/o/r/issues/1/comments";
+    const COMMENT: &str = "/repos/o/r/issues/comments/5";
+    const ENDED: &str = "Apply finished";
+    // The previous guard gave the first request only 15 seconds.
+    const SLOW: std::time::Duration = std::time::Duration::from_secs(16);
+    for (id, responses, slow_success, name, run, requests, error) in [
+        ("42", &[200, 429, 429][..], true, NAME, 7, 1, ""),
+        ("42", &[502, 200], false, NAME, 7, 2, ""),
+        ("42", &[502, 502, 200], false, NAME, 7, 3, ""),
+        ("42", &[502, 502, 502], false, NAME, 7, 3, "HTTP 502"),
+        ("42", &[404], false, NAME, 7, 1, "HTTP 404"),
+        ("42", &[200], false, NAME, 8, 1, "does not match"),
+        (
+            "42",
+            &[200],
+            false,
+            "q-agentic-job-binary",
+            7,
+            1,
+            "does not match",
+        ),
+        ("1,2", &[], false, NAME, 7, 0, "artifact ID is required"),
+    ] {
+        let succeeds = error.is_empty();
+        let mut replies = responses.iter().copied();
+        let forge = Forge::new(move |method, route| match (method, route) {
+            ("GET", ARTIFACT) => {
+                let status = replies.next().unwrap_or(404);
+                if slow_success && status == 200 {
+                    std::thread::sleep(SLOW);
+                }
+                let body = match status {
+                    200 => json!({"name":name, "workflow_run":{"id":run}}),
+                    // Even matching metadata in an HTTP error must not pass.
+                    _ => json!({"name":NAME, "workflow_run":{"id":7}}),
+                };
+                (status, body)
+            }
+            ("GET", "/user") => (200, json!({"login":"bot"})),
+            ("GET", COMMENT_LIST) => (
+                200,
+                json!([{"id":5, "user":{"login":"bot"},
+                    "body":"Running\n\n<!-- agentic-job-run: 7 -->\n\n<!-- agentic-job-status -->"}]),
+            ),
+            ("PATCH", COMMENT) => (200, json!({"id":5})),
+            _ => (404, json!({})),
+        });
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let made =
+            json!({"type":"add_comment", "url":"https://github.com/o/r/issues/1#issuecomment-5"});
+        json_file(dir.path(), "made.jsonl", &made);
+        json_file(dir.path(), "handler-config.json", &json!({}));
+        json_file(dir.path(), "skipped.json", &json!([]));
+        status(
+            &run_step(
+                dir.path(),
+                "Write applied.json",
+                &[
+                    ("GH_AW_TMP", path),
+                    ("MADE", "made.jsonl"),
+                    ("OUTPUT_REPO", "o/r"),
+                    ("EXIT", "0"),
+                ],
+            ),
+            0,
+        );
+        let receipt = fs::read(dir.path().join("applied.json")).unwrap();
+        assert_eq!(read_json(dir.path(), "applied.json")["made"], json!([made]));
+
+        let out = bash(
+            dir.path(),
+            require["run"].as_str().unwrap(),
+            &[
+                ("BINARY", id),
+                ("NAME", NAME),
+                ("GITHUB_REPOSITORY", "o/r"),
+                ("GITHUB_RUN_ID", "7"),
+                ("GITHUB_API_URL", &forge.url),
+                ("GH_TOKEN", "not-a-token"),
+                ("NO_PROXY", "127.0.0.1"),
+                ("no_proxy", "127.0.0.1"),
+            ],
+        );
+        // As in Actions, only a successful guard permits the download and
+        // the next step. Use the built binary in place of the download.
+        if out.status.success() {
+            let binary = dir.path().join("conclude-binary");
+            fs::create_dir(&binary).unwrap();
+            fs::copy(BIN, binary.join("agentic-job")).unwrap();
+            status(
+                &bash(
+                    dir.path(),
+                    edit["run"].as_str().unwrap(),
+                    &[
+                        ("REPO", "o/r"),
+                        ("ITEM", "1"),
+                        ("GITHUB_RUN_ID", "7"),
+                        ("GITHUB_API_URL", &forge.url),
+                        ("STATUS_TOKEN", "not-a-token"),
+                        ("NO_PROXY", "127.0.0.1"),
+                        ("no_proxy", "127.0.0.1"),
+                        ("RUNNER_TEMP", path),
+                        ("TEXT", ENDED),
+                    ],
+                ),
+                0,
+            );
+        }
+        let seen = forge.seen.lock().unwrap();
+        let metadata: Vec<_> = seen.iter().filter(|r| r.path == ARTIFACT).collect();
+        assert_eq!(metadata.len(), requests, "{seen:?}; {}", text(&out));
+        assert!(metadata.iter().all(|r| r.method == "GET"));
+        assert_eq!(out.status.success(), succeeds, "{}", text(&out));
+        assert!(text(&out).contains(error), "{}", text(&out));
+        assert_eq!(fs::read(dir.path().join("applied.json")).unwrap(), receipt);
+        if succeeds {
+            let writes: Vec<_> = seen.iter().filter(|r| r.method != "GET").collect();
+            assert_eq!(writes.len(), 1, "{seen:?}");
+            assert_eq!(writes[0].method, "PATCH");
+            assert_eq!(writes[0].path, COMMENT);
+            assert!(writes[0].body["body"].as_str().unwrap().starts_with(ENDED));
+        } else {
+            assert_eq!(seen.len(), requests, "{seen:?}");
+        }
+    }
+
+    // A caller-selected runner may provide gh and jq but not curl.
+    for (gh_exit, run, error) in [
+        (0, 7, ""),
+        (0, 8, "does not match"),
+        (1, 7, "gh api exit 1"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        for tool in ["bash", "jq", "mktemp", "rm"] {
+            let found = bash(dir.path(), &format!("command -v {tool}"), &[]);
+            let found = String::from_utf8(found.stdout).unwrap();
+            std::os::unix::fs::symlink(found.trim(), bin.join(tool)).unwrap();
+        }
+        let gh = bin.join("gh");
+        fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> gh.log\n\
+                 echo '{{\"name\":\"{NAME}\",\"workflow_run\":{{\"id\":{run}}}}}'\nexit {gh_exit}\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let out = bash(
+            dir.path(),
+            require["run"].as_str().unwrap(),
+            &[
+                ("PATH", bin.to_str().unwrap()),
+                ("BINARY", "42"),
+                ("NAME", NAME),
+                ("GITHUB_REPOSITORY", "o/r"),
+                ("GITHUB_RUN_ID", "7"),
+            ],
+        );
+        assert_eq!(out.status.success(), error.is_empty(), "{}", text(&out));
+        assert!(text(&out).contains(error), "{}", text(&out));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("gh.log")).unwrap(),
+            "api repos/o/r/actions/artifacts/42\n"
+        );
+    }
 }
 
 #[test]

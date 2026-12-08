@@ -36,7 +36,7 @@ pub struct Forge {
 }
 
 impl Forge {
-    pub fn new(answer: fn(&str, &str) -> (u16, Value)) -> Self {
+    pub fn new(mut answer: impl FnMut(&str, &str) -> (u16, Value) + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
