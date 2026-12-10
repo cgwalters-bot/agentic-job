@@ -51,9 +51,6 @@ credentials in other jobs, as the reusable workflow does
 
 ## What a later step can rely on
 
-These controls assume a fresh, trusted runner image without arbitrary
-privileged helpers. A passing check does not establish that prerequisite.
-
 | After the step | Unless |
 | --- | --- |
 | No general-purpose sudo, root group membership or access to the container daemon socket. A limited sudo grant to the root-owned probe helper remains | `host.lock-runner = false`, which also turns off the rows below but the world-write one |
@@ -67,8 +64,7 @@ The write policy is not exfiltration prevention. Reads (GET, HEAD,
 OPTIONS) pass to most hosts and can carry data in their URLs, the
 runner's own writes to the Actions service and artifact storage are
 allowed, and DNS to the configured resolvers, connections open before
-setup and configured direct endpoints, such as an inference broker on the
-tailnet, pass outside the proxy
+setup and configured direct endpoints pass outside the proxy
 ([`policy.rs`](../crates/secure-host/src/proxy/policy.rs),
 [`network.rs`](../crates/secure-host/src/network.rs)).
 
@@ -231,13 +227,18 @@ when unset and refuses an explicit `false`. The workflow's
 The policy holds the agent, the setup script and every later step. Because
 the agent is the runner's uid, it also gets the runner's own write rules:
 the Actions service, and PUTs to the artifact storage accounts listed in
-[the proxy's policy](../crates/secure-host/src/proxy/policy.rs). The agent
-job refuses a private caller or target with the policy on
-([private repositories](private-repositories.md#opting-in)).
+[the proxy's policy](../crates/secure-host/src/proxy/policy.rs).
 
-`run`'s own requests go through the proxy too. The one built-in exception
-is an inference broker on the tailnet. A provider's API or a broker at a
-public address needs a `[[write]]` rule of yours.
+The register and agent runners need network access to the inference endpoint.
+With the write policy on, a public broker must be reachable on port 80 or 443
+and needs a `[[write]]` rule for the agent job. Copy the
+[shipped policy](../crates/secure-host/egress/policy.toml) and add rules for the
+broker host and the [run and model routes](inference-praxis.md#what-a-broker-provides)
+your agent uses. In your caller-owned runner TOML, set `[egress]` `policy` to
+the absolute path of that trusted file on the agent runner and pass the runner
+TOML as the workflow's `config` input. The policy file replaces the shipped
+file rather than extending it. For a supported private endpoint, see
+[direct inference egress](../secure-host/docs/egress.md#optional-direct-inference-egress).
 
 ### The runner-only launch gate
 

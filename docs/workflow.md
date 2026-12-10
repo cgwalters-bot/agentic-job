@@ -365,9 +365,8 @@ ended run, which `run` refuses, so re-run all jobs.
 `[{"repo":"OWNER/REPO","ref":"main"}]`. Omit `ref` to use the default branch.
 The policy machine resolves each ref to a full commit before the agent machine
 starts. It confirms public visibility through the forge API; errors fail closed.
-The reusable workflow refuses private context repositories because run evidence
-can disclose source and context is cloned without a credential (see
-[private repositories](private-repositories.md)); only the target may be private.
+See the [repository visibility policy](private-repositories.md) for the
+reusable workflow's checks.
 The CLI also admits non-public context only
 when every caller/organization bounds file allows its repository. Every clone URL
 must name that repository on a host allowed by every bounds file. Public context
@@ -665,26 +664,9 @@ example step in each. The shipped [dispatch.yml](../.github/workflows/dispatch.y
 still calls `agentic-job.yml`, so that its agent job stays a called
 workflow's for the broker.
 
-### Migrating from the Tailscale inputs
-
-`tailscale-oauth-client-id`, `tailscale-audience` and `tailscale-tags`
-are gone, and so is the workflow's own `tailscale/github-action` step.
-A caller that joined a tailnet with them now writes its agent job as
-above, with a network join in register as well as before secure-host in
-the agent job. Use an action of your own choosing, pinned by commit;
-the agent job's join must need no identity token or long-lived secret.
-A copy of `agentic-job.yml` kept for such a step is no longer needed,
-nor a variable set in place of `job.workflow_*`: the policy call's
-`source-repository` and `source-sha` outputs name the source. A caller
-that set none of them changes nothing. Join without the network's DNS;
-`sandbox setup` refuses a resolver on the tailnet.
-
-A composed caller registers in its own job, not in the agent job, which
-must have no `id-token`. Its registration identity no longer names
-`agentic-job.yml` as `job_workflow_ref`, so a `called_workflows` entry for
-that file no longer matches. The broker must admit the registering
-workflow instead
-([inference admission](inference.md#which-workflows-a-broker-admits)).
+The reusable workflow does not join a network for you. For runners that
+need a network join, see [broker configuration](#broker-configuration-for-custom-callers)
+and the [optional deployment recipe](../secure-host/docs/egress.md#optional-direct-inference-egress).
 
 ### Migrating an agent job of your own off secure-host's agent steps
 
@@ -713,9 +695,7 @@ setup`, and give `run` a `runner-home`, which it requires, and drop
 commit, `safe-outputs-artifact-id` and `safe-outputs-artifact-digest`,
 the run action's outputs of those names; the call needs `actions: read`. A caller that called it
 directly calls `policy.yml` first, as [above](#the-pieces-and-an-agent-job-of-your-own),
-and `apply.yml` after it. A caller of `agentic-job.yml` changes nothing
-but dropping the `tailscale-*` inputs: a call that still passes them is
-refused when the workflow starts.
+and `apply.yml` after it.
 
 ### Migrating to pull requests from a fork
 
@@ -830,16 +810,9 @@ No caller-specific repository, account or network is required by agentic-job.
   used the chat session, whose job was skipped. Handing such a run back
   to a midstream fork through a trusted apply job is
   [specified, not built](dispatch.md#external-runs).
-  Claude Code and opencode have also run through the reusable workflow on
-  GitHub-hosted runners using its old built-in `tailscale-*` inputs, including
-  agent configuration and analysis runs (the [retest record](https://github.com/cgwalters-forge/agentic-job/issues/186#issuecomment-6081817294)).
-  Those inputs have since been removed; see
-  [Migrating from the Tailscale inputs](#migrating-from-the-tailscale-inputs).
-  A caller-owned network join has run a real agent on hosted
-  `ubuntu-26.04` only in this repository's [`review.yml`](review.md#configuration),
-  which composes the pieces itself and joins this deployment's tailnet, then
-  inline and now in its network step
-  (opencode, [run 38666714558](https://github.com/cgwalters-forge/agentic-job/actions/runs/38666714558)); no other caller has.
+   A caller-owned network join has run OpenCode on hosted `ubuntu-26.04`
+   in this repository's composed [`review.yml`](review.md#configuration)
+   ([run 38666714558](https://github.com/cgwalters-forge/agentic-job/actions/runs/38666714558)).
 - This repository's CI opens no pull request: apply opens one only from
   a fork, which takes a PAT that CI does not hold. `apply.test.cjs` runs
   the fork step, the handlers' configuration and the guard against a
@@ -1105,7 +1078,7 @@ jobs:
 ```
 
 Copy the [shipped bounds file](../.github/agentic-job/allow.toml) to the path
-above, set its `repos` and the call's `repo` to your public repository, and
+above, set its `repos` and the call's `repo` to your repository, and
 replace `COMMIT` with a reviewed commit. Put these jobs in a workflow with
 your chosen trigger. The producer above sends a noop; replace it with your
 job's requests. For comments, set `comment-target` to an existing issue number.
@@ -1187,22 +1160,17 @@ second-user workaround ([inference.md](inference.md#a-provider-api-key)).
 Opencode also needs
 its `model`, which has no default.
 
-For a first hosted run, use the [GitHub Quickstart](quickstart.md#github)
-instead of copying the custom caller above. The broker must implement the
+The broker must implement the
 [registration and lifecycle API](inference.md#what-a-broker-provides).
 
-- **A network route:** either disposable self-hosted runners on
-  the proxy's network, or a composed caller that joins it in both the
-  register job and the agent job (before `secure-host`)
-  ([above](#the-pieces-and-an-agent-job-of-your-own)), with whatever that
-  network's operator issues for it. Of the register and agent pair, the
-  register job alone has an identity token; the agent job must join
-  without one. The [optional detector](#optional-threat-detection), a
-  separate job of check, has its own `id-token: write` and registers its
-  own run when `AGENTIC_JOB_DETECT_MODEL` is set, from a hosted runner that
-  then also needs a route to the broker. For example, `review.yml`'s
-  [network step](review.md#configuration) mints a single-use join key in
-  register and passes it as a secret to the agent job.
+- **A network route:** the register and agent runners both need to reach
+  the inference endpoint. If you need a network join, use a
+  [composed caller](#the-pieces-and-an-agent-job-of-your-own) and join in
+  both jobs, before `secure-host` in the agent job. The agent job must join
+  without an identity token or long-lived secret. The agent also needs
+  [egress after lockdown](secure-host.md#the-egress-write-policy-for-an-agent-job).
+  If enabled, the [optional detector](#optional-threat-detection) registers
+  its own run and needs the same network reach from its hosted runner.
 - **Broker admission:** the broker operator must enable a `called_workflows`
   policy entry for `UPSTREAM/agentic-job/.github/workflows/agentic-job.yml`,
   the exact commit pinned by the caller (`job_workflow_sha`), and the calling
@@ -1330,14 +1298,8 @@ and the packages are written over this file by `agentic-job config`,
 which takes each as the value of one key and never reads it as TOML.
 It also adds the file's `[setup.repo-packages]` list for the target
 repository ([a target's toolchain](dispatch.md#giving-runs-a-toolchain)).
-There is no workflow input for the egress proxy's write rules: `[egress]
-policy` in this file names a file that replaces
-[the binary's](../crates/secure-host/egress/policy.toml). `sandbox setup` reads that path on
-the agent machine, as root, from the job's workspace, which is the calling
-repository checked out at the policy job's commit; give a path in that
-repository, relative to its root. Without a rule there, any request but
-`GET`, `HEAD` or `OPTIONS` from the sandbox user (a test suite that posts,
-a publish, a login) gets `403 refused by the egress proxy`.
+There is no separate workflow input for proxy write rules. Set `[egress]`
+`policy` in the runner configuration to [use a custom policy file](secure-host.md#the-egress-write-policy-for-an-agent-job).
 
 **Runners.** `agent-runner` is the machine the agent works on: thrown
 away after the job, with passwordless sudo for the runner's user,
@@ -1410,41 +1372,9 @@ passes the secret `INFERENCE_API_KEY` to no job
 `inference-provider: github` alone sets `api-key` and GitHub's API root,
 whatever `inference-register` and `inference-url` say, unless
 `inference-register` is `api-key` ([GitHub billing](inference.md#a-provider-api-key)). The proxy speaks
-[praxis-credential-broker](https://github.com/cgwalters-bot/praxis-credential-broker)'s run API. A proxy on a private network is
-reached by joining it in a step of your own agent job. When the inference URL is an HTTP(S) IPv4 literal in
-100.64.0.0/10, `agentic-job config` defaults `[egress] direct` to that URL
-so that the run token never crosses the egress proxy. An explicit `direct`
-list in the configuration file (even an empty one), or supplied with
-`--list egress.direct=...`, takes precedence; other addresses are not
-added automatically. The agent job refuses an address on the tailnet
-that is not listed there before it sets the sandbox up, since the agent
-could not reach it.
-
-A `github-oidc` broker can instead be named by its tailnet name, which
-the policy job, off the tailnet, records as given. An agent job of your
-own whose network step resolved that name, before `prepare`, passes the
-address to `prepare` as `inference-address`: a tailnet IPv4 address
-(100.64.0.0/10) that replaces only the URL's host, keeping its scheme,
-port and path, and that `egress.direct` then opens as above. `prepare`
-refuses it for another registration mode, for a URL that already has an
-address, for an `https` URL, whose certificate would not name the
-address, and alongside `anthropic-url` or `openai-url`. The run's
-`summary.json` records it as `inference_address`, beside the policy's
-URL in the policy upload. The run registers at, and sends its token
-to, whichever tailnet node has that address, and nothing but the range
-binds it to the name: take it only from your own step that resolved the
-name, never from the item's or event's text. Without it, a name the runner cannot resolve
-fails the reachability check before setup, naming the host.
-`agentic-job.yml`'s own agent and register jobs take no address: with
-them, the URL has to be one their runner reaches.
-
-What the operator of a praxis-credential-broker has to turn on for a
-run of this workflow to be admitted is written up, with what each
-setting gives up, in
-[tracker#405](https://github.com/cgwalters-forge/tracker/issues/405#issuecomment-6030469435): a
-`called_workflows` entry naming this workflow file, the commit the
-caller pins and the calling repository, or `any_workflow` for an owner.
-Both are merged there and off.
+[praxis-credential-broker](https://github.com/cgwalters-bot/praxis-credential-broker)'s run API.
+See [broker configuration](#broker-configuration-for-custom-callers) for
+runner reachability and admission.
 
 ### Event-triggered callers
 
@@ -1517,7 +1447,7 @@ your repository:
 
 In each other caller, replace `uses: ./.github/workflows/agentic-job.yml` with
 `uses: UPSTREAM/agentic-job/.github/workflows/agentic-job.yml@COMMIT`,
-using a reviewed commit. In its bounds file, set `repos` to your public
+using a reviewed commit. In its bounds file, set `repos` to your exact
 repository and `bases` to the base branches you allow. Keep the caller's
 permissions and commit all its companion files to your default branch.
 The setup scripts are read from the trusted caller checkout; do not take

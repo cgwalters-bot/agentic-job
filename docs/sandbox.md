@@ -18,9 +18,6 @@ files or credentials from the agent.
 | Managed standalone host | Follow [standalone host setup](secure-host.md#on-a-host-without-a-github-actions-runner) on a supported disposable host. Load the matching `world_write.bpf.o` before running `sudo /usr/local/bin/agentic-job sandbox setup --config FILE` (use the installed binary's absolute path). Current-source setup does not create a separate account. If starting from a root shell or systemd rather than using sudo as the runner, set `host.runner-user` to the existing non-root runner user. |
 | Externally isolated runner | With `[host] isolation = "external"`, do not run `sandbox setup` or `sandbox prepare`. Disable the local proxy (`egress.proxy = false`). [Mount the trusted run config read-only](interface.md#files-read) and pass it to `run --config`. Use one job per fresh runner, enforce an outbound allowlist that blocks cloud metadata, and do not expose a host engine socket or extra credentials. Declaring or detecting external mode does not verify those controls. See [external isolation and GitLab detection](gitlab.md#explicit-external-host-isolation). |
 
-The [GitLab trial](try-gitlab.md) demonstrates publication, not agent execution.
-The [Forgejo trial](try-forgejo.md) checks a scripted handback without an agent.
-
 ## What setup does for an agent
 
 Standalone `sandbox setup` installs configured tools,
@@ -73,7 +70,7 @@ pinned package that replaces or shadows the caller's executable. See
 | `egress.write-policy` | Applies the proxy's write restrictions to the runner user, including [built-in GitHub Actions write allowances](secure-host.md#the-egress-write-policy-for-an-agent-job). When composing a run configuration with the proxy enabled, `agentic-job config` turns this on if unset. `run` refuses to start an agent with the proxy enabled but this policy disabled. |
 | `egress.proxy = false` | Turns off proxy filtering. On a managed host, metadata blocking is separate (`host.deny-runner-metadata`); on an externally isolated runner, network restrictions are your responsibility. |
 | `egress.policy` | Points to a proxy policy file. The default destination mode, `reads-anywhere`, permits reads to public destinations not on the threat feed. In that file, set `[egress]` with `mode = "allowlist"` and `allow` to restrict reads as well as writes. It accepts domains (including their subdomains) and gh-aw ecosystem names, up to 256 domains after expansion. It rejects IP literals. Allowlisting a domain does not grant permission to write to it. With an image up to v0.6.9 and `egress.write-policy` enabled, the image's check requires a successful read of `https://example.com/`; include `example.com` in the allowlist for such an image. |
-| `egress.direct` | Lists exact tailnet IPv4 addresses and ports reachable without the proxy under write policy. Use only for trusted endpoints such as the [inference proxy](inference.md), so the run token does not cross the egress proxy. |
+| `egress.direct` | Lists exact endpoints in the supported IPv4 range that can bypass the proxy under write policy. See [direct inference egress](../secure-host/docs/egress.md#optional-direct-inference-egress) for the range and setup. |
 | `host.close-resolved` | Off by default. On systemd 258 or later, restricts local access to systemd-resolved's interfaces to close a DNS path around the proxy for other local users. The runner user retains resolver access, so this does not close every DNS path for the agent. |
 
 The proxy cannot reach private or local networks, even when an allowed name

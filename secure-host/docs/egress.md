@@ -182,6 +182,28 @@ too, and installs a bus policy that refuses calls to
 who connects, so a container's subordinate uids are refused too. It
 needs systemd 258 or newer where resolved is socket-activated.
 
+## Optional direct inference egress
+
+For a broker on a trusted tailnet, the register and agent runners can join
+before lockdown or start already connected. Restrict their access to the
+broker, leave no join credential on the runner and do not use tailnet DNS
+for managed host setup.
+
+With an HTTP(S) inference URL using a literal IPv4 address in `100.64.0.0/10`
+(for example, `http://100.64.0.1:18080`), `agentic-job config` adds the exact
+endpoint to `egress.direct` by default. This keeps the run token out of the
+egress proxy without disabling write filtering for other destinations. An
+explicit `direct` list, even an empty one, overrides the default. With write
+filtering on, an inference address in that range must be listed.
+
+The reusable workflow does not join the network and no longer accepts the old
+`tailscale-*` inputs. A [composed caller](../../docs/workflow.md#the-pieces-and-an-agent-job-of-your-own)
+can resolve a named broker in a trusted step before `prepare` and pass its
+IPv4 address in `100.64.0.0/10` as `inference-address`. This replaces only the host of a named
+HTTP URL and is supported only for `github-oidc` without `anthropic-url` or
+`openai-url` overrides. Take the address only from trusted resolution, never
+from task or event text: the agent sends its token to the address supplied.
+
 ## What egress does not stop
 
 - Reads are open, so data can leave in a `GET` to a host that is not on
@@ -192,8 +214,6 @@ needs systemd 258 or newer where resolved is socket-activated.
 - DNS to the resolvers stays a channel, for every user.
 - The runner's built-in write endpoints above.
 - Connections opened before setup.
-- Agent jobs cannot opt in yet: a provider's API and the tailnet are
-  refused through it.
 
 For DNS/IP-only filtering, see
 [step-security/harden-runner](https://github.com/step-security/harden-runner).

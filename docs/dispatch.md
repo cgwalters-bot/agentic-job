@@ -31,8 +31,9 @@ your caller repository. In the workflow, set `jobs.run.uses` to
 `SOURCE_OWNER/agentic-job/.github/workflows/agentic-job.yml@COMMIT` and set
 the `target` checkout's `repository` and `ref` to `SOURCE_OWNER/agentic-job`
 and that same full, reviewed commit SHA. In the bounds, set `repos` to your
-exact public target repository, with `main` as the base. Commit the files
+exact target repository, with `main` as the base. Commit the files
 to the protected default branch and allow the pinned workflows and actions.
+See the [repository visibility policy](private-repositories.md) for GitHub dispatches.
 
 For the trial, leave variables unset and choose an issue in the caller
 repository. The script ignores `task` and posts a canned comment, with no
@@ -42,13 +43,13 @@ inference or additional secret.
 
 | Input | Value |
 | --- | --- |
-| `repo`, `item`, `task` | Public `OWNER/REPO`, positive item number, public task text. |
+| `repo`, `item`, `task` | Target `OWNER/REPO`, positive item number, public task text. |
 | `kind` | Profile below. |
 | `item-repo` | Allowlisted `OWNER/TRACKER` for implement, triage or research. Comments follow the item; changes target `repo`. |
 | `base` | Implement only: [stack on `pr:N`](#stack-an-implement-run); otherwise `main`. |
 | `status-comment` | Reuse the status account's comment on this item by ID. |
 | `status-comment-mode` | `edit` (default) reuses one status; `add` posts one per run. |
-| `session`, `idle-minutes`, `runner` | [Session and runner selection](#start-a-session-on-a-chosen-runner). |
+| `session`, `idle-minutes`, `runner` | [Session and runner selection](#start-a-session-on-a-chosen-runner) and [idle limit](interactive.md#session-limits). |
 
 ### Choose a profile
 
@@ -105,21 +106,20 @@ Set these GitHub repository variables on the caller, not in the dispatch:
 | `INFERENCE_URL`, `INFERENCE_AUDIENCE` | Reachable broker URL and its configured GitHub OIDC audience. No provider API key on the runner. |
 | `RUNNER_GATE` | `true` (in any case) to start the agent only through the [launch gate](secure-host.md#the-runner-only-launch-gate), without the job's read token. No hosted runner passes it yet. |
 
-Confirm [broker admission](inference.md#which-workflows-a-broker-admits),
-budgets and reachability from registration and agent jobs. For private
-network access, you may need to [compose your own job](workflow.md#the-pieces-and-an-agent-job-of-your-own).
+The register and agent runners both need network access to the inference
+endpoint. See [broker configuration](workflow.md#broker-configuration-for-custom-callers)
+for admission and limits.
 
 ## Start a session on a chosen runner
 
 Set `session=true` to [keep the agent available](interactive.md) after its
-first turn. `idle-minutes` defaults to 10, maximum 60. No scripted runs or
-reviews. Check and apply wait for the session to end.
+first turn. Sessions are unavailable for scripted runs and reviews. Check
+and apply wait for the session to end.
 
 Set `runner` to a name in the caller's `AGENT_RUNNERS` JSON map, for example
 `{"isolated":{"runs-on":["self-hosted","isolated"],"config":".github/agentic-job/session.toml"}}`.
-Names prevent tasks from choosing labels or paths outside that map. Omit
-`runner` for the defaults. For sessions, use a runner already on the tailnet
-and a `[session]` configuration that admits the operator.
+Use a runner [configured for GitHub session access](interactive.md#github-session-deployment-with-tailscale)
+that the operator can reach.
 
 ## Giving runs a toolchain
 
@@ -202,32 +202,15 @@ publish, use an [authorized integration](#forgejo-trial-publisher) instead.
 | `TRIAL_PUBLISH_AUDIENCE` | Optional: the audience of the bot's [authorized integration](#forgejo-trial-publisher). Unset, the trial ends at check. |
 | `TRIAL_PUBLISHER` | With `TRIAL_PUBLISH_AUDIENCE`: JSON labels for the [publisher's own runner](#forgejo-trial-publisher), with the same image prerequisites. |
 
-Example bounds for a public HTTPS target (replace the host, repository,
-base and fork with your own):
-
-```toml
-hosts = ["forge.example.org"]
-repos = ["example-org/target"]
-bases = ["main"]
-max_outputs = 1
-max_patch_bytes = 65536
-max_patch_files = 1
-
-[forgejo]
-push_repo = "example-bot/target"
-
-[forgejo.outputs]
-create_pull_request = { max = 1 }
-```
-
 Without a publisher, success means the one-file patch and draft request
 passed check, not that a pull request was opened.
 
 #### Forgejo trial bounds
 
 Replace the host, repository, base and fork with your own values. Keep the
-one-file and one-output limits for this trial. This example sets an explicit
-byte limit. Omitting `max_patch_bytes` leaves it to the organization bounds
+one-file and one-output limits for this trial. Check
+[repository visibility](private-repositories.md#what-is-checked) in the caller.
+Omitting `max_patch_bytes` leaves it to the organization bounds
 and artifact ceilings, as described in [configuration files](stable-interfaces.md#configuration-files).
 
 ```toml

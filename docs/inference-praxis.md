@@ -44,10 +44,6 @@ requests while the agent works, and ends the run at finish.
 | `identity-proxy` | none | An HTTPS CONNECT proxy for the identity-token request only, for a host that reaches the CI system only through one |
 | `anthropic-url`, `openai-url` | none | Override the routes above |
 
-`limits.max-requests` stops the run based on request counts from the broker;
-it is not a hard cap at the inference endpoint. Read the broker's address
-from configuration or the environment; never copy it into code.
-
 ### Registration modes
 
 `github-oidc` and `plain` register with the Praxis run API. GitHub OIDC here
@@ -142,17 +138,10 @@ deliberately. Never grant OIDC to the agent job to make admission succeed.
 
 ## Reaching the broker
 
-On a managed runner, `egress.write-policy` enforces the configured proxy
-policy. The default still allows reads to unlisted public hosts. To restrict
-read destinations as well, set `[egress] mode = "allowlist"` and list the
-needed domains in `allow` in the proxy policy file (`egress.policy`). Forge
-write exceptions still prevent private-source confinement. With external
-isolation, enforce egress on the host instead.
-
-See the [egress write policy](secure-host.md#the-egress-write-policy-for-an-agent-job)
-for routing a public broker or using `egress.direct` for a tailnet IPv4
-address. If you join a tailnet, do it in trusted steps before host lockdown,
-with no join credential left readable by the agent.
+The register and agent runners both need network access to the inference
+endpoint. On a managed runner, configure the [agent job's egress](secure-host.md#the-egress-write-policy-for-an-agent-job)
+so the agent can still reach it after lockdown. With external isolation,
+enforce egress on the host.
 
 ## Prompt caching
 

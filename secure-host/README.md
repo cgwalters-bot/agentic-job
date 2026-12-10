@@ -169,9 +169,8 @@ Any step can compromise the steps after it. The job is the unit of trust.
    runner's built-in endpoints. This is not complete exfiltration
    prevention: reads and DNS can carry data, the pinned image lets PUTs
    through to any `*.blob.core.windows.net` account, an attacker's
-   included, and the proxy sees the credentials sent through it. Agent jobs
-   cannot opt in yet: provider and tailnet requests are refused. See
-   [egress](docs/egress.md).
+   included, and the proxy sees the credentials sent through it. See
+   [egress](docs/egress.md) and the [agent job's write policy](../docs/secure-host.md#the-egress-write-policy-for-an-agent-job).
 8. **The Worker's .NET diagnostic sockets** let any step have
    `Runner.Worker` dump its memory, every secret of the job in it, if a
    caller's configuration sets `sandbox.unlink-worker-diagnostics = false`;

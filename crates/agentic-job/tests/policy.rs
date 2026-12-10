@@ -938,7 +938,7 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
     assert_eq!(generic.as_table().unwrap().len(), 2);
     assert_eq!(generic["setup"].as_table().unwrap().len(), 1);
     assert_eq!(default("timeout"), "auto");
-    let compose = |agent: &str, max_requests: &str, inference: &[&str]| {
+    let compose = |agent: &str, max_requests: &str, settings: &[&str]| {
         Command::new(BIN)
             .arg("config")
             .arg("--from")
@@ -946,7 +946,7 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
             .args(["--repo", "example-org/example"])
             .args(["--string", &format!("agent.name={agent}")])
             .args(["--integer", &format!("limits.max-requests={max_requests}")])
-            .args(inference.iter().flat_map(|setting| ["--string", setting]))
+            .args(settings.iter().flat_map(|setting| ["--string", setting]))
             // The workflow's defaults for the inputs the caller leaves out;
             // without `inference-url` it passes no registration, and for
             // `timeout`'s `auto` policy passes half the job's limit.
@@ -980,10 +980,12 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
     // Use synthetic stand-ins for the repository variables.
     const BROKER: &str = "http://100.64.0.1:18080";
     let connect = doc::section(&guide, "### Connect inference and publication");
-    assert!(connect.contains(&format!("`{BROKER}`")));
+    for variable in ["INFERENCE_URL", "INFERENCE_AUDIENCE"] {
+        assert!(connect.contains(&format!("`{variable}`")));
+    }
     assert_eq!(
         serde_json::from_str::<Vec<String>>(with["agent-runner"].as_str().unwrap()).unwrap(),
-        ["self-hosted", "agent-tailnet"]
+        ["self-hosted", "agent-isolated"]
     );
     let vars = std::collections::HashMap::from([
         ("${{ vars.INFERENCE_URL }}", BROKER),
@@ -1008,7 +1010,8 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let composed: toml::Value = toml::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap();
+    let composed: toml::Value =
+        toml::from_str(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
     assert_eq!(
         composed["inference"]["audience"].as_str(),
         Some("example-audience")
@@ -1028,18 +1031,21 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
     assert_eq!(cap.to_string(), default("max-requests"));
 
     let config = temp.path().join("config.toml");
-    std::fs::write(&config, toml::to_string(&composed).unwrap()).unwrap();
-    let host = Command::new(BIN)
-        .args(["config", "--host", "--from"])
-        .arg(config)
-        .output()
-        .unwrap();
-    assert!(
-        host.status.success(),
-        "{}",
-        String::from_utf8_lossy(&host.stderr)
-    );
-    let host: toml::Value = toml::from_str(&String::from_utf8(host.stdout).unwrap()).unwrap();
+    let host_config = |run_config: &[u8]| -> toml::Value {
+        std::fs::write(&config, run_config).unwrap();
+        let host = Command::new(BIN)
+            .args(["config", "--host", "--from"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(
+            host.status.success(),
+            "{}",
+            String::from_utf8_lossy(&host.stderr)
+        );
+        toml::from_str(&String::from_utf8(host.stdout).unwrap()).unwrap()
+    };
+    let host = host_config(&output.stdout);
     assert_eq!(host["egress"]["write-policy"].as_bool(), Some(true));
     // The host must route all broker requests directly, including model POST
     // and cleanup DELETE, while keeping the shipped proxy policy elsewhere.
@@ -1048,6 +1054,28 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
         &[toml::Value::String(BROKER.to_owned())]
     );
     assert!(host["egress"].get("policy").is_none());
+
+    // The public-broker setup uses a caller-owned policy instead of a direct route.
+    let policy_path = "/etc/agentic-job/broker-egress.toml";
+    let output = compose(
+        input("agent"),
+        input("max-requests"),
+        &[
+            "inference.url=https://broker.example.org",
+            &register,
+            &audience,
+            &format!("egress.policy={policy_path}"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let host = host_config(&output.stdout);
+    assert_eq!(host["egress"]["write-policy"].as_bool(), Some(true));
+    assert_eq!(host["egress"]["policy"].as_str(), Some(policy_path));
+    assert!(host["egress"].get("direct").is_none());
 }
 
 /// Execute the documented local entrypoint, without a forge, model or host

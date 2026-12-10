@@ -16,42 +16,26 @@ For standalone `agentic-job run`, enable the listener in the runner configuratio
 listen = true
 ```
 
-Choose how clients will reach the runner: use a [tailnet](#attaching-to-a-session)
-or configure an [attach gateway](#an-attach-gateway). With the listener enabled,
-you can omit `--task` or supply a blank task file. An explicitly named file
-must still exist and fit the task size limit. Without the listener, a task is required.
+With the listener enabled, you can omit `--task` or supply a blank task file.
+An explicitly named file must still exist and fit the task size limit.
 
 | Forge | How to start a session from CI |
 | --- | --- |
-| GitHub | Use `session: true` in the reusable workflow or [start a session on a chosen runner](dispatch.md#start-a-session-on-a-chosen-runner) by manual dispatch. Both need an initial task and a runner configured for sessions and already joined to the tailnet. The shipped dispatch does not support sessions for review or scripted runs. |
+| GitHub | Use `session: true` in the reusable workflow or [start a session on a chosen runner](dispatch.md#start-a-session-on-a-chosen-runner). Both need an initial task and the [GitHub session deployment](#github-session-deployment-with-tailscale). |
 | GitLab | Use standalone `run` with an [attach gateway](#an-attach-gateway) on a runner with [external host isolation](gitlab.md#explicit-external-host-isolation). |
 | Forgejo | The shipped dispatch workflow does not support sessions. |
 
 ## Attaching to a session
 
-For tailnet access, enable HTTPS certificates on the tailnet and join the
-runner before host setup. With the egress proxy enabled, join without accepting
-tailnet DNS (`tailscale up --accept-dns=false`). Configure access in the runner's
-`[session]` table:
-
-| Setting | What to set |
-| --- | --- |
-| `origins` | List at least one allowed browser origin, even if you only use the terminal client. Use HTTPS except for local clients on `localhost` or `127.0.0.1`. This prevents other sites from using the browser's tailnet access to attach. |
-| `operators` | List allowed Tailscale logins. A client connecting by login also needs an allowed origin. This list can be empty if `capability` is set. |
-| `capability` | Name the app capability for tagged clients. Grant it in the tailnet policy to client devices, not CI runners. If the client sends an origin, it must be allowed. |
-
-While the run is live, use the `wss://NAME/` endpoint from the setup log or
-from your caller if it publishes the endpoint. The job summary and
-`session-endpoint` workflow output are available after the agent job ends,
-too late to attach. To connect from a tagged device with the capability:
+The client needs network access to the session endpoint. For a runner set up
+for [direct client access](#github-session-deployment-with-tailscale), use the
+`wss://NAME/` endpoint from the setup log or from your caller while the run is
+live. The job summary and `session-endpoint` workflow output arrive after the
+agent job ends, too late to attach.
 
 ```sh
 agentic-job session connect wss://NAME/
 ```
-
-The terminal client does not send an `Origin` header. If it gets HTTP 403
-when using an operator login alone, use an allowed browser client or connect
-from a device with the capability grant.
 
 | To… | Do this |
 | --- | --- |
@@ -66,9 +50,27 @@ is too old, the client resumes from the oldest available point; see the run's
 `acp.jsonl` transcript for older events. A prompt accepted before a connection
 dropped is not resent automatically.
 
+## GitHub session deployment with Tailscale
+
+The shipped GitHub workflow uses Tailscale for the optional session listener.
+This is for client attachment, not a requirement for inference. Enable HTTPS
+certificates on the tailnet and join the runner before host setup. With the
+egress proxy enabled, join without accepting tailnet DNS
+(`tailscale up --accept-dns=false`). Configure the runner's `[session]` table:
+
+| Setting | What to set |
+| --- | --- |
+| `origins` | List at least one allowed browser origin, even if you only use the terminal client. Use HTTPS except for local clients on `localhost` or `127.0.0.1`. This prevents other sites from using the browser's tailnet access to attach. |
+| `operators` | List allowed Tailscale logins. A client connecting by login also needs an allowed origin. This list can be empty if `capability` is set. |
+| `capability` | Name the app capability for tagged clients. Grant it in the tailnet policy to client devices, not CI runners. If the client sends an origin, it must be allowed. |
+
+The terminal client does not send an `Origin` header. Use it from a device
+with the capability grant; to connect by operator login alone, use an allowed
+browser client.
+
 ## An attach gateway
 
-For a standalone runner without a tailnet identity, use a gateway that can
+For a standalone runner, use a gateway that can
 reach the runner over a private or encrypted network. The gateway authenticates
 the operator; the bridge checks a per-run secret to keep out other jobs or
 services that can reach it.
@@ -90,6 +92,5 @@ the bearer header. For a gateway client, see the [ACP wire reference](../specs/s
 | Overall time and budget | The run's limits still apply from startup. For a taskless counted run, the first-inference watchdog starts with the first prompt, not while waiting for it. |
 | Client access | One client can be connected at a time. The agent shares the runner user and can take that slot, preventing the operator from attaching. Do not treat a session prompt as proof of operator consent. |
 
-The run's permission policy still decides which actions the agent may take.
 For implementation details, see the [session bridge](../crates/agentic-job/src/session/bridge.rs)
 and [terminal client](../crates/agentic-job/src/session/connect.rs).
