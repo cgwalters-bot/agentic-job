@@ -105,6 +105,8 @@ pub(super) struct Agent {
     child: Child,
     /// Its process group, which it leads.
     group: Option<Pid>,
+    /// Whether the group was killed: dropped without that, it is.
+    killed: bool,
 }
 
 /// A connected pair: the session's end, and the one the child inherits.
@@ -149,7 +151,11 @@ pub(super) fn spawn(argv: &[String], env: &BTreeMap<String, String>) -> Result<(
         .and_then(|id| i32::try_from(id).ok())
         .and_then(Pid::from_raw);
     Ok((
-        Agent { child, group },
+        Agent {
+            child,
+            group,
+            killed: false,
+        },
         Streams {
             stdin,
             stdout,
@@ -187,11 +193,23 @@ impl Agent {
             let _ = kill_process_group(group, Signal::KILL);
         }
         let _ = self.child.start_kill();
+        self.killed = true;
     }
 
     /// Waits for a killed process to be gone, for a while.
     pub async fn gone(mut self) {
         let _ = tokio::time::timeout(KILL_GRACE, self.child.wait()).await;
+    }
+}
+
+/// Dropped with its session on a signal, the agent still takes its group:
+/// `kill_on_drop` alone kills the process and leaves a tool it started
+/// running.
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if !self.killed {
+            self.kill_group();
+        }
     }
 }
 
@@ -317,28 +335,34 @@ mod tests {
         }
     }
 
-    /// A process the agent leaves in its group goes with it.
+    /// A process the agent leaves in its group goes with it, also when the
+    /// session is dropped on a signal instead of killing it.
     #[tokio::test]
     async fn kill_takes_the_group() {
-        let (mut agent, mut streams) =
-            spawn(&sh("sleep 600 & echo $!; wait"), &BTreeMap::new()).unwrap();
-        let mut pid = String::new();
-        let mut byte = [0u8; 1];
-        while streams.stdout.read_exact(&mut byte).await.is_ok() && byte[0] != b'\n' {
-            pid.push(char::from(byte[0]));
-        }
-        let pid: u32 = pid.parse().unwrap();
-        assert!(is_running(pid), "no process {pid}");
-        agent.kill_group();
-        agent.gone().await;
-        // The group is killed at once, but a signal takes a moment.
-        for _ in 0..SURVIVOR_POLLS {
-            if !is_running(pid) {
-                return;
+        for dropped in [false, true] {
+            let (mut agent, mut streams) =
+                spawn(&sh("sleep 600 & echo $!; wait"), &BTreeMap::new()).unwrap();
+            let mut pid = String::new();
+            let mut byte = [0u8; 1];
+            while streams.stdout.read_exact(&mut byte).await.is_ok() && byte[0] != b'\n' {
+                pid.push(char::from(byte[0]));
             }
-            tokio::time::sleep(SURVIVOR_POLL).await;
+            let pid: u32 = pid.parse().unwrap();
+            assert!(is_running(pid), "no process {pid}");
+            if dropped {
+                drop(agent);
+            } else {
+                agent.kill_group();
+                agent.gone().await;
+            }
+            // The group is killed at once, but a signal takes a moment.
+            let mut polls = 0;
+            while is_running(pid) {
+                polls += 1;
+                assert!(polls < SURVIVOR_POLLS, "dropped {dropped}: {pid} survived");
+                tokio::time::sleep(SURVIVOR_POLL).await;
+            }
         }
-        panic!("process {pid} survived");
     }
 
     #[test]
