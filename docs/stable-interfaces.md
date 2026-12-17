@@ -28,7 +28,8 @@ keeps working with the next release in the same major version.
 Where a page documents the values a stable input or key takes, such as
 `base: pr:N` ([dispatch](dispatch.md)) or `status-comment-mode`'s `edit` and
 `add`, those values are stable too. The optional `source-comment` input to
-`dispatch.yml` and its documented conversation-comment forms are also stable.
+`dispatch.yml` and its documented conversation-comment forms are also stable,
+as is its optional `build-binary` input.
 
 Everything not listed here is internal and may change in any release. That
 includes the inputs of the other workflows and actions (`policy.yml`,
@@ -108,9 +109,16 @@ this repository's tests; and `inference-provider` and
 The secrets `INFERENCE_API_KEY` and `MCP_TOKEN` are declared for
 compatibility but reach no job, and are not stable.
 
-The repository variable `SOURCE_BUILD_ARTIFACTS=true`, off by default, runs
-the binary from main's latest attested build instead of a release, and
-`SOURCE_BUILD_COMMIT=FULL_SHA` holds it to one commit
+A run takes the prebuilt binaries of the release whose tag the workflow is
+pinned to, or whose tag is at the commit it is pinned to. Where nothing
+prebuilt matches, the run fails rather than building from source, unless
+`build-binary: true` asks for a build
+([where the binary comes from](workflow.md#where-the-binary-comes-from)).
+
+The repository variable `SOURCE_BUILD_ARTIFACTS=true`, off by default, opts
+into main's latest attested build, and `SOURCE_BUILD_COMMIT=FULL_SHA` holds
+that selection to one commit. Dispatch's target job takes the artifact when
+opted in, but policy still prefers the release for a `vX.Y.Z` tag pin
 ([where the binary comes from](workflow.md#where-the-binary-comes-from)).
 Review calls ignore both and always run the binary for the called workflow's
 source, so changing them does not roll back a review.

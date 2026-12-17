@@ -45,6 +45,8 @@ jobs:
       pull-requests: write
     with:
       id: pull-${{ github.event.pull_request.number }}
+      # This repository runs its unreleased main and builds (example.yml).
+      build-binary: ${{ github.repository == 'cgwalters-forge/agentic-job' && vars.SOURCE_BUILD_ARTIFACTS != 'true' }}
       event: true
       notify: comment
       # Comment-only: policy refuses pull request outputs and no patch is handed back.

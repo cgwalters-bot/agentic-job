@@ -319,7 +319,9 @@ make it single-use, as anything still valid afterwards is the agent's.
 ## Another repository
 
 Call the workflow at a full commit SHA you have reviewed (`UPSTREAM` as in
-[Running it on GitHub](workflow.md)):
+[Running it on GitHub](workflow.md)), one that a `vX.Y.Z` release is tagged
+at: a review ignores `SOURCE_BUILD_ARTIFACTS` and takes no `build-binary`
+input, so at any other commit it stops for want of a prebuilt binary:
 
 ```yaml
 name: review

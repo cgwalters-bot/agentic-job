@@ -911,6 +911,8 @@ jobs:
     uses: ./.github/workflows/agentic-job.yml # zizmor: ignore[self-repository] Exercise the reusable workflow under test.
     with:
       id: board
+      # CI tests unreleased source, which has no prebuilt binaries.
+      build-binary: true
       repo: ${{ github.repository }}
       allow: .github/agentic-job/allow.toml
       outputs: add_comment,noop
@@ -939,8 +941,7 @@ jobs:
 
   # docs/first-run.md's call as a reader copies it, with only the tested
   # revision (and its secure-host image), the fixed e2e issue, the guide's
-  # task and this repository's copy of its bounds put in; tests/policy.rs
-  # holds this job and that copy to the guide. No secrets, inference or
+  # task and this repository's copy of its bounds put in. No secrets, inference or
   # self-hosted runner. e2e-verify checks that every stage ran and that the
   # staged apply made nothing.
   e2e-first-run:
@@ -955,6 +956,7 @@ jobs:
     uses: ./.github/workflows/agentic-job.yml # zizmor: ignore[self-repository] Exercise the reusable workflow under test.
     with:
       id: ${{ github.run_id }}
+      build-binary: true
       secure-host-image-artifact-id: ${{ needs.static.outputs.secure-host-image-artifact-id }}
       issue: "64"
       task: Say hello
@@ -979,6 +981,7 @@ jobs:
     uses: ./.github/workflows/agentic-job.yml # zizmor: ignore[self-repository] Exercise the reusable workflow under test.
     with:
       id: e2e-full-${{ github.run_id }}
+      build-binary: true
       secure-host-image-artifact-id: ${{ needs.static.outputs.secure-host-image-artifact-id }}
       task: Comment on the issue.
       repo: ${{ github.repository }}
@@ -1023,7 +1026,6 @@ jobs:
       budget-usd: "1"
       apply-partial: true
       artifact-prefix: limit-
-      # So that both ways to the binary run here once a release is pinned.
       build-binary: true
 
   # The same with the egress-write-policy input: the scripted agent, the
@@ -1043,6 +1045,7 @@ jobs:
     uses: ./.github/workflows/agentic-job.yml # zizmor: ignore[self-repository] Exercise the reusable workflow under test.
     with:
       id: e2e-write-policy-${{ github.run_id }}
+      build-binary: true
       secure-host-image-artifact-id: ${{ needs.static.outputs.secure-host-image-artifact-id }}
       task: Comment on the issue once the egress proxy refuses a write.
       repo: ${{ github.repository }}
@@ -1078,6 +1081,7 @@ jobs:
     uses: ./.github/workflows/agentic-job.yml # zizmor: ignore[self-repository] Exercise the reusable workflow under test.
     with:
       id: e2e-event-${{ github.run_id }}
+      build-binary: true
       secure-host-image-artifact-id: ${{ needs.static.outputs.secure-host-image-artifact-id }}
       notify: comment
       event: true
@@ -1185,6 +1189,7 @@ jobs:
     uses: ./.github/workflows/agentic-job.yml # zizmor: ignore[self-repository] Exercise the reusable workflow under test.
     with:
       id: e2e-secondary-${{ github.run_id }}
+      build-binary: true
       secure-host-image-artifact-id: ${{ needs.static.outputs.secure-host-image-artifact-id }}
       task: Propose a change here and one in misctool.
       repo: ${{ github.repository }}
@@ -1217,6 +1222,7 @@ jobs:
     uses: ./.github/workflows/agentic-job.yml # zizmor: ignore[self-repository] Exercise the reusable workflow under test.
     with:
       id: e2e-secondary-refused-${{ github.run_id }}
+      build-binary: true
       secure-host-image-artifact-id: ${{ needs.static.outputs.secure-host-image-artifact-id }}
       expect-check-refusal: true
       task: Ask for a secondary pull request without changing misctool.
@@ -1378,6 +1384,7 @@ jobs:
     uses: ./.github/workflows/dispatch.yml # zizmor: ignore[self-repository] Exercise the reusable workflow under test.
     with:
       task: Exercise the shipped scripted dispatch caller; no model is needed.
+      build-binary: true
       scripted: true
       repo: ${{ github.repository }}
       item: ${{ matrix.profile == 'review' && needs.e2e-scratch.outputs.pr || '64' }}
@@ -1414,6 +1421,7 @@ jobs:
     uses: ./.github/workflows/agentic-job.yml # zizmor: ignore[self-repository] Exercise the reusable workflow under test.
     with:
       id: e2e-review-${{ github.run_id }}
+      build-binary: true
       secure-host-image-artifact-id: ${{ needs.static.outputs.secure-host-image-artifact-id }}
       repo: ${{ github.repository }}
       event: true

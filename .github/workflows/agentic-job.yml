@@ -180,7 +180,8 @@ on:
       build-binary:
         description: >-
           Build the binary from this workflow's source on every run, also where a release fits its
-          commit and would be fetched by its checksum
+          commit and would be fetched by its checksum. Without it, a pin with no prebuilt binaries
+          fails
         type: boolean
         default: false
       inference-url:

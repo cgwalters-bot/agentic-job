@@ -49,6 +49,8 @@ jobs:
       pull-requests: write
     with:
       id: item-${{ github.event.issue.number }}
+      # This repository runs its unreleased main and builds (example.yml).
+      build-binary: ${{ github.repository == 'cgwalters-forge/agentic-job' && vars.SOURCE_BUILD_ARTIFACTS != 'true' }}
       event: true
       notify: comment
       task: >-

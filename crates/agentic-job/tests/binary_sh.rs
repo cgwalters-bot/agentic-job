@@ -59,6 +59,7 @@ if [ "$1" != api ]; then
   exit 0
 fi
 [ "$GH_DEBUG" = api ] || { echo "no API trace asked for" >&2; exit 3; }
+if [ -n "${STUB_CLOCK_JUMP_AFTER-}${STUB_LOG_API-}" ]; then echo "gh $*" >> "$STUB_LOG"; fi
 calls=$(( $(cat "$STUB_FILES/calls" 2> /dev/null || echo 0) + 1 ))
 echo "$calls" > "$STUB_FILES/calls"
 [ ! -e "$STUB_FILES/trace-$calls" ] || { cat "$STUB_FILES/trace-$calls" >&2; exit 1; }
@@ -93,12 +94,30 @@ const CARGO: &str = r#"
 echo "cargo $*" >> "$STUB_LOG"; mkdir -p target/x86_64-unknown-linux-musl/release
 for name in agentic-job fake-agent secure-host; do echo built > target/x86_64-unknown-linux-musl/release/$name; done"#;
 
-const STUBS: [(&str, &str); 8] = [
+/// `git ls-remote --tags URL` answers with the served `tags` listing, and
+/// a remote with none is unreachable, and so is one with `tags-flaky`
+/// for the first listing.
+const GIT: &str = r#"
+echo "git ${*: -3}" >> "$STUB_LOG"
+[ "${*: -3:2}" = "ls-remote --tags" ] || exit 3
+if [ -f "$STUB_FILES/tags-flaky" ]; then
+  rm -- "$STUB_FILES/tags-flaky"; echo "fatal: unable to access" >&2; exit 128
+fi
+[ -f "$STUB_FILES/tags" ] || { echo "fatal: unable to access" >&2; exit 128; }
+cat "$STUB_FILES/tags""#;
+
+const STUBS: [(&str, &str); 9] = [
     ("gh", GH),
+    ("git", GIT),
     ("sleep", r#"echo "sleep $*" >> "$STUB_LOG""#),
     (
         "date",
-        r#"if [ "$*" = +%s ]; then echo "$STUB_NOW"; else exec /usr/bin/date "$@"; fi"#,
+        r#"[ "$*" = +%s ] || exec /usr/bin/date "$@"
+if [ -n "${STUB_CLOCK_JUMP_AFTER-}" ] && [ "$(cat "$STUB_FILES/calls" 2>/dev/null || echo 0)" -ge "$STUB_CLOCK_JUMP_AFTER" ]; then
+  echo "$((STUB_NOW + 120))"
+else
+  echo "$STUB_NOW"
+fi"#,
     ),
     ("clang", CLANG),
     ("musl-gcc", "exit 0"),
@@ -523,6 +542,10 @@ fn source_with_a_part_missing_has_no_digest() {
 }
 
 fn checksums() -> Value {
+    checksums_for(BYTES)
+}
+
+fn checksums_for(bytes: &str) -> Value {
     // A manifest of this source's build holds the standalone CLI's
     // checksum too, which `take` reads past: only the bootstrap's set
     // is required of it.
@@ -530,7 +553,7 @@ fn checksums() -> Value {
         .iter()
         .chain([&OBJECT])
         .chain([&STANDALONE])
-        .map(|name| ((*name).to_owned(), Value::from(sha256(BYTES))))
+        .map(|name| ((*name).to_owned(), Value::from(sha256(bytes))))
         .collect()
 }
 
@@ -546,6 +569,23 @@ fn assets(from: &str, change: impl Fn(&str) -> String) -> Vec<(String, String)> 
 /// The build `get` runs where it takes no release.
 fn cargo_build() -> String {
     format!("cargo build --release --locked --target {TARGET} -p agentic-job -p secure-host")
+}
+
+/// `get`'s refusal where nothing prebuilt matches: it names the three
+/// ways out.
+const NO_PREBUILT: &str =
+    r"(?m)^error: no prebuilt binaries match .*vX\.Y\.Z.*SOURCE_BUILD_ARTIFACTS=true.*--build";
+
+/// `get` stopped for want of anything prebuilt, and built nothing.
+fn no_prebuilt(result: &Run) {
+    assert_eq!(result.status, Some(1), "{}", result.stderr);
+    assert!(matches(&result.stderr, NO_PREBUILT), "{}", result.stderr);
+    assert!(
+        !result.log.iter().any(|line| line.starts_with("cargo")),
+        "{}",
+        result.log.join("\n")
+    );
+    assert_eq!(result.output, "");
 }
 
 /// What `get` left in OUT, and that every file there is the release's.
@@ -619,7 +659,7 @@ fn source_addressed_releases_verify_before_trusting_bytes_and_fail_closed() {
     short["fake-agent"] = json!("0");
     let mut cases = vec![
         case("valid", Manifest::Merge(json!({})), None),
-        case("absent", Manifest::Absent, None),
+        case("absent", Manifest::Absent, Some(NO_PREBUILT)),
         case(
             "wrong source",
             Manifest::Merge(json!({"source": "b".repeat(64)})),
@@ -778,16 +818,6 @@ fn source_addressed_releases_verify_before_trusting_bytes_and_fail_closed() {
         }
         if name == "absent" {
             assert_eq!(at, None);
-            assert!(
-                matches(&result.stdout, "::notice::No release exists for source"),
-                "{}",
-                result.stdout
-            );
-            assert_eq!(result.output, format!("fetched=false\nsource={source}\n"));
-            assert!(result.log.contains(&cargo_build()), "{:?}", result.log);
-            for name in NAMES {
-                assert_eq!(mode(&out.join(name)), 0o755, "{name}");
-            }
         }
     }
 }
@@ -1192,8 +1222,12 @@ fn artifact_rollout_is_off_by_default() {
             ..Opts::default()
         },
     );
-    assert_eq!(result.status, Some(0), "{}", result.stderr);
-    assert!(result.log.contains(&cargo_build()));
+    no_prebuilt(&result);
+    assert!(
+        !result.log.iter().any(|line| line.contains("/actions/")),
+        "{}",
+        result.log.join("\n")
+    );
 }
 
 #[test]
@@ -1322,6 +1356,10 @@ fn tagged_releases_check_identity_and_bytes_and_fail_closed() {
         };
         files.extend(assets(&from, |_| bytes.to_owned()));
         let mut env = base_env.clone();
+        if bad.is_none() {
+            // Policy prefers a version tag even when the artifact is enabled.
+            env.push(("BUILD_ARTIFACTS".to_owned(), "true".to_owned()));
+        }
         if bad == Some("identity") {
             env.push(("WORKFLOW_SHA".to_owned(), "main".to_owned()));
         }
@@ -1384,17 +1422,19 @@ fn tagged_releases_check_identity_and_bytes_and_fail_closed() {
     }
 }
 
+/// A branch, or a caller's own ref, selects no release though one is
+/// tagged at the commit; with no build asked for, `get` stops.
 #[test]
-fn branches_commit_pins_and_caller_refs_do_not_select_tagged_assets() {
+fn branches_and_caller_refs_select_no_release_and_build_nothing() {
     let tree = tree();
     let root = tree.path();
     let commit = "a".repeat(40);
-    let pinned = format!("example/tool/.github/workflows/policy.yml@{commit}");
+    let caller_commit = format!("other/caller/.github/workflows/policy.yml@{commit}");
     for workflow_ref in [
         None,
         Some("example/tool/.github/workflows/policy.yml@refs/heads/main"),
-        Some(pinned.as_str()),
         Some("other/caller/.github/workflows/policy.yml@refs/tags/v1.2.3"),
+        Some(caller_commit.as_str()),
     ] {
         let parent = tempdir("untagged-");
         let out = parent.path().join("bin");
@@ -1412,19 +1452,704 @@ fn branches_commit_pins_and_caller_refs_do_not_select_tagged_assets() {
                     ("WORKFLOW_SHA", &commit),
                     ("WORKFLOW_IDENTITY", &identity),
                 ]),
+                files: vec![("tags".to_owned(), format!("{commit}\trefs/tags/v1.2.3\n"))],
                 ..Opts::default()
             },
         );
-        assert_eq!(result.status, Some(0), "{}", result.stderr);
+        no_prebuilt(&result);
         assert!(
-            !result.log.iter().any(|line| line.contains("/tags/v")),
-            "{workflow_ref:?}"
+            !result
+                .log
+                .iter()
+                .any(|line| line.starts_with("git ") || line.contains("/tags/v")),
+            "{workflow_ref:?}: {}",
+            result.log.join("\n")
         );
-        assert!(
-            matches(&result.stdout, "built from this source"),
-            "{}",
-            result.stdout
+    }
+}
+
+/// What a commit-pinned `get` comes to.
+enum Pinned {
+    /// The release of this tag, by its attested checksums.
+    Fetched(&'static str),
+    /// The verified legacy release after tag listing failed.
+    Legacy,
+    /// Nothing prebuilt, and so a refusal that names the ways out.
+    NoPrebuilt,
+    /// A refusal whose stderr matches, before any other source.
+    Refused(&'static str),
+    /// The build asked for, with no lookup.
+    Built,
+    /// Main's opted-in artifact, with no tag listing.
+    Artifact,
+}
+
+struct PinCase {
+    name: &'static str,
+    /// The workflow repository's `git ls-remote --tags`, or unreachable.
+    tags: Option<String>,
+    /// The tag whose release is published.
+    released: Option<&'static str>,
+    /// A tag whose release is published without its manifest.
+    staged: Option<&'static str>,
+    legacy: bool,
+    /// Opted into main's artifact, held to the pinned commit: whether
+    /// its run is there.
+    artifact: Option<bool>,
+    /// Replaced fields of its manifest.
+    change: Value,
+    workflow_ref: String,
+    /// The workflow commit, where it is not the pinned one.
+    workflow_sha: Option<&'static str>,
+    /// Where the pinned tag of a tag pin resolves.
+    tag_at: Option<String>,
+    /// Whether the first tag listing fails.
+    flaky: bool,
+    gh_fail: bool,
+    tampered: bool,
+    build: bool,
+    dispatch: bool,
+    expected: Pinned,
+}
+
+/// A workflow pinned by commit takes the release whose version tag is at
+/// that commit, by the checks a tag pin has; a failed check stops the job.
+/// A pin at another tag names no release, as a branch does not.
+#[test]
+fn commit_pins_take_the_release_tagged_at_their_commit_and_fail_closed() {
+    let tree = tree();
+    let root = tree.path();
+    let source = digest(root);
+    let (commit, elsewhere, object) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    let pinned = |file: &str, at: &str| format!("{REPOSITORY}/.github/workflows/{file}@{at}");
+    let lightweight = format!("{commit}\trefs/tags/v1.2.3\n");
+    let case = |name, tags: &str, expected| PinCase {
+        name,
+        tags: Some(tags.to_owned()),
+        released: Some("v1.2.3"),
+        staged: None,
+        legacy: false,
+        artifact: None,
+        change: json!({}),
+        workflow_ref: pinned("policy.yml", &commit),
+        workflow_sha: None,
+        tag_at: None,
+        flaky: false,
+        gh_fail: false,
+        tampered: false,
+        build: false,
+        dispatch: false,
+        expected,
+    };
+    let refused = "tagged release manifest does not match the workflow source";
+    let cases = [
+        case("lightweight tag", &lightweight, Pinned::Fetched("v1.2.3")),
+        case(
+            "annotated tag",
+            &format!("{object}\trefs/tags/v1.2.3\n{commit}\trefs/tags/v1.2.3^{{}}\n"),
+            Pinned::Fetched("v1.2.3"),
+        ),
+        PinCase {
+            released: Some("v1.10.0"),
+            ..case(
+                "the highest of several tags",
+                &format!(
+                    "{commit}\trefs/tags/latest\n{commit}\trefs/tags/v1.10.0\n{lightweight}{commit}\trefs/tags/v1.9.0\n"
+                ),
+                Pinned::Fetched("v1.10.0"),
+            )
+        },
+        PinCase {
+            staged: Some("v1.2.4"),
+            ..case(
+                "a higher tag with no manifest",
+                &format!("{commit}\trefs/tags/v1.2.4\n{lightweight}"),
+                Pinned::Fetched("v1.2.3"),
+            )
+        },
+        PinCase {
+            artifact: Some(true),
+            ..case(
+                "an opted-in rollback over a tagged release",
+                &lightweight,
+                Pinned::Artifact,
+            )
+        },
+        PinCase {
+            artifact: Some(false),
+            ..case(
+                "an opted-in artifact that is absent",
+                &lightweight,
+                Pinned::Refused("no successful main prebuilt run"),
+            )
+        },
+        PinCase {
+            workflow_ref: pinned("agentic-job.yml", &commit),
+            ..case(
+                "another workflow of the repository",
+                &lightweight,
+                Pinned::Fetched("v1.2.3"),
+            )
+        },
+        case("no tag at the commit", "", Pinned::NoPrebuilt),
+        case(
+            "a tag that resolves elsewhere",
+            &format!("{elsewhere}\trefs/tags/v1.2.3\n{commit}\trefs/tags/v1.2.3-rc1\n"),
+            Pinned::NoPrebuilt,
+        ),
+        case(
+            "an annotated tag that peels elsewhere",
+            &format!("{commit}\trefs/tags/v1.2.3\n{elsewhere}\trefs/tags/v1.2.3^{{}}\n"),
+            Pinned::NoPrebuilt,
+        ),
+        PinCase {
+            released: None,
+            ..case("a tag with no release", &lightweight, Pinned::NoPrebuilt)
+        },
+        PinCase {
+            tags: None,
+            legacy: true,
+            ..case("unreachable tags with a legacy release", "", Pinned::Legacy)
+        },
+        PinCase {
+            tags: None,
+            ..case(
+                "unreachable tags",
+                "",
+                Pinned::Refused("listing the tags of .* failed"),
+            )
+        },
+        PinCase {
+            flaky: true,
+            ..case(
+                "a listing that fails once",
+                &lightweight,
+                Pinned::Fetched("v1.2.3"),
+            )
+        },
+        PinCase {
+            workflow_ref: pinned("dispatch.yml", "refs/tags/stable"),
+            artifact: Some(true),
+            ..case(
+                "another tag with a retained artifact",
+                &lightweight,
+                Pinned::Artifact,
+            )
+        },
+        PinCase {
+            workflow_ref: pinned("dispatch.yml", "refs/tags/v1.2.3"),
+            tag_at: Some(commit.clone()),
+            artifact: Some(true),
+            dispatch: true,
+            ..case(
+                "dispatch rollback at a version tag",
+                &lightweight,
+                Pinned::Artifact,
+            )
+        },
+        PinCase {
+            workflow_ref: pinned("dispatch.yml", "refs/tags/v1.2.3"),
+            tag_at: Some(commit.clone()),
+            artifact: Some(true),
+            dispatch: true,
+            build: true,
+            ..case(
+                "dispatch explicit build with opt-in",
+                &lightweight,
+                Pinned::Built,
+            )
+        },
+        PinCase {
+            workflow_ref: pinned("policy.yml", "refs/tags/stable"),
+            artifact: Some(true),
+            ..case(
+                "policy opt-in at a non-version tag",
+                &lightweight,
+                Pinned::Refused("invalid tagged workflow identity"),
+            )
+        },
+        PinCase {
+            workflow_ref: pinned("dispatch.yml", "refs/tags/stable"),
+            ..case(
+                "another tag with no opt-in",
+                &lightweight,
+                Pinned::NoPrebuilt,
+            )
+        },
+        PinCase {
+            workflow_ref: pinned("policy.yml", "refs/tags/v1.2.3-rc1"),
+            ..case("a pre-release tag", &lightweight, Pinned::NoPrebuilt)
+        },
+        PinCase {
+            workflow_ref: pinned("policy.yml", "refs/tags/v1.2.3"),
+            tag_at: Some(elsewhere.clone()),
+            ..case(
+                "a moved version tag",
+                &lightweight,
+                Pinned::Refused("release tag does not match the workflow commit"),
+            )
+        },
+        PinCase {
+            workflow_ref: pinned("policy.yml", "refs/tags/v1.2.3"),
+            workflow_sha: Some("main"),
+            tag_at: Some(commit.clone()),
+            ..case(
+                "a version tag with a malformed workflow commit",
+                &lightweight,
+                Pinned::Refused("invalid tagged workflow identity"),
+            )
+        },
+        PinCase {
+            workflow_ref: pinned("policy.yml", &elsewhere),
+            ..case(
+                "a reference that is not the workflow commit",
+                &lightweight,
+                Pinned::Refused("is not the workflow commit"),
+            )
+        },
+        PinCase {
+            gh_fail: true,
+            ..case(
+                "wrong attestation",
+                &lightweight,
+                Pinned::Refused("signature refused"),
+            )
+        },
+        PinCase {
+            change: json!({"commit": elsewhere}),
+            ..case(
+                "wrong manifest commit",
+                &lightweight,
+                Pinned::Refused(refused),
+            )
+        },
+        PinCase {
+            change: json!({"source": "d".repeat(64)}),
+            ..case(
+                "wrong manifest source",
+                &lightweight,
+                Pinned::Refused(refused),
+            )
+        },
+        PinCase {
+            change: json!({"source": "d".repeat(64)}),
+            legacy: true,
+            ..case(
+                "wrong manifest source with a legacy release",
+                &lightweight,
+                Pinned::Refused(refused),
+            )
+        },
+        PinCase {
+            change: json!({"release": "v1.2.4"}),
+            ..case(
+                "wrong manifest release",
+                &lightweight,
+                Pinned::Refused(refused),
+            )
+        },
+        PinCase {
+            tampered: true,
+            ..case(
+                "a file off its checksum",
+                &lightweight,
+                Pinned::Refused("has SHA-256 .* refusing it"),
+            )
+        },
+        PinCase {
+            build: true,
+            ..case("an explicit build", &lightweight, Pinned::Built)
+        },
+    ];
+    for PinCase {
+        name,
+        tags,
+        released,
+        staged,
+        legacy,
+        artifact,
+        change,
+        workflow_ref,
+        workflow_sha,
+        tag_at,
+        flaky,
+        gh_fail,
+        tampered,
+        build,
+        dispatch,
+        expected,
+    } in cases
+    {
+        let parent = tempdir("pinned-");
+        let out = parent
+            .path()
+            .join(if dispatch { "agentic-job-bin" } else { "bin" });
+        let mut files = vec![];
+        let mut pairs = env(&[
+            ("WORKFLOW_SHA", workflow_sha.unwrap_or(&commit)),
+            (
+                "WORKFLOW_IDENTITY",
+                &json!({"workflow_ref": workflow_ref}).to_string(),
+            ),
+        ]);
+        let listing_fails = tags.is_none();
+        if let Some(tags) = tags {
+            files.push(("tags".to_owned(), tags));
+        }
+        if listing_fails || legacy {
+            pairs.extend(env(&[("STUB_LOG_API", "1")]));
+        }
+        if flaky {
+            files.push(("tags-flaky".to_owned(), String::new()));
+        }
+        if let Some(sha) = &tag_at {
+            files.push((
+                format!("https://api.github.com/repos/{REPOSITORY}/git/ref/tags/v1.2.3"),
+                json!({"object": {"type": "commit", "sha": sha}}).to_string(),
+            ));
+        }
+        if let Some(tag) = staged {
+            let from = format!("https://github.com/{REPOSITORY}/releases/download/{tag}");
+            files.push((format!("{from}/provenance.jsonl"), "bundle".to_owned()));
+        }
+        if let Some(present) = artifact {
+            // A rollback to the pinned commit's own main build.
+            let base = format!("https://api.github.com/repos/{REPOSITORY}");
+            let mut prebuilt = prebuilt_files(&base);
+            prebuilt[0].0.push_str(&format!("&head_sha={commit}"));
+            if !present {
+                prebuilt[0].1 = json!({"workflow_runs": []}).to_string();
+            }
+            files.extend(prebuilt);
+            let main = "c".repeat(64);
+            let release = json!({
+                "repository": REPOSITORY, "release": format!("build-{main}"), "target": TARGET,
+                "source": main, "commit": commit, "sha256": checksums(),
+            });
+            let archive = prebuilt_archive(parent.path(), &uploaded_paths(), &release);
+            pairs.extend(env(&[
+                ("BUILD_ARTIFACTS", "true"),
+                ("BUILD_COMMIT", &commit),
+                ("STUB_ARCHIVE", s(&archive)),
+                (
+                    "STUB_INVOCATION",
+                    &format!("https://github.com/{REPOSITORY}/actions/runs/1/attempts/1"),
+                ),
+            ]));
+        }
+        if let Some(tag) = released {
+            let from = format!("https://github.com/{REPOSITORY}/releases/download/{tag}");
+            let release_bytes = if dispatch { "tagged release" } else { BYTES };
+            let manifest = json!({
+                "repository": REPOSITORY, "commit": commit, "source": source, "release": tag,
+                "target": TARGET, "sha256": checksums_for(release_bytes),
+            });
+            files.push((
+                format!("{from}/release.json"),
+                merged(&manifest, &change).to_string(),
+            ));
+            files.push((format!("{from}/provenance.jsonl"), "bundle".to_owned()));
+            let bytes = if tampered { "altered" } else { release_bytes };
+            files.extend(assets(&from, |_| bytes.to_owned()));
+        }
+        let legacy_tag = format!("build-{source}");
+        if legacy {
+            let from = format!("https://github.com/{REPOSITORY}/releases/download/{legacy_tag}");
+            let manifest = json!({
+                "repository": REPOSITORY, "source": source, "release": legacy_tag,
+                "target": TARGET, "sha256": checksums(),
+            });
+            files.push((format!("{from}/release.json"), manifest.to_string()));
+            files.push((format!("{from}/provenance.jsonl"), "bundle".to_owned()));
+            files.extend(assets(&from, |_| BYTES.to_owned()));
+        }
+        let mut args = vec!["get", "--out", s(&out)];
+        if build {
+            args.push("--build");
+        }
+        let dispatch_script = dispatch.then(|| {
+            let checkout = parent.path().join(".agentic-job-source");
+            symlink(root, checkout).unwrap();
+            pairs.extend(env(&[
+                ("RUNNER_TEMP", s(parent.path())),
+                ("BUILD", if build { "true" } else { "false" }),
+            ]));
+            args.clear();
+            dispatch_get_script(parent.path())
+        });
+        let result = run(
+            root,
+            &args,
+            Opts {
+                env: pairs,
+                files,
+                gh_fail,
+                script: dispatch_script,
+                ..Opts::default()
+            },
         );
+        let gits = result
+            .log
+            .iter()
+            .filter(|line| line.starts_with("git "))
+            .count();
+        let legacy_lookup = format!("gh api repos/{REPOSITORY}/releases/tags/{legacy_tag}");
+        if listing_fails {
+            let listing = format!("git ls-remote --tags https://github.com/{REPOSITORY}.git");
+            assert!(
+                result.log.starts_with(&[
+                    listing.clone(),
+                    "sleep 2".to_owned(),
+                    listing,
+                    legacy_lookup.clone()
+                ]),
+                "{name}: {}",
+                result.log.join("\n")
+            );
+        }
+        // Only a commit pin lists tags, and only a vX.Y.Z tag pin resolves its tag.
+        if !workflow_ref.ends_with(&format!("@{commit}")) {
+            assert_eq!(gits, 0, "{name}");
+        }
+        if tag_at.is_none() {
+            assert!(
+                !result.log.iter().any(|line| line.contains("/git/ref/")),
+                "{name}: {}",
+                result.log.join("\n")
+            );
+        }
+        if artifact.is_some() {
+            // The opt-in comes first: no release is looked for.
+            assert_eq!(gits, 0, "{name}");
+            assert!(
+                !result.log.iter().any(|line| line.contains("/download/v")),
+                "{name}: {}",
+                result.log.join("\n")
+            );
+        }
+        match expected {
+            Pinned::Fetched(tag) => {
+                assert_eq!(result.status, Some(0), "{name}: {}", result.stderr);
+                fetched(&out);
+                assert_eq!(
+                    gits,
+                    1 + usize::from(flaky),
+                    "{name}: one tag listing, and one retry"
+                );
+                if flaky {
+                    assert!(
+                        result.log.iter().any(|line| line == "sleep 2"),
+                        "{name}: {}",
+                        result.log.join("\n")
+                    );
+                }
+                if let Some(staged) = staged {
+                    assert!(
+                        matches(
+                            &result.stdout,
+                            &format!("{staged} at the workflow commit has no release manifest")
+                        ),
+                        "{name}: {}",
+                        result.stdout
+                    );
+                }
+                let out = s(&out);
+                let gh: Vec<_> = result
+                    .log
+                    .iter()
+                    .filter(|line| line.starts_with("gh ") || line.contains("/api.github.com/"))
+                    .collect();
+                assert_eq!(
+                    gh,
+                    [&format!(
+                        "gh attestation verify {out}/release.json --bundle {out}/provenance.jsonl --repo {REPOSITORY} --cert-identity https://github.com/{REPOSITORY}/.github/workflows/release.yml@refs/heads/main --source-ref refs/heads/main --source-digest {commit} --deny-self-hosted-runners"
+                    )],
+                    "{name}"
+                );
+                assert!(
+                    result.log.contains(&format!(
+                        "fetch https://github.com/{REPOSITORY}/releases/download/{tag}/release.json"
+                    )),
+                    "{name}: {}",
+                    result.log.join("\n")
+                );
+                assert_eq!(result.output, format!("fetched=true\nsource={source}\n"));
+            }
+            Pinned::NoPrebuilt => {
+                no_prebuilt(&result);
+                // Looked for, and found without a manifest.
+                assert_eq!(
+                    matches(
+                        &result.stdout,
+                        "v1.2.3 at the workflow commit has no release manifest"
+                    ),
+                    released.is_none(),
+                    "{name}: {}",
+                    result.stdout
+                );
+                assert!(
+                    !result.log.iter().any(|line| line.contains("/download/v")),
+                    "{name}: {}",
+                    result.log.join("\n")
+                );
+            }
+            Pinned::Legacy => {
+                assert_eq!(result.status, Some(0), "{name}: {}", result.stderr);
+                fetched(&out);
+                assert!(
+                    result.stdout.contains(&format!(
+                        "::notice::listing the tags of {REPOSITORY} failed"
+                    )),
+                    "{name}: {}",
+                    result.stdout
+                );
+                assert!(
+                    result.log.iter().any(|line| {
+                        line.starts_with("gh attestation verify ")
+                            && line.contains("/.github/workflows/pin.yml@refs/heads/main")
+                    }),
+                    "{name}: {}",
+                    result.log.join("\n")
+                );
+                assert_eq!(result.output, format!("fetched=true\nsource={source}\n"));
+            }
+            Pinned::Refused(pattern) => {
+                assert_eq!(result.status, Some(1), "{name}");
+                assert!(
+                    matches(&result.stderr, pattern),
+                    "{name}: {}",
+                    result.stderr
+                );
+                assert!(
+                    !result.log.iter().any(|line| {
+                        (!listing_fails && (line == &legacy_lookup || line.contains("/build-")))
+                            || (artifact.is_none() && line.contains("/actions/"))
+                            || line.starts_with("cargo")
+                    }),
+                    "{name}: {}",
+                    result.log.join("\n")
+                );
+            }
+            Pinned::Artifact => {
+                assert_eq!(result.status, Some(0), "{name}: {}", result.stderr);
+                fetched(&out);
+                assert!(
+                    result
+                        .stdout
+                        .contains(&format!("verified main artifact: repository={REPOSITORY} run_id=1 artifact_id=2 head_sha={commit} ")),
+                    "{name}: {}",
+                    result.stdout
+                );
+            }
+            Pinned::Built => {
+                assert_eq!(result.status, Some(0), "{name}: {}", result.stderr);
+                assert_eq!(gits, 0, "{name}");
+                assert!(result.log.contains(&cargo_build()), "{name}");
+                assert!(
+                    !result.log.iter().any(|line| line.starts_with("fetch")),
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
+/// Execute the actual dispatch step against the same fixture as direct `get`.
+fn dispatch_get_script(parent: &Path) -> PathBuf {
+    let text = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/dispatch.yml"),
+    )
+    .unwrap();
+    let workflow = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
+    let run = workflow["jobs"]["target"]["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Get the binary"))
+        .unwrap()["run"]
+        .as_str()
+        .unwrap();
+    let script = parent.join("dispatch-get.sh");
+    write(
+        &script,
+        format!("set -e\ncd -- \"$(dirname -- \"$0\")\"\n{run}"),
+    );
+    script
+}
+
+#[test]
+fn get_stops_looking_up_releases_when_the_shared_deadline_expires() {
+    let tree = tree();
+    let out = tree.path().join("bin");
+    let commit = "a".repeat(40);
+    let identity =
+        json!({"workflow_ref": format!("{REPOSITORY}/.github/workflows/policy.yml@{commit}")});
+    let result = run(
+        tree.path(),
+        &["get", "--out", s(&out)],
+        Opts {
+            env: env(&[
+                ("WORKFLOW_SHA", &commit),
+                ("WORKFLOW_IDENTITY", &identity.to_string()),
+                ("STUB_CLOCK_JUMP_AFTER", "2"),
+            ]),
+            files: vec![(
+                "tags".to_owned(),
+                (1..=4)
+                    .map(|patch| format!("{commit}\trefs/tags/v1.2.{patch}\n"))
+                    .collect(),
+            )],
+            ..Opts::default()
+        },
+    );
+    assert_eq!(result.status, Some(1));
+    assert!(
+        result
+            .stderr
+            .contains("v1.2.2/release.json: no complete answer from GitHub within its time budget"),
+        "{}",
+        result.stderr
+    );
+    assert_eq!(
+        result.log,
+        [
+            format!("git ls-remote --tags https://github.com/{REPOSITORY}.git"),
+            format!("gh api repos/{REPOSITORY}/releases/tags/v1.2.4"),
+            format!("gh api repos/{REPOSITORY}/releases/tags/v1.2.3"),
+        ]
+    );
+}
+
+#[test]
+fn get_help_needs_no_build_or_workflow_environment() {
+    let tree = tree();
+    for args in [&["--help"][..], &["get", "--help"][..]] {
+        let result = run(
+            tree.path(),
+            args,
+            Opts {
+                env: env(&[("WORKFLOW_REPOSITORY", "")]),
+                ..Opts::default()
+            },
+        );
+        assert_eq!(result.status, Some(0), "{args:?}: {}", result.stderr);
+        assert!(result.stdout.contains("get --out DIR [--build]"));
+        for variable in [
+            "WORKFLOW_REPOSITORY",
+            "WORKFLOW_IDENTITY",
+            "WORKFLOW_SHA",
+            "BUILD_ARTIFACTS",
+            "BUILD_COMMIT",
+            "GH_TOKEN",
+            "GITHUB_OUTPUT",
+        ] {
+            assert!(
+                result.stdout.contains(variable),
+                "{variable}: {}",
+                result.stdout
+            );
+        }
+        assert!(result.log.is_empty(), "{:?}", result.log);
     }
 }
 

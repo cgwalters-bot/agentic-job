@@ -160,6 +160,9 @@ jobs:
       review-head: ${{ github.event_name == 'workflow_dispatch' && inputs.head || '' }}
       comment-target: ${{ github.event_name == 'workflow_dispatch' && inputs.pr || '' }}
       review: true
+      # This repository reviews with its unreleased base, so it builds; a
+      # caller pinning or copying this workflow takes a release's binaries.
+      build-binary: ${{ github.repository == 'cgwalters-forge/agentic-job' }}
       review-carry-policy: >-
         ${{ vars.AGENT_REAL_REVIEWS == 'true' && github.event_name == 'pull_request_target' &&
             github.event.action == 'synchronize' && (vars.REVIEW_CARRY_APPROVAL == 'true' ||

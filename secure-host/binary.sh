@@ -1,8 +1,10 @@
-# Gets an attested main-run artifact when opted in, otherwise a legacy
-# source-addressed release or a build of this source. It runs before any
+# Gets the release at the workflow's vX.Y.Z tag, an attested main-run artifact
+# when opted in, the release at the workflow's commit, or a legacy
+# source-addressed release; a build of
+# this source only when asked for. It runs before any
 # agentic-job exists on the machine, so it is shell and not the binary's
-# Rust. It uses curl, sha256sum, jq, coreutils' timeout and gh, which `gh`
-# installs where it is missing; every step after it is the binary's.
+# Rust. It uses curl, sha256sum, jq, coreutils' timeout, git and gh, which
+# `gh` installs where it is missing; every step after it is the binary's.
 #
 # What decides that a file is the release's is its checksum in the
 # verified, source-matching manifest, and not where it came from:
@@ -10,15 +12,14 @@
 # its place. A build is not kept in a cache: a cache is the calling
 # repository's, where any workflow on its default branch or on the run's
 # own ref can leave an entry for a commit nobody has built yet. A push
-# to main now uploads an attested workflow artifact (pin.yml). Legacy
-# readers build when their source has no retained build release. Opted-in
-# readers instead take the latest successful main run, or a hand rollback
-# pin; absence or verification failure stops them rather than falling back.
+# to main now uploads an attested workflow artifact (pin.yml). Opted-in
+# readers take the latest successful main run, or a hand rollback pin;
+# absence or verification failure stops them rather than falling back.
+# Where nothing prebuilt matches, `get` stops unless --build asks for a
+# build: a run that silently compiles for minutes is a misconfiguration.
 #
 #   binary.sh get --out DIR [--build]   the binaries, into DIR
-#     WORKFLOW_REPOSITORY=OWNER/NAME from the trusted workflow is required
-#     BUILD_ARTIFACTS=true selects the latest successful main prebuilt run
-#     BUILD_COMMIT=full SHA selects a successful main run for rollback
+#                                       see get --help for its environment
 #   binary.sh object --out DIR          the world-write policy object, into DIR
 #   binary.sh digest [--root DIR]       the digest of the source at DIR
 #   binary.sh gh                        install gh, where it is missing
@@ -27,7 +28,7 @@
 #   binary.sh pin --dist DIR --release TAG [--repository OWNER/NAME]
 #                                       release.json for a build of this source
 #
-# The action and the reusable workflow's policy job both run `get`, the
+# The policy and dispatch workflows' jobs run `get`, the
 # workflows that publish a release run `pin`, and
 # crates/agentic-job/tests/binary_sh.rs covers verification: the rule is
 # written once.
@@ -130,6 +131,13 @@ digest() {
 GITHUB_BUDGET=120
 GITHUB_BACKOFF_MAX=30
 
+# The wait, in seconds, before a failed tag listing is tried again.
+TAGS_RETRY_DELAY=2
+
+# Set, as a local, by a lookup whose requests share one budget; never by
+# the environment.
+lookup_deadline=""
+
 # gh, where the image lacks it: by the host's package manager, as root.
 need_gh() {
   local manager
@@ -144,21 +152,23 @@ need_gh() {
 }
 
 # `gh ARGS`, which fetches URL, with its output in FILE, retrying a response GitHub marks as
-# throttled within GITHUB_BUDGET: a transient limit should not lose a job
+# throttled within GITHUB_BUDGET, or by a caller's `lookup_deadline`, in
+# epoch seconds, that several requests share: a transient limit should not lose a job
 # before it starts, and a permission denial should not wait. With
 # `missing` for MISSING, a 404 returns 1; any other failure stops. gh's
 # API trace (GH_DEBUG) is how the status and headers are known; it can
 # hold credentials, so it stays in this variable and is never printed.
 github() {
   local file=$1 missing=$2 url=$3 deadline attempt=0 left trace code status response after reset remaining delay requested
+  local timed_out="fetching $url: no complete answer from GitHub within its time budget"
   shift 3
-  deadline=$(( $(date +%s) + GITHUB_BUDGET ))
+  deadline=${lookup_deadline:-$(( $(date +%s) + GITHUB_BUDGET ))}
   while :; do
     left=$(( deadline - $(date +%s) ))
-    (( left > 0 )) || left=1
+    (( left > 0 )) || fail "$timed_out"
     trace=$(GH_DEBUG=api timeout "$left" gh "$@" 2>&1 > "$file") && return 0 || code=$?
     # timeout's status: the trace can hold an earlier status line, a 200.
-    [ "$code" != 124 ] || fail "fetching $url: no complete answer from GitHub within ${GITHUB_BUDGET}s"
+    [ "$code" != 124 ] || fail "$timed_out"
     status=$(grep -oE 'HTTP/[^[:space:]]+[[:space:]]+[0-9]{3}' <<< "$trace" | tail -n 1 | grep -oE '[0-9]{3}$') || status=""
     [ "$missing" != missing ] || [ "$status" != 404 ] || return 1
     # A request can follow redirects: the headers are the failed
@@ -248,15 +258,65 @@ take() {
   done
 }
 
-# A reusable workflow's identity, never the caller's ref, selects a tagged
-# release: policy.yml at a version tag of its own repository.
-fetch_tagged() {
-  local source=$1 out=$2 repository=${WORKFLOW_REPOSITORY-} commit=${WORKFLOW_SHA-} ref="" tag resolved from
+# The vX.Y.Z tags of REPOSITORY at COMMIT, an annotated tag by the commit
+# it peels to, highest first. One listing of every tag, by git rather
+# than the REST API: one request, and none of the token's API quota. A
+# failed listing is tried once more within the caller's lookup_deadline,
+# as git does not tell a transient failure from another.
+tags_at() {
+  local repository=$1 commit=$2 listing attempt left code
+  for attempt in 1 2; do
+    left=$(( lookup_deadline - $(date +%s) ))
+    if (( left <= 0 )); then code=124; break; fi
+    if listing=$(GIT_TERMINAL_PROMPT=0 timeout "$left" git -c credential.helper= \
+        -c 'credential.helper=!gh auth git-credential' ls-remote --tags "https://github.com/$repository.git"); then
+      code=0
+      break
+    else
+      code=$?
+    fi
+    # Not after a timeout: the budget is spent.
+    [ "$code" != 124 ] && [ "$attempt" = 1 ] && (( $(date +%s) + TAGS_RETRY_DELAY < lookup_deadline )) || break
+    # Not to stdout, which is the tags.
+    echo "listing the tags of $repository failed; trying once more" >&2
+    sleep "$TAGS_RETRY_DELAY"
+  done
+  [ "$code" = 0 ] || return "$code"
+  awk -v commit="$commit" '
+    $2 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+(\^\{\})?$/ {
+      name = substr($2, 11)
+      if (sub(/\^\{\}$/, "", name)) peeled[name] = $1; else direct[name] = $1
+    }
+    END { for (name in direct) if (((name in peeled) ? peeled[name] : direct[name]) == commit) print name }' <<< "$listing" |
+    sort -rV
+}
+
+# A reusable workflow's identity, never the caller's ref, selects a
+# release: what it is pinned at, as `tag NAME` for a workflow of its own
+# repository at a vX.Y.Z tag, `commit` at a full commit, and nothing for
+# any other pin. An opted-in policy at a non-version tag still refuses
+# that pin, as it did before the commit lookup was added.
+pinned() {
+  local repository=${WORKFLOW_REPOSITORY-} commit=${WORKFLOW_SHA-} identity ref
   [ -n "$repository" ] && [ -n "${WORKFLOW_IDENTITY-}" ] || return 0
-  ref=$(jq -r '.workflow_ref // ""' <<< "$WORKFLOW_IDENTITY")
-  local prefix="$repository/.github/workflows/policy.yml@refs/tags/"
-  [[ "$ref" == "$prefix"* ]] || return 0
-  tag=${ref#"$prefix"}
+  identity=$(jq -r '.workflow_ref // ""' <<< "$WORKFLOW_IDENTITY")
+  [[ "$identity" =~ ^(.+)/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@(.+)$ ]] || return 0
+  [ "${BASH_REMATCH[1]}" = "$repository" ] || return 0
+  ref=${BASH_REMATCH[2]}
+  if [[ "$ref" =~ ^refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    echo "tag ${BASH_REMATCH[1]}"
+  elif [[ "${BUILD_ARTIFACTS:-false}" == true && "$identity" == "$repository/.github/workflows/policy.yml@refs/tags/"* ]]; then
+    fail "invalid tagged workflow identity"
+  elif [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+    [ "$ref" = "$commit" ] || fail "workflow reference $ref is not the workflow commit $commit"
+    echo commit
+  fi
+}
+
+# The release of the version tag a workflow is pinned at, which must be
+# at the workflow commit; any failure stops the job.
+fetch_pinned_tag() {
+  local source=$1 out=$2 tag=$3 repository=$WORKFLOW_REPOSITORY commit=${WORKFLOW_SHA-} resolved
   [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "invalid tagged workflow identity"
   # Resolve the tag, including annotated tags, rather than trusting a release's
   # target_commitish (which may be a moving branch). A moved tag must not make
@@ -270,8 +330,46 @@ fetch_tagged() {
   fi
   rm -f -- "$out/commit.json"
   [ "$resolved" = "$commit" ] || fail "release tag does not match the workflow commit"
+  fetch_tagged "$source" "$out" "$tag"
+}
+
+# The release of the highest version tag at the workflow commit whose
+# release and manifest are published: an absent one is passed over for
+# the next, and verification failures stop the job. If only the listing
+# fails, try the verified legacy release with its own budget. The listing
+# and tagged release lookups share one GITHUB_BUDGET, which a found
+# release's downloads do not count against.
+fetch_commit_tags() {
+  local source=$1 out=$2 tags tag lookup_deadline listing_error
+  lookup_deadline=$(( $(date +%s) + GITHUB_BUDGET ))
+  if ! tags=$(tags_at "$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"); then
+    listing_error="listing the tags of $WORKFLOW_REPOSITORY failed"
+    echo "::notice::$listing_error; trying the legacy release"
+    lookup_deadline=""
+    fetch_release "$source" "$out"
+    [ -n "$fetched" ] || fail "$listing_error"
+    return 0
+  fi
+  for tag in $tags; do
+    # Called alone, as errexit is off for a function in a condition.
+    fetch_tagged "$source" "$out" "$tag" missing
+    [ -z "$fetched" ] || return 0
+  done
+}
+
+# The release of TAG at the workflow commit, by its attested checksums.
+# With `missing` for MISSING, an absent release or manifest leaves
+# `fetched` unset.
+fetch_tagged() {
+  local source=$1 out=$2 tag=$3 missing=${4-} repository=$WORKFLOW_REPOSITORY commit=$WORKFLOW_SHA from
   from="https://github.com/$repository/releases/download/$tag"
-  fetch "$from/release.json" "$out/release.json"
+  if ! fetch "$from/release.json" "$out/release.json" "$missing"; then
+    rm -f -- "$out/release.json"
+    echo "::notice::$tag at the workflow commit has no release manifest"
+    return 0
+  fi
+  # The release is found: its downloads each have a budget of their own.
+  local lookup_deadline=""
   fetch "$from/provenance.jsonl" "$out/provenance.jsonl"
   # Verify before trusting any manifest field: a release editor can replace
   # assets and checksums, but cannot sign a manifest as release.yml on main
@@ -390,16 +488,21 @@ build() {
   for name in "${NAMES[@]}"; do install -m 0755 -- "$ROOT/target/$TARGET/release/$name" "$out/$name"; done
 }
 
+# In order: a build when asked for; the release of a workflow pinned at its
+# vX.Y.Z tag; main's artifact when opted in, which no later source
+# overrides; the release tagged at a pinned commit; the legacy release.
 get() {
-  local out=$1 asked=$2 source fetched=""
+  local out=$1 asked=$2 source fetched="" pin
   [ -n "$out" ] || fail "get: --out DIR is required"
   source=$(digest "$ROOT")
   mkdir -p -- "$out"
   if [ "$asked" != true ]; then
     [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "trusted WORKFLOW_REPOSITORY is required"
     need_gh
-    fetch_tagged "$source" "$out"
+    pin=$(pinned)
+    if [[ "$pin" == "tag "* ]]; then fetch_pinned_tag "$source" "$out" "${pin#tag }"; fi
     if [ -z "$fetched" ] && [ "${BUILD_ARTIFACTS:-false}" = true ]; then fetch_artifact "$out"; fi
+    if [ -z "$fetched" ] && [ "$pin" = commit ]; then fetch_commit_tags "$source" "$out"; fi
     [ -n "$fetched" ] || fetch_release "$source" "$out"
   fi
   case $fetched in
@@ -407,11 +510,8 @@ get() {
     artifact) ;;
     release) echo "fetched build-$source by its attested checksums" ;;
     *)
-      if [ "$asked" = true ]; then
-        echo "::notice::A build was requested; building from this source, about two minutes"
-      else
-        echo "::notice::No release exists for source $source; main now publishes workflow artifacts (opt in with BUILD_ARTIFACTS=true); building from this source, about two minutes"
-      fi
+      [ "$asked" = true ] || fail "no prebuilt binaries match this workflow's commit (source $source). Pin the workflow to a released vX.Y.Z tag or its commit, set the repository variable SOURCE_BUILD_ARTIFACTS=true (BUILD_ARTIFACTS=true here) for main's latest attested build, or ask for a build with build-binary: true (--build here)"
+      echo "::notice::A build was requested; building from this source, about two minutes"
       build "$out"
       echo "built from this source"
       ;;
@@ -438,7 +538,32 @@ pin() {
       | if .commit == "" then del(.commit) else . end'
 }
 
+get_help() {
+  cat <<'EOF'
+Usage: binary.sh get --out DIR [--build]
+
+Install the prebuilt binaries and policy object in DIR. With --build, build
+from this checkout instead of fetching.
+
+Environment:
+  WORKFLOW_REPOSITORY  Trusted OWNER/NAME (required to fetch).
+  WORKFLOW_IDENTITY    Trusted job JSON, e.g.
+                       {"workflow_ref":"OWNER/NAME/.github/workflows/policy.yml@refs/tags/v1.2.3"}
+  WORKFLOW_SHA         Full commit of that workflow, used for release selection.
+  BUILD_ARTIFACTS      Set to true to enable lookup of main's attested artifact.
+  BUILD_COMMIT         With BUILD_ARTIFACTS=true, select a retained main build
+                       at this full commit instead of the latest successful run.
+  GH_TOKEN             Read token for gh (also accepts GITHUB_TOKEN).
+  GITHUB_OUTPUT        Optional file to append the fetched flag and source digest.
+EOF
+}
+
 main() {
+  if { [ "$#" = 1 ] && [ "$1" = --help ]; } ||
+      { [ "$#" = 2 ] && [ "$1" = get ] && [ "$2" = --help ]; }; then
+    get_help
+    return
+  fi
   local command=${1-} out="" build=false root=$ROOT dist="" release="" repository="" url="" missing=""
   [ $# -eq 0 ] || shift
   while [ $# -gt 0 ]; do

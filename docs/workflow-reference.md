@@ -44,7 +44,7 @@ is unset, which GitHub passes as `""`, `false` or `0` by its type.
 | `agent-skills` | boolean | `false` | Install the binary's skills and subagents for claude, opencode or vibe, for a task that names one (docs/skills.md) |
 | `runner` | string | `"ubuntu-26.04"` | The runner of the policy, check and apply jobs, as JSON (a label or a list of labels). It needs rustup, apt and Node |
 | `agent-runner` | string | `"ubuntu-26.04"` | The runner the agent runs on, as JSON. It is thrown away after the job, and needs systemd 257 and sudo for its user until `sandbox setup`, which takes it away |
-| `build-binary` | boolean | `false` | Build the binary from this workflow's source on every run, also where a release fits its commit and would be fetched by its checksum |
+| `build-binary` | boolean | `false` | Build the binary from this workflow's source on every run, also where a release fits its commit and would be fetched by its checksum. Without it, a pin with no prebuilt binaries fails |
 | `inference-url` | string | `""` | The inference proxy, as `http://ADDRESS:PORT`, or with `api-key` the provider's API root; empty for an agent that needs none |
 | `inference-register` | string | `github-oidc` | How the run announces itself to the proxy named by `inference-url`: `github-oidc`, `plain`, `token-file` or `api-key`, which the agent job refuses for now |
 | `inference-provider` | string | `""` | For `api-key`, the API the key is for: `anthropic` (claude), `openai` (opencode), or `github` (either), GitHub's billing, which implies `api-key`. The agent job refuses both for now: it passes INFERENCE_API_KEY to no job (docs/inference.md#a-provider-api-key) |

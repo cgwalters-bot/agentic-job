@@ -67,6 +67,10 @@ on:
       runner:
         type: string
         default: ""
+      build-binary:
+        description: Build the binary from this workflow's source, also where a release fits its commit
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       task:
@@ -149,8 +153,8 @@ jobs:
       runner: ${{ steps.target.outputs.runner }}
       config: ${{ steps.target.outputs.config }}
     # Trusted pinned code only; no target checkout and no write token. The
-    # binary is the one `run`'s policy job takes: a release's, by its
-    # attested checksums for this source, else a build of this source.
+    # binary is an opted-in main artifact, a matching release, or a build
+    # when requested.
     steps:
       # This repository runs the caller against its own source commit. When
       # copying elsewhere, replace these with UPSTREAM/agentic-job and
@@ -161,14 +165,31 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: .agentic-job-source
           persist-credentials: false
-      # A review takes this source's binary, as policy's does.
+      # A review takes this source's binary, as policy's does. Where this
+      # file runs in the repository that holds it (this repository's
+      # unreleased main, or a copy, whose identity names no release), the
+      # job builds the checkout unless main's artifact is opted into; a call
+      # pinned from elsewhere takes the release at its tag or commit.
       - name: Get the binary
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD: >-
+            ${{ inputs.build-binary || (job.workflow_repository == github.repository &&
+                (inputs.kind == 'review' || vars.SOURCE_BUILD_ARTIFACTS != 'true')) }}
           WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          # As in policy.yml: read at runtime, past actionlint's job schema.
+          WORKFLOW_IDENTITY: ${{ toJSON(job) }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
           BUILD_ARTIFACTS: ${{ inputs.kind != 'review' && vars.SOURCE_BUILD_ARTIFACTS == 'true' }}
           BUILD_COMMIT: ${{ inputs.kind != 'review' && vars.SOURCE_BUILD_COMMIT || '' }}
-        run: bash .agentic-job-source/secure-host/binary.sh get --out "$RUNNER_TEMP/agentic-job-bin"
+        run: |
+          if [ "$BUILD" = true ]; then
+            set -- --build
+          elif [ "$BUILD_ARTIFACTS" = true ]; then
+            # An opted-in dispatch has always used only the main artifact.
+            unset WORKFLOW_IDENTITY
+          fi
+          bash .agentic-job-source/secure-host/binary.sh get --out "$RUNNER_TEMP/agentic-job-bin" "$@"
       # The checks, the item's read and the task: `agentic-job dispatch`.
       - id: target
         env:
@@ -240,6 +261,12 @@ jobs:
       outputs: ${{ inputs.kind == 'review' && 'add_comment,noop,add_labels' || (inputs.kind == 'implement' && 'create_pull_request,add_comment,noop,missing_tool,missing_data' || (inputs.kind == 'fix' && 'push_to_pull_request_branch,noop,missing_tool,missing_data' || (inputs.kind == 'triage' && 'close_issue,add_comment,noop,missing_tool,missing_data' || 'add_comment,noop,missing_tool,missing_data'))) }}
       max-outputs: ${{ inputs.kind == 'review' && '2' || (inputs.kind == 'triage' && 'max' || '3') }}
       allow: .github/agentic-job/dispatch.toml
+      # This repository's own dispatches run unreleased main and build,
+      # unless they opt into main's artifact; a copy's call pinned to a
+      # release takes that release's binaries.
+      build-binary: >-
+        ${{ inputs.build-binary || (github.repository == 'cgwalters-forge/agentic-job' &&
+            (inputs.kind == 'review' || vars.SOURCE_BUILD_ARTIFACTS != 'true')) }}
       agent: ${{ needs.target.outputs.agent }}
       model: ${{ needs.target.outputs.agent != 'fake' && vars.AGENT_MODEL || '' }}
       # Claude uses the repository only after the caller drops its override.

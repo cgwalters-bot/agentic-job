@@ -85,6 +85,8 @@ jobs:
       contents: read
     with:
       id: ${{ github.repository }}#${{ inputs.item }}
+      # This repository runs its unreleased main and builds (example.yml).
+      build-binary: ${{ github.repository == 'cgwalters-forge/agentic-job' && vars.SOURCE_BUILD_ARTIFACTS != 'true' }}
       repo: ${{ github.repository }}
       task-artifact: compose-task
       kind: analysis

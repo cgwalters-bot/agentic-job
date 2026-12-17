@@ -30,7 +30,15 @@ If not installed, copy [dispatch.yml](../.github/workflows/dispatch.yml) and
 your caller repository. In the workflow, set `jobs.run.uses` to
 `SOURCE_OWNER/agentic-job/.github/workflows/agentic-job.yml@COMMIT` and set
 the `target` checkout's `repository` and `ref` to `SOURCE_OWNER/agentic-job`
-and that same full, reviewed commit SHA. In the bounds, set `repos` to your
+and that same full, reviewed commit SHA. The copy's `target` job builds the
+binary from that checkout, as its own identity names no release; the
+pinned `run` call takes the release's prebuilt binaries when the commit is
+a release's; for another commit, set `build-binary: true` on
+`jobs.run.with` in the copy
+([where the binary comes from](workflow.md#where-the-binary-comes-from)).
+`build-binary` is an input for workflows that call dispatch.yml, not for a
+manual start.
+In the bounds, set `repos` to your
 exact target repository, with `main` as the base. Commit the files
 to the protected default branch and allow the pinned workflows and actions.
 See the [repository visibility policy](private-repositories.md) for GitHub dispatches.

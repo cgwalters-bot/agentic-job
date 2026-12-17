@@ -59,6 +59,10 @@ jobs:
       pull-requests: write
     with:
       id: ${{ inputs.item }}
+      # This repository runs its unreleased main and builds, unless it opts
+      # into main's artifact; elsewhere it is false, and a pin to a release
+      # takes that release's binaries.
+      build-binary: ${{ github.repository == 'cgwalters-forge/agentic-job' && vars.SOURCE_BUILD_ARTIFACTS != 'true' }}
       task: ${{ inputs.task }}
       repo: ${{ inputs.repo || github.repository }}
       outputs: create_pull_request,noop

@@ -180,7 +180,8 @@ on:
       build-binary:
         description: >-
           Build the binary from this workflow's source on every run, also where a release fits its
-          commit and would be fetched by its checksum
+          commit and would be fetched by its checksum. Without it, a pin with no prebuilt binaries
+          fails
         type: boolean
         default: false
       inference-url:
@@ -706,11 +707,11 @@ jobs:
           path: .agentic-job-source
           persist-credentials: false
       # A release's binaries, by its attested source-matching checksums
-      # at this commit, when that release was built from this commit's
-      # source; a build of that source otherwise, or when the caller says
-      # so. The action that secures a host gets its binary the same way,
-      # with the same script, which says why no cache is used. A review
-      # ignores the caller-wide main-artifact selection: a caller pins a
+      # at this commit, when this workflow is pinned to its tag or commit;
+      # a build of that source only when the caller says so, and otherwise
+      # a failure that says what to set. Dispatch's target job uses the same
+      # script but skips release selection when opted into main's artifact.
+      # A review ignores the caller-wide main-artifact selection: a caller pins a
       # review's source, which a newer main binary would otherwise replace.
       - name: Get the binary
         env:

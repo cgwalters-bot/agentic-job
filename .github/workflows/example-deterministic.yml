@@ -113,6 +113,8 @@ jobs:
       id-token: write
     with:
       id: cargo-fmt
+      # This repository runs its unreleased main and builds (example.yml).
+      build-binary: ${{ github.repository == 'cgwalters-forge/agentic-job' && vars.SOURCE_BUILD_ARTIFACTS != 'true' }}
       repo: ${{ github.repository }}
       allow: .github/agentic-job/allow.toml
       outputs: create_pull_request,noop

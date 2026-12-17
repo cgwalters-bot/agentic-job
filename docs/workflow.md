@@ -6,8 +6,9 @@ Examples write the repository that publishes agentic-job as
 `UPSTREAM/agentic-job`; at the time of writing that is
 `cgwalters-forge/agentic-job`.
 
-Pin the reusable workflow to a published `vMAJOR.MINOR.PATCH` tag to use
-that release's static Linux binaries. Policy resolves the tag to its own
+Pin the reusable workflow to a published `vMAJOR.MINOR.PATCH` tag, or to
+the full commit that tag is at, to use that release's static Linux
+binaries. Policy resolves the tag to its own
 workflow commit, verifies that the release manifest is attested by
 `release.yml` on main at that commit, and checks the manifest's commit, source
 digest and SHA-256 checksums before handing the binaries to the other jobs by
@@ -17,11 +18,28 @@ back to a build. Use a new release for this path: older releases lack the
 attested, commit-bound manifest and policy object. Release publishing uploads
 all assets to a draft before publication locks an immutable release.
 
-Branch and full-commit pins retain the source-addressed, attested download/build
-path; `build-binary: true` still forces a build. No caller ref selects a release.
+A full-commit pin finds its tag with one `git ls-remote --tags` of the
+workflow's repository, which lists each tag with the commit an annotated tag
+peels to; where several version tags are at the commit, they are tried from
+the highest down, passing over one only when its release or manifest is absent.
+The listing is tried once more if it fails, and it and those lookups share
+one two-minute budget.
+The commit comes from the workflow's own identity, never from the caller.
+No caller ref selects a release, and neither does a tag other than a
+`vX.Y.Z` one, such as `stable`.
 Tagged downloads avoid the roughly 1.5-minute per-run compile described in
 issue #606; actual savings depend on download and runner setup time, not measured
 by the local tests.
+
+Where nothing prebuilt matches (a branch, other tag or commit pin with no
+release tag at its commit and no legacy release, below), the job stops rather
+than building; so does a `vX.Y.Z` tag pin whose release lacks its manifest. Pin a
+released version, set the repository variable `SOURCE_BUILD_ARTIFACTS=true`
+for main's latest attested build ([below](#where-the-binary-comes-from)), or
+set `build-binary: true` to build the pinned source, which takes a few minutes.
+A workflow that calls `dispatch.yml` can pass it the same `build-binary`
+input; a manual start of `dispatch.yml` has none, and a
+[copy](dispatch.md) sets it on `jobs.run.with`.
 
 Bootstrap requests use `gh` with the job's read-only token. Tag refs resolve
 lightweight tags directly; annotated or unavailable refs use the commits API.
@@ -1310,8 +1328,8 @@ the actions' cleanup steps, runs without it
 ([the lock](../secure-host/docs/setup.md#the-lock)),
 which is one more reason the machine must not be one that runs another
 job afterwards. `runner` is for the other
-three jobs and defaults to `ubuntu-26.04`; where no release fits the
-workflow's commit, the policy job builds the binary there with rustup,
+three jobs and defaults to `ubuntu-26.04`; with `build-binary: true`,
+the policy job builds the binary there with rustup,
 and apt for the musl compiler. Labels resolve
 in the calling repository.
 
@@ -2545,7 +2563,8 @@ so they treat everything else on the machine as its.
 
 ## Where the binary comes from
 
-For branch and full-commit workflow pins,
+For branch pins, pins at a tag other than `vX.Y.Z` and full-commit pins with
+no release tag at the commit,
 [`secure-host/binary.sh`](../secure-host/binary.sh) hashes the content,
 modes and names of `Cargo.lock`, `Cargo.toml`, `crates`, `egress`, the
 skills it installs (`skills`, `workflow/review.md`) and itself (it decides what a release holds) at the caller's pinned commit.
@@ -2583,6 +2602,17 @@ It logs the run ID, artifact ID, head SHA and source digest after verification.
 (bootstrap `BUILD_COMMIT`) restricts selection to a successful main push at
 that commit for hand rollback; unset it to resume latest-main selection.
 The pin must still have a retained artifact. No per-commit pin PR is needed.
+Policy takes the first of these that applies: an explicit
+`build-binary: true`; the release of a workflow pinned at its `vX.Y.Z` tag;
+with the opt-in, this artifact, `SOURCE_BUILD_COMMIT`'s included; the release
+tagged at a full-commit pin; then a legacy `build-DIGEST` release, even if
+the commit's tag listing failed. If nothing matches, it stops and reports any
+tag listing failure. A release that fails verification stops the lookup.
+Policy still refuses a pin at any other tag when the artifact
+opt-in is set; without the opt-in that pin takes the same path as a branch.
+With the opt-in, policy doesn't look up releases for a commit pin. Dispatch's
+target job uses only the artifact for any opted-in pin, unless explicitly asked
+to build. A failed artifact lookup stops the job rather than overriding a rollback.
 A review call (`review: true`, or dispatch kind `review`) ignores both
 variables, so a caller's pinned review source always runs its own binary.
 
@@ -2602,15 +2632,23 @@ Missing/expired artifacts, authentication, transport and verification failures
 all stop the opted-in job. There is no silent fallback to a different commit.
 Use `build-binary: true` explicitly to build the pinned source instead.
 
-Version-tagged workflow pins instead select the version's release and
-`release.yml` attestation, as described at the
+Otherwise, workflow pins at a `vX.Y.Z` tag, or at the commit of one, select
+the version's release and `release.yml` attestation, as described at the
 [start of this page](#running-it-on-github).
 
-With artifact selection disabled, only a missing legacy manifest (HTTP 404) falls back to building, with a notice
-that it takes about two minutes. A download or verification failure stops
-the job rather than silently building. A caller can always request a
-source build with `build-binary: true`. The Bash bootstrap uses `sha256sum`,
-jq, coreutils' `timeout`, `unzip` and `gh` with attestation support; GitHub-hosted
+Where none of these matches, the job stops with an error that names the
+ways out; it never builds unasked. A download or verification failure
+stops the job too, without trying another source. A caller can always
+request a source build with `build-binary: true`. This repository's own
+workflows run unreleased commits: CI passes `build-binary: true`, and
+review, dispatch's `run` call and the examples pass it only when they run in
+`cgwalters-forge/agentic-job`, so a copy or a pin elsewhere does not
+inherit it. Dispatch's `target` job builds wherever the file runs in its
+own repository: there, as in a [copy](dispatch.md), its identity names no
+release. Where `SOURCE_BUILD_ARTIFACTS` is true, these automatic builds give
+way to main's artifact, except in a review, which ignores the opt-in; an
+explicit `build-binary: true` still builds. The Bash bootstrap uses `sha256sum`,
+jq, coreutils' `timeout`, `unzip`, git and `gh` with attestation support; GitHub-hosted
 runners provide them. The bundle
 is downloaded with the release, so verification needs no forge token.
 
