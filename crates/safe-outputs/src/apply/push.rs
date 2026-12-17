@@ -142,6 +142,17 @@ pub struct Resolved {
 }
 
 pub fn resolve(github: &Github, args: &ResolveArgs, upstream: bool) -> Result<Resolved> {
+    resolve_with_head_check(github, args, upstream, |_| Ok(()))
+}
+
+/// Like [`resolve`], but lets policy refuse the validated PR head before any
+/// base resolution requests are made.
+pub fn resolve_with_head_check(
+    github: &Github,
+    args: &ResolveArgs,
+    upstream: bool,
+    check_head: impl FnOnce(&str) -> Result<()>,
+) -> Result<Resolved> {
     ensure!(
         args.event == "false"
             && args.review == "false"
@@ -162,20 +173,24 @@ pub fn resolve(github: &Github, args: &ResolveArgs, upstream: bool) -> Result<Re
     let branch = pull["head"]["ref"]
         .as_str()
         .filter(|branch| !branch.contains(char::is_control));
-    let (true, Some(branch)) = (
+    let head = pull["head"]["sha"]
+        .as_str()
+        .filter(|sha| COMMIT_RE.is_match(sha));
+    let (true, Some(branch), Some(head)) = (
         pull["number"].as_u64().map(|n| n.to_string()).as_ref() == Some(&args.item)
             && pull["state"] == "open"
             && same(&pull["base"]["repo"]["full_name"], &args.repo)
             && pull["head"]["repo"]["full_name"].is_string()
-            && commit(&pull["base"]["sha"])
-            && commit(&pull["head"]["sha"]),
+            && commit(&pull["base"]["sha"]),
         branch,
+        head,
     ) else {
         bail!(
             "A push needs an open pull request of the repository it works on, from a branch of a \
              repository that still exists"
         );
     };
+    check_head(head)?;
     // Empty where it is not a login, such as an app's `name[bot]`, which
     // no bounds' `own_author` names.
     let author = pull["user"]["login"]
@@ -184,7 +199,7 @@ pub fn resolve(github: &Github, args: &ResolveArgs, upstream: bool) -> Result<Re
         .unwrap_or_default();
     Ok(Resolved {
         branch: branch.to_owned(),
-        head: pull["head"]["sha"].as_str().unwrap_or_default().to_owned(),
+        head: head.to_owned(),
         base: current_base(github, &args.repo, &pull, upstream)?,
         author: author.to_owned(),
     })

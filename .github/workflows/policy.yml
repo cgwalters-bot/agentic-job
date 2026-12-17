@@ -95,6 +95,12 @@ on:
           another's fork) only where that repository accepts it
         type: string
         default: ""
+      push-head:
+        description: >-
+          With `push-item`, the lowercase 40-hex commit SHA its pull request must still be at when
+          the policy job resolves it; empty for whatever head it has
+        type: string
+        default: ""
       bind-continuation:
         description: Bind a local push to this run attempt; raw and checked uploads must be this attempt's; no unchanged completion
         type: boolean
@@ -841,12 +847,17 @@ jobs:
           REVIEW: ${{ inputs.review }}
           KIND: ${{ inputs.kind }}
           ITEM: ${{ inputs.push-item }}
+          EXPECTED_HEAD: ${{ inputs.push-head }}
           REPO: ${{ inputs.repo }}
           # Apply applies outputs to the calling repository when none is named.
           OUTPUT_REPO: ${{ inputs.output-repo || github.repository }}
+        # A refused `push-head` goes to the job summary too.
         run: |
-          "$JOB_DIR/bin/agentic-job" push resolve --event "$EVENT" --review "$REVIEW" --kind "$KIND" \
-            --item "$ITEM" --repo "$REPO" --output-repo "$OUTPUT_REPO" --allow "$ALLOW" >> "$GITHUB_OUTPUT"
+          # Without a requested head, keep the command compatible with older binaries.
+          set --
+          [ -z "$EXPECTED_HEAD" ] || set -- --expected-head "$EXPECTED_HEAD"
+          "$JOB_DIR/bin/agentic-job" push resolve --event "$EVENT" --review "$REVIEW" --kind "$KIND" --item "$ITEM" \
+            --repo "$REPO" --output-repo "$OUTPUT_REPO" --allow "$ALLOW" "$@" >> "$GITHUB_OUTPUT"
       # The base is the pull request's where an event named one, or the
       # branch of the one a run pushes to, and the bounds have to cover it
       # like any other. Comments go to the item the event was about unless
@@ -867,6 +878,7 @@ jobs:
           PUSH_ITEM: ${{ inputs.push-item }}
           PUSH_BRANCH: ${{ steps.push.outputs.branch }}
           PUSH_HEAD: ${{ steps.push.outputs.head }}
+          EXPECTED_HEAD: ${{ inputs.push-head }}
           PUSH_AUTHOR: ${{ steps.push.outputs.author }}
           REPLACEMENT_BASE: ${{ steps.push.outputs.replacement-base }}
           OUTPUT_REPO: ${{ inputs.output-repo }}
@@ -884,6 +896,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ -z "$ISSUE" || "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "::error::issue is not a number: $ISSUE"; exit 1; }
+          [ -z "$EXPECTED_HEAD" ] || [ -n "$PUSH_ITEM" ] || { echo '::error::push-head requires push-item'; exit 1; }
           # An event's item is in the calling repository, and a review's or
           # a push's pull request in `repo`; another item's repository has
           # to be one the bounds let runs work on.

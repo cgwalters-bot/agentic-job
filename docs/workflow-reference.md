@@ -24,6 +24,7 @@ is unset, which GitHub passes as `""`, `false` or `0` by its type.
 | `review-item` | string | `""` | Positive pull request number for an operator-dispatched review (not an event run) |
 | `review-head` | string | `""` | With `review-item`, the full commit SHA its pull request must still be at, not a draft; the review's task is then rendered by policy, and `agent` and `model` must be set |
 | `push-item` | string | `""` | Positive pull request number in `repo` whose branch a branch run starts from and pushes one commit to (`push_to_pull_request_branch`, off unless the bounds allow it); replaces `base`. Apply pushes only where its user may, never to a default or protected branch, and to a branch of anything but its user's fork (`repo` itself or another's fork) only where that repository accepts it |
+| `push-head` | string | `""` | With `push-item`, the lowercase 40-hex commit SHA its pull request must still be at when the policy job resolves it; empty for whatever head it has |
 | `bind-continuation` | boolean | `false` | Bind a local push to this run attempt; raw and checked uploads must be this attempt's; no unchanged completion |
 | `repo` | string | required | The repository the agent works on, OWNER/NAME on github.com; it must be public, or the calling repository where the bounds set `private = true` (docs/private-repositories.md) |
 | `base` | string | `main` | The branch of it the agent starts from |

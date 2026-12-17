@@ -997,6 +997,59 @@ fn bin_dir() -> &'static str {
     Path::new(BIN).parent().unwrap().to_str().unwrap()
 }
 
+#[test]
+fn push_resolve_step_accepts_a_legacy_binary_only_without_an_expected_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let head = "a".repeat(40);
+    executable(
+        &bin.join("agentic-job"),
+        r#"#!/bin/bash
+for arg in "$@"; do
+    if [[ $arg == --expected-head || $arg == --expected-head=* ]]; then
+        echo "unexpected argument '--expected-head'" >&2
+        exit 2
+    fi
+done
+echo "head=$FIXTURE_HEAD"
+"#,
+    );
+    let outputs = dir.path().join("outputs");
+    for (expected, status) in [("", 0), (head.as_str(), 2)] {
+        std::fs::write(&outputs, "").unwrap();
+        let output = run_step(
+            "policy.yml",
+            "Resolve the pull request a run pushes to",
+            dir.path(),
+            &[
+                ("JOB_DIR", path(dir.path())),
+                ("GITHUB_OUTPUT", path(&outputs)),
+                ("EVENT", "false"),
+                ("REVIEW", "false"),
+                ("KIND", "branch"),
+                ("ITEM", "42"),
+                ("REPO", "o/r"),
+                ("OUTPUT_REPO", "o/r"),
+                ("ALLOW", "bounds.toml"),
+                ("FIXTURE_HEAD", &head),
+                ("EXPECTED_HEAD", expected),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{expected:?}: {output:?}"
+        );
+        let written = std::fs::read_to_string(&outputs).unwrap();
+        if expected.is_empty() {
+            assert_eq!(written, format!("head={head}\n"));
+        } else {
+            assert!(written.is_empty(), "{written}");
+        }
+    }
+}
+
 /// The status comment keeps the agent's cost only in the run action's
 /// grammar, which cannot end the HTML comment it goes in.
 #[test]

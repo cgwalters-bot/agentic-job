@@ -91,6 +91,12 @@ on:
           repository accepts it
         type: string
         default: ""
+      push-head:
+        description: >-
+          With `push-item`, the lowercase 40-hex commit SHA its pull request must still be at when
+          the policy job resolves it; empty for whatever head it has
+        type: string
+        default: ""
       bind-continuation:
         description: Bind a local push to this run attempt; raw and checked uploads must be this attempt's; no unchanged completion
         type: boolean
@@ -501,6 +507,7 @@ jobs:
       review-item: ${{ inputs.review-item }}
       review-head: ${{ inputs.review-head }}
       push-item: ${{ inputs.push-item }}
+      push-head: ${{ inputs.push-head }}
       bind-continuation: ${{ inputs.bind-continuation }}
       repo: ${{ inputs.repo }}
       base: ${{ inputs.base }}

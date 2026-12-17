@@ -21,6 +21,9 @@ pub enum Command {
         /// Trusted caller bounds; absent, only the addressed PR supplies its base
         #[arg(long, value_name = "FILE")]
         allow: Option<std::path::PathBuf>,
+        /// The lowercase 40-hex commit SHA the pull request must still be at; empty for whatever head it has
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        expected_head: String,
     },
     /// For apply: print the repository a run's commit is pushed to, forking for a new pull request
     Target {
@@ -37,7 +40,15 @@ pub enum Command {
 impl Command {
     pub fn run(&self) -> Result<Exit> {
         match self {
-            Self::Resolve { request, allow } => {
+            Self::Resolve {
+                request,
+                allow,
+                expected_head,
+            } => {
+                let expected = Some(expected_head.as_str()).filter(|head| !head.is_empty());
+                if let Some(expected) = expected {
+                    summarized(crate::review::expected_head(FIX, expected))?;
+                }
                 let github = super::github::from_env(GH_TOKEN_ENV)?;
                 let upstream = allow
                     .as_deref()
@@ -45,7 +56,11 @@ impl Command {
                     .transpose()?
                     .and_then(|bounds| bounds.github)
                     .is_some_and(|github| github.outputs.upstream_pull_request_base);
-                let pull = resolve(&github, request, upstream)?;
+                let pull = resolve_with_head_check(&github, request, upstream, |head| {
+                    expected.map_or(Ok(()), |expected| {
+                        summarized(crate::review::still_at(FIX, expected, head))
+                    })
+                })?;
                 println!("branch={}", pull.branch);
                 println!("head={}", pull.head);
                 println!("replacement-base={}", pull.base);
@@ -75,4 +90,18 @@ impl Command {
         }
         Ok(Exit::Success)
     }
+}
+
+const FIX: &str = "Fix run";
+
+/// RESULT, with a refusal also in the job summary, where a caller looks
+/// first: it names only commit SHAs, checked before they get here.
+fn summarized(result: Result<()>) -> Result<()> {
+    if let Err(err) = &result
+        && let Err(write_err) =
+            super::applied::append("GITHUB_STEP_SUMMARY", &format!("**Refused:** {err}\n"))
+    {
+        eprintln!("Cannot write fix refusal summary: {write_err:#}");
+    }
+    result
 }

@@ -9,11 +9,14 @@ mod doc;
 #[path = "support/probe.rs"]
 mod probe;
 
+#[path = "support/loopback.rs"]
+mod loopback;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use doc::GITLAB_GUIDE_EXAMPLES;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agentic-job");
 
@@ -2025,4 +2028,86 @@ fn review_caller_bounds_allow_only_analysis_outputs() {
             assert!(output.stdout.is_empty(), "{bounds}: {kind} {outputs}");
         }
     }
+}
+
+/// policy.yml's `push resolve` holds a fix run to a given `push-head`,
+/// refusing a stale one in the job summary with both commits; a head that
+/// moves after it is the push guard's.
+#[test]
+fn push_resolve_holds_a_fix_run_to_its_expected_head() {
+    let (head, base, stale) = ("a".repeat(40), "c".repeat(40), "b".repeat(40));
+    let pull = json!({"number": 42, "state": "open", "user": {"login": "carol"},
+        "base": {"ref": "main", "sha": base, "repo": {"full_name": "o/r"}},
+        "head": {"ref": "fix/x", "sha": head, "repo": {"full_name": "carol/r"}}});
+    let reference = json!({"object": {"type": "commit", "sha": base}});
+    let forge = loopback::Forge::new(move |_, path| match path {
+        "/repos/o/r/pulls/42" => (200, pull.clone()),
+        "/repos/o/r/git/ref/heads/main" => (200, reference.clone()),
+        _ => (404, json!({})),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let summary = dir.path().join("summary");
+    let resolve = |expected: &str, summary: &Path| {
+        let mut command = Command::new(BIN);
+        command.args(["push", "resolve", "--event", "false", "--review", "false"]);
+        command.args(["--kind", "branch", "--item", "42", "--repo", "o/r"]);
+        command.args(["--output-repo", "o/r", "--expected-head", expected]);
+        for name in loopback::PROXY_VARS {
+            command.env_remove(name);
+        }
+        command
+            .env("GITHUB_API_URL", &forge.url)
+            .env("GH_TOKEN", "fixture")
+            .env("GITHUB_STEP_SUMMARY", summary)
+            .output()
+            .unwrap()
+    };
+    for expected in ["", head.as_str()] {
+        let output = resolve(expected, &summary);
+        assert!(output.status.success(), "{expected:?}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(&format!("head={head}\n")), "{stdout}");
+    }
+    assert!(!summary.exists());
+    let asked = forge.seen.lock().unwrap().len();
+    let output = resolve(&stale, &summary);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let refused = std::fs::read_to_string(&summary).unwrap();
+    assert!(
+        refused.contains(&stale) && refused.contains(&head),
+        "{refused}"
+    );
+    // A stale head needs only the PR, not a base lookup that might fail.
+    assert_eq!(forge.seen.lock().unwrap().len(), asked + 1);
+    // A directory cannot be appended to as a summary file.
+    let output = resolve(&stale, dir.path());
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains(&stale) && stderr.contains(&head),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Cannot write fix refusal summary"),
+        "{stderr}"
+    );
+    // A malformed one is refused before the forge is asked.
+    let asked = forge.seen.lock().unwrap().len();
+    for malformed in [
+        "main",
+        &head[..39],
+        &head.to_uppercase(),
+        &format!("{head}\n"),
+        "--invalid",
+    ] {
+        std::fs::remove_file(&summary).unwrap();
+        let output = resolve(malformed, &summary);
+        assert!(!output.status.success(), "{malformed:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{malformed:?}: {output:?}");
+        let refused = std::fs::read_to_string(&summary).unwrap();
+        assert!(refused.contains("40-hex"), "{malformed:?}: {refused}");
+    }
+    assert_eq!(forge.seen.lock().unwrap().len(), asked);
 }

@@ -686,6 +686,28 @@ struct Dispatch {
     classifier: bool,
 }
 
+const DISPATCHED: &str = "Dispatched review";
+
+/// Refuses a caller's expected pull request head that is not a full
+/// lowercase commit SHA: WHAT names the run in the refusal.
+pub(crate) fn expected_head(what: &str, requested: &str) -> Result<()> {
+    ensure!(
+        SHA.is_match(requested),
+        "{what} head must be a full 40-hex commit SHA"
+    );
+    Ok(())
+}
+
+/// Refuses a run whose pull request is no longer at the head its caller
+/// expected, naming both commits.
+pub(crate) fn still_at(what: &str, requested: &str, head: &str) -> Result<()> {
+    ensure!(
+        head == requested,
+        "{what} of {requested} refused: the pull request's head is now {head}"
+    );
+    Ok(())
+}
+
 impl Dispatch {
     fn from_env() -> Result<Self> {
         Self::read(env)
@@ -717,10 +739,7 @@ impl Dispatch {
             "Dispatch review requires one verdict or noop (and inline comments, for a requested head) on the selected positive PR number, analysis only, no event, notifications or partial apply"
         );
         if let Some(head) = &head {
-            ensure!(
-                SHA.is_match(head),
-                "Dispatched review head must be a full 40-hex commit SHA"
-            );
+            expected_head(DISPATCHED, head)?;
             // The pool's agent and model source, which the workflow looked up in the
             // caller's configuration: empty where it has no such pool. The
             // dispatcher names a pool, never a model or an endpoint.
@@ -770,10 +789,7 @@ impl Dispatch {
             // A push since the dispatch supersedes it: its verdict would be
             // for a head nobody asked about, and a later dispatch reviews
             // the new one.
-            ensure!(
-                head == requested,
-                "Dispatched review of {requested} refused: the pull request's head is now {head}"
-            );
+            still_at(DISPATCHED, requested, head)?;
         }
         // A fork (even a deleted one) adds no authority: its repository and
         // author-controlled ref are deliberately not used to select the code.

@@ -939,7 +939,7 @@ fn summary(skipped: &[Js]) -> String {
 }
 
 /// Appends TEXT to the file the environment variable VAR names, if any.
-fn append(var: &str, text: &str) -> Result<bool> {
+pub(super) fn append(var: &str, text: &str) -> Result<bool> {
     let Some(path) = std::env::var_os(var).filter(|path| !path.is_empty()) else {
         return Ok(false);
     };

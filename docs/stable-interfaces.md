@@ -76,7 +76,7 @@ every input's type, default and description, and every secret and output;
 
 | Group | Inputs |
 | --- | --- |
-| The run | `id`, `task`, `task-artifact`, `repo`, `base`, `kind`, `outputs`, `max-outputs`, `allow`, `config`, `context`, `push-item`, `proposals-artifact`, `bind-continuation` |
+| The run | `id`, `task`, `task-artifact`, `repo`, `base`, `kind`, `outputs`, `max-outputs`, `allow`, `config`, `context`, `push-item`, `push-head`, `proposals-artifact`, `bind-continuation` |
 | Reviews and events | `review`, `advisory`, `review-task`, `review-item`, `review-shared-task`, `review-head`, `event` |
 | The agent | `agent`, `model`, `agent-require-model`, `agent-config-repo`, `agent-config-ref`, `agent-config-path`, `agent-skills`, `agent-user`, `github-reads`, `runner-gate`, `packages`, `npm`, `setup`, `egress-write-policy`, `session`, `idle-minutes` |
 | Runners and the binary | `runner`, `agent-runner`, `build-binary` |
