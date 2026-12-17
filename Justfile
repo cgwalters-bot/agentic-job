@@ -62,6 +62,16 @@ fuzz-check:
 workflow-reference:
     AGENTIC_JOB_BLESS_WORKFLOW_REFERENCE=1 cargo test --locked -p agentic-job --test workflow_reference
 
+# Writes crates/agentic-job/src/run/models-dev/ again from the models.dev
+# commit its prices.json names: a partial Git fetch, never the live site.
+models-dev:
+    cargo run --quiet --locked -p agentic-job --bin models-dev
+
+# CI: fails while that directory differs from its commit's files, as on a
+# Renovate pull request that moved the commit. Networked; seconds once built.
+models-dev-check:
+    cargo run --quiet --locked -p agentic-job --bin models-dev -- --check
+
 refresh-feed:
     cargo run --quiet --locked -p agentic-job --bin refresh-feed -- update
 

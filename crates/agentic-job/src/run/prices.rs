@@ -1,39 +1,51 @@
 //! A run's cost at API list prices, from the token counts the inference
-//! proxy metered and the pinned price table (`prices.toml`).
+//! proxy metered and the vendored models.dev extract
+//! (`models-dev/prices.json`, written by `just models-dev`).
 //!
 //! The agent's own figure is not used where this one exists: opencode
 //! prices a model from its configuration's `cost`, which the run's
 //! provider at the proxy has none of, so it reports nothing for a run
 //! served by a subscription, and whatever an agent reports is its word.
+//!
+//! Prices are pinned to a models.dev commit and never fetched at run
+//! time: a run's cost is then the same figure however often it is read,
+//! and a change of price is a reviewed change. Only the base tier of each
+//! model: the proxy counts a run's tokens, not each request's prompt size,
+//! so long-prompt rates and cache-write premiums, which the proxy does not
+//! count, are left out, and a figure is a lower bound for runs that use
+//! them. A model not listed is unpriced, not free.
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-const TABLE: &str = include_str!("prices.toml");
+const EXTRACT: &str = include_str!("models-dev/prices.json");
 /// Prices are per this many tokens.
 const PER_TOKENS: f64 = 1_000_000.0;
 /// The length of a date suffix of a model's name (`-20251101`).
 const DATE_DIGITS: usize = 8;
 
-#[derive(Debug, Deserialize)]
+/// What `src/bin/models-dev.rs` writes; it writes nothing that
+/// [`Prices::parse`] refuses.
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Table {
-    date: String,
-    models: BTreeMap<String, Rates>,
+pub struct Extract {
+    pub source: String,
+    pub commit: String,
+    /// The commit's date, which summaries give as the prices' date.
+    pub date: String,
+    /// `PROVIDER/MODEL` to its rates.
+    pub models: BTreeMap<String, Rates>,
 }
 
 /// USD per million tokens.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rates {
     pub input: f64,
     pub cached_input: f64,
     pub output: f64,
-    #[serde(default)]
-    pub estimate: bool,
-    pub basis: Option<String>,
 }
 
 /// Token counts as the proxy's record has them: `input` without the
@@ -56,51 +68,51 @@ impl Rates {
 
 #[derive(Debug)]
 pub struct Prices {
-    /// When the providers published these prices.
+    /// The date of the models.dev commit the prices are from.
     pub date: String,
     rates: BTreeMap<String, Rates>,
 }
 
 impl Prices {
     pub fn builtin() -> Result<Self> {
-        Self::parse(TABLE)
+        Self::parse(EXTRACT)
     }
 
-    pub(super) fn parse(text: &str) -> Result<Self> {
-        let table: Table = toml::from_str(text).context("parsing the price table")?;
-        let mut rates = BTreeMap::new();
-        for (name, rate) in table.models {
-            ensure!(
-                !rate.estimate
-                    || rate.basis.as_deref().is_some_and(|basis| {
-                        !basis.trim().is_empty() && !basis.contains(['\n', '\r'])
-                    }),
-                "the price table's {name:?} estimate requires a nonempty one-line basis"
-            );
+    pub fn parse(text: &str) -> Result<Self> {
+        let extract: Extract =
+            serde_json::from_str(text).context("parsing the models.dev price extract")?;
+        let mut rates = BTreeMap::<String, Rates>::new();
+        for (name, rate) in extract.models {
             ensure!(
                 [rate.input, rate.cached_input, rate.output]
                     .iter()
                     .all(|n| n.is_finite() && *n >= 0.0),
-                "the price table's {name:?} has a price that is not a number of dollars"
+                "the price extract's {name:?} has a price that is not a number of dollars"
             );
-            ensure!(
-                rates.insert(key(&name), rate).is_none(),
-                "the price table names {name:?} twice"
-            );
+            // A dated name and its alias (`claude-haiku-4-5-20251001`
+            // and `claude-haiku-4-5`) are one model.
+            let key = key(&name);
+            if let Some(other) = rates.get(&key) {
+                ensure!(
+                    *other == rate,
+                    "the price extract prices {name:?} and another name for it differently"
+                );
+            }
+            rates.insert(key, rate);
         }
         Ok(Self {
-            date: table.date,
+            date: extract.date,
             rates,
         })
     }
 
-    /// The rates of MODEL, if the table has it.
+    /// The rates of MODEL, if the extract has it.
     pub fn rates(&self, model: &str) -> Option<&Rates> {
         self.rates.get(&key(model))
     }
 }
 
-/// A model's name as the table is looked up by: the part after the
+/// A model's name as the extract is looked up by: the part after the
 /// provider (`praxis/`), without Claude Code's context suffix (`[1m]`)
 /// or a date (Anthropic's `-20251101`, OpenAI's `-2025-08-07`), lower
 /// case, dots as dashes (GitHub's `claude-sonnet-4.5`). Never a prefix:
@@ -125,17 +137,33 @@ fn key(model: &str) -> String {
 mod tests {
     use super::*;
 
+    fn extract(models: &str) -> String {
+        format!(r#"{{"source": "s", "commit": "c", "date": "2026-10-29", "models": {{{models}}}}}"#)
+    }
+
+    /// Name matching, on made-up rates.
     #[test]
     fn lookup() {
-        let prices = Prices::builtin().unwrap();
-        assert_eq!(prices.date, "2026-11-17");
+        let rate = r#"{"input": 1.0, "cached_input": 0.1, "output": 2.0}"#;
+        let models = [
+            "openai/gpt-5.5",
+            "openai/gpt-5",
+            "openai/gpt-5-mini",
+            "anthropic/claude-sonnet-4-5",
+            "anthropic/claude-opus-4-6",
+        ]
+        .map(|m| format!("{m:?}: {rate}"))
+        .join(", ");
+        let prices = Prices::parse(&extract(&models)).unwrap();
+        assert_eq!(prices.date, "2026-10-29");
         let gpt = prices.rates("gpt-5.5");
+        assert!(gpt.is_some());
         for (model, want) in [
             ("gpt-5.5", gpt),
             ("praxis/gpt-5.5", gpt),
             ("GPT-5-5", gpt),
             ("gpt-5.5-mini", None),
-            ("gpt-5", prices.rates("gpt-5")),
+            ("gpt-5", prices.rates("openai/gpt-5")),
             ("claude-sonnet-4.5", prices.rates("claude-sonnet-4-5")),
             (
                 "anthropic/claude-sonnet-4-5-20250929",
@@ -151,44 +179,39 @@ mod tests {
         ] {
             assert_eq!(prices.rates(model), want, "{model}");
         }
-        assert!(gpt.is_some());
         assert_ne!(prices.rates("gpt-5"), None);
     }
 
-    /// The gpt-6.x models as runs report them: with the provider prefix
-    /// and the published dotted name, or dashed.
+    /// The models of the current pools, as runs report them, are in the
+    /// vendored extract; one it lacks is unpriced.
     #[test]
-    fn run_models() {
+    fn pool_models() {
         let prices = Prices::builtin().unwrap();
-        let rates = |input, cached_input, output| {
-            Some(Rates {
-                input,
-                cached_input,
-                output,
-                estimate: false,
-                basis: None,
-            })
-        };
-        for (model, want) in [
-            ("praxis/gpt-6.2-astra", rates(8.0, 0.40, 40.0)),
-            ("gpt-6-2-astra", rates(8.0, 0.40, 40.0)),
-            ("praxis/gpt-6.2-sol", rates(2.0, 0.10, 10.0)),
-            ("gpt-6-2-sol", rates(2.0, 0.10, 10.0)),
-            ("praxis/gpt-6.1-sol", rates(2.0, 0.10, 10.0)),
-            ("gpt-6-1-sol", rates(2.0, 0.10, 10.0)),
-            ("praxis/gpt-6-astra", rates(10.0, 1.0, 50.0)),
-            ("praxis/gpt-6-luna", rates(0.10, 0.01, 0.50)),
-            ("gpt-6.1-sol-mini", None),
-            ("gpt-6", None),
+        for model in [
+            "claude-opus-5-5",
+            "claude-fable-5-1",
+            "praxis/gpt-6.2-astra",
+            "gpt-6-2-astra",
+            "praxis/gpt-6.2-sol",
+            "praxis/gpt-6.1-sol",
+            "praxis/gpt-6-astra",
+            "praxis/gpt-6-luna",
         ] {
-            assert_eq!(prices.rates(model), want.as_ref(), "{model}");
+            let rates = prices.rates(model);
+            assert!(rates.is_some_and(|r| r.input > 0.0), "{model}: {rates:?}");
+        }
+        for model in ["gpt-6.1-sol-mini", "gpt-6", "devstral-2"] {
+            assert_eq!(prices.rates(model), None, "{model}");
         }
     }
 
     #[test]
     fn cost() {
-        let prices = Prices::builtin().unwrap();
-        let rates = prices.rates("gpt-5.5").unwrap();
+        let rates = Rates {
+            input: 5.0,
+            cached_input: 0.5,
+            output: 30.0,
+        };
         let tokens = Tokens {
             input: 1_000_000,
             cached: 2_000_000,
@@ -199,51 +222,28 @@ mod tests {
     }
 
     #[test]
-    fn estimates_require_basis() {
-        for (fields, accepted) in [
-            ("", true),
-            (", estimate = false", true),
-            (", estimate = true", false),
-            (", estimate = true, basis = ''", false),
-            (", estimate = true, basis = '   '", false),
-            (", estimate = true, basis = \"line\\nline\"", false),
-            (", estimate = true, basis = \"line\\rline\"", false),
+    fn refused_extracts() {
+        for (models, want) in [
             (
-                ", estimate = true, basis = 'nearest published tier: gpt-6.1-sol'",
-                true,
-            ),
-        ] {
-            let text = format!(
-                "date = 'x'\n[models]\na = {{ input = 2.0, cached-input = 0.1, output = 10.0{fields} }}"
-            );
-            let parsed = Prices::parse(&text);
-            assert_eq!(parsed.is_ok(), accepted, "{fields}: {parsed:?}");
-            if let Ok(prices) = parsed {
-                let rate = prices.rates("a").unwrap();
-                assert_eq!(rate.estimate, fields.contains("true"));
-            }
-        }
-    }
-
-    #[test]
-    fn refused_tables() {
-        for (text, want) in [
-            (
-                "date = \"x\"\n[models]\n\"a.1\" = { input = 1.0, cached-input = 0.1, output = 2.0 }\n\
-                 \"a-1\" = { input = 1.0, cached-input = 0.1, output = 2.0 }\n",
-                "names \"a.1\" twice",
+                r#""a/m-1": {"input": 1.0, "cached_input": 0.1, "output": 2.0},
+                   "b/m.1": {"input": 1.0, "cached_input": 0.1, "output": 3.0}"#,
+                "prices \"b/m.1\" and another name",
             ),
             (
-                "date = \"x\"\n[models]\na = { input = -1.0, cached-input = 0.1, output = 2.0 }\n",
+                r#""a": {"input": -1.0, "cached_input": 0.1, "output": 2.0}"#,
                 "not a number of dollars",
             ),
             (
-                "date = \"x\"\n[models]\na = { input = 1.0, output = 2.0 }\n",
-                "parsing the price table",
+                r#""a": {"input": 1.0, "output": 2.0}"#,
+                "parsing the models.dev price extract",
             ),
         ] {
-            let err = format!("{:#}", Prices::parse(text).unwrap_err());
+            let err = format!("{:#}", Prices::parse(&extract(models)).unwrap_err());
             assert!(err.contains(want), "{err}");
         }
+        // The same rates under two names are one model.
+        let same = r#""a/m-1": {"input": 1.0, "cached_input": 0.1, "output": 2.0},
+                      "a/m-1-20250101": {"input": 1.0, "cached_input": 0.1, "output": 2.0}"#;
+        assert!(Prices::parse(&extract(same)).is_ok());
     }
 }

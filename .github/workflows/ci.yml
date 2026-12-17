@@ -48,6 +48,8 @@ jobs:
       e2e: ${{ (github.event_name == 'pull_request' || steps.queued.outputs.passed == 'true') && 'false' || steps.paths.outputs.e2e }}
       fork-e2e: ${{ github.event_name == 'pull_request' && steps.queue.outputs.enabled != 'true' && steps.paths.outputs.e2e != 'false' }}
       review: ${{ steps.review.outputs.installed }}
+      # Whether the vendored model prices, their pin or their generator changed.
+      models-dev: ${{ steps.paths.outputs.models-dev }}
     steps:
       - id: merge-base
         if: ${{ github.event_name == 'merge_group' }}
@@ -106,16 +108,19 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.event.after }}
         shell: bash
         run: |
-          e2e=true
+          e2e=true models_dev=true
           range="$BASE..$HEAD"
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then range="$BASE...$HEAD"; fi
           if [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$HEAD" =~ ^[0-9a-f]{40}$ ]] && git diff --no-ext-diff --no-renames --name-only -z "$range" -- > "$RUNNER_TEMP/changed-paths"; then
+            models_dev=false
+            if [ -s "$RUNNER_TEMP/changed-paths" ]; then e2e=false; fi
             while IFS= read -r -d '' name; do
-              if [[ "$name" != README.md && ! "$name" =~ ^docs/([^/$'\r\n']+/)*[^/$'\r\n']+\.md$ ]]; then e2e=true; break; fi
-              e2e=false
+              if [[ "$name" != README.md && ! "$name" =~ ^docs/([^/$'\r\n']+/)*[^/$'\r\n']+\.md$ ]]; then e2e=true; fi
+              if [[ "$name" =~ ^crates/agentic-job/src/(run/models-dev/|run/prices\.rs$|bin/models-dev\.rs$) ]]; then models_dev=true; fi
             done < "$RUNNER_TEMP/changed-paths"
           fi
           echo "e2e=$e2e" >> "$GITHUB_OUTPUT"
+          echo "models-dev=$models_dev" >> "$GITHUB_OUTPUT"
       # Bootstrap only: the first PR adding the review caller has no
       # base-branch task/bounds yet. Read the base commit's files; never
       # substitute its head's to make that run pass. A merge group or push
@@ -299,6 +304,12 @@ jobs:
           probe run config_write_access_check_refuses_eperm 'executed configuration write-access fault assertions'
       # fmt, clippy and tests, as `just check` runs them locally.
       - run: just check
+      # The vendored prices are what their models.dev commit holds. Renovate
+      # moves only the commit, and cannot run this, so its pull request
+      # fails here until `just models-dev` is run and pushed. Networked, so
+      # only when they or their generator changed. Read-only token.
+      - if: ${{ needs.changes.outputs.models-dev != 'false' }}
+        run: just models-dev-check
       # The same digest-checked analyzers as workflow-ingress.yml, so a PR
       # that changes the checker is tested before merge. Read-only token.
       - name: Install verified static analyzers

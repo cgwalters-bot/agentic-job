@@ -1,6 +1,17 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "GitHub-hosted Ubuntu runner labels in runs-on, and nothing else: Dependabot keeps the action pins and images",
+  "description": "GitHub-hosted Ubuntu runner labels in runs-on and the models.dev commit of the vendored model prices, and nothing else: Dependabot keeps the action pins and images",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^crates/agentic-job/src/run/models-dev/prices\\.json$/"],
+      "matchStrings": ["\"commit\": \"(?<currentDigest>[0-9a-f]{40})\""],
+      "currentValueTemplate": "dev",
+      "depNameTemplate": "models.dev",
+      "packageNameTemplate": "https://github.com/anomalyco/models.dev",
+      "datasourceTemplate": "git-refs"
+    }
+  ],
   "packageRules": [
     {
       "description": "Everything else stays with Dependabot, so no second pull request for an action pin or image",
@@ -13,6 +24,15 @@
       "matchPackageNames": ["ubuntu"],
       "enabled": true,
       "groupName": "Ubuntu runner labels",
+      "automerge": false
+    },
+    {
+      "description": "Model prices: a new models.dev commit at most weekly. Renovate moves only the commit; CI fails until `just models-dev` writes the extract it names (docs/workflow.md#run-cost)",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["https://github.com/anomalyco/models.dev"],
+      "enabled": true,
+      "schedule": ["* 0-5 * * 1"],
+      "updateNotScheduled": false,
       "automerge": false
     }
   ],

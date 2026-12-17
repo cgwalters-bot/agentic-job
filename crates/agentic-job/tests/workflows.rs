@@ -8918,8 +8918,10 @@ fn review_bootstrap_reads_trusted_base_files() {
 
 /// The changes job's path classifier, on real Git paths: only README.md
 /// and Markdown under docs/ skip the end-to-end jobs, and a name it cannot
-/// read, a base it cannot use or a rename runs them. It runs nothing of
-/// the pull request's.
+/// read, a base it cannot use or a rename runs them. The networked check
+/// of the vendored model prices runs only when they, their pin or their
+/// generator changed, or the base is unusable. It runs nothing of the
+/// pull request's.
 #[test]
 fn the_path_classifier_reads_real_git_paths_without_running_them() {
     let dir = tempfile::tempdir().unwrap();
@@ -8948,13 +8950,21 @@ fn the_path_classifier_reads_real_git_paths_without_running_them() {
         assert!(result.status.success(), "{result:?}");
         std::fs::read_to_string(&output).unwrap().trim().to_owned()
     };
-    for (name, e2e) in [
-        ("README.md", false),
-        ("docs/page.md", false),
-        ("docs/nested/page.md", false),
-        ("workflow/ci-paths.cjs", true),
-        ("docs/line\nbreak.md", true),
-        ("docs/file.sh", true),
+    for (name, e2e, models_dev) in [
+        ("README.md", false, false),
+        ("docs/page.md", false, false),
+        ("docs/nested/page.md", false, false),
+        ("workflow/ci-paths.cjs", true, false),
+        ("docs/line\nbreak.md", true, false),
+        ("docs/file.sh", true, false),
+        (
+            "crates/agentic-job/src/run/models-dev/prices.json",
+            true,
+            true,
+        ),
+        ("crates/agentic-job/src/run/prices.rs", true, true),
+        ("crates/agentic-job/src/bin/models-dev.rs", true, true),
+        ("crates/agentic-job/src/run/summary.rs", true, false),
     ] {
         git(&repo, &["reset", "-q", "--hard", &base]);
         let file = repo.join(name);
@@ -8966,21 +8976,31 @@ fn the_path_classifier_reads_real_git_paths_without_running_them() {
         for event in ["pull_request", "push", "merge_group"] {
             assert_eq!(
                 classify(&head, event, &base),
-                format!("e2e={e2e}"),
+                format!("e2e={e2e}\nmodels-dev={models_dev}"),
                 "{name:?} {event}"
             );
         }
     }
-    assert_eq!(classify(&base, "pull_request", &base), "e2e=true");
+    assert_eq!(
+        classify(&base, "pull_request", &base),
+        "e2e=true\nmodels-dev=false"
+    );
     for before in ["0".repeat(40), "--output=bad".to_owned()] {
-        assert_eq!(classify(&base, "push", &before), "e2e=true", "{before}");
+        assert_eq!(
+            classify(&base, "push", &before),
+            "e2e=true\nmodels-dev=true",
+            "{before}"
+        );
     }
     git(&repo, &["reset", "-q", "--hard", &base]);
     std::fs::create_dir(repo.join("docs")).unwrap();
     git(&repo, &["mv", "code.rs", "docs/code.md"]);
     git(&repo, &["commit", "-qm", "rename"]);
     let head = git(&repo, &["rev-parse", "HEAD"]);
-    assert_eq!(classify(&head, "pull_request", &base), "e2e=true");
+    assert_eq!(
+        classify(&head, "pull_request", &base),
+        "e2e=true\nmodels-dev=false"
+    );
 }
 
 /// The shared workflow check runs only on a plain OWNER/REPO@COMMIT, with
