@@ -53,7 +53,7 @@ pub mod launch;
 pub mod log;
 pub mod mcp;
 pub mod postmortem;
-mod prices;
+pub mod prices;
 pub mod probe;
 pub(crate) mod public_addresses;
 pub mod register;

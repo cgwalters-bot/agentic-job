@@ -878,7 +878,8 @@ No caller-specific repository, account or network is required by agentic-job.
 Runner labels are kept current by Renovate, through
 [`.github/renovate.json`](../.github/renovate.json):
 it proposes moving a literal GitHub-hosted Ubuntu label in `runs-on` to the
-newest one and nothing else; Dependabot keeps the action pins, and nothing
+newest one, and the models.dev commit of the [price extract](#run-cost),
+and nothing else; Dependabot keeps the action pins, and nothing
 updates the digest-pinned forgejo image. It does nothing until an
 organization owner installs the Renovate app for this repository, and review
 does not admit `renovate[bot]`, so a person reviews its pull requests.
@@ -2345,18 +2346,20 @@ for download and audit commands.
 
 Cost is in dollars at API list prices, whether the pool is
 metered or a subscription: the inference proxy's token counts by the
-model upstream named, each at its rates in a pinned, dated table
-(`crates/agentic-job/src/run/prices.toml`), never fetched at run time.
-An entry may mark unpublished rates with `estimate = true` and a required,
-nonempty one-line `basis`, alongside `input`, `cached-input` and `output`.
-This is off by default. Such rates count toward `cost.usd`, but set
-`cost.estimated` to true; `cost.estimated_models` maps the contributing
-estimated model names to their bases. `summary.md` marks the figure `est.`
-and names these models. Published-only runs have `cost.estimated: false`
-and an empty `cost.estimated_models`; no rates are inferred for absent models.
-A model the table lacks or a response without usage makes it "at least"
-that figure. With no model priced it is Claude Code's own
-list-price figure, marked agent-reported and unverified, or unknown;
+model upstream named, each at its base-tier rates in a vendored extract of
+[models.dev](https://models.dev)'s Anthropic and OpenAI providers
+(`crates/agentic-job/src/run/models-dev/`, with its MIT notice), never
+fetched at run time. `cost.prices` is the date of the models.dev commit
+the extract names. `just models-dev` writes the extract again from that
+commit's files in models.dev's Git repository, not from the live site.
+Renovate proposes a newer commit at most weekly; CI's `rust` job runs
+`just models-dev-check` when a change touches the extract or its generator,
+and fails on that pull request until someone runs
+`just models-dev` and pushes the result, so each price change is a
+reviewed diff. A model the extract lacks is unpriced, not free: it, or a
+response without usage, makes the cost "at least" that figure. With no
+model priced it is Claude Code's own list-price figure, marked
+agent-reported and unverified, or unknown;
 opencode's own figure is not used, since it has no prices for the
 proxy's provider. The budget still caps the agent's own figure, in AIC.
 Unknown cost is not zero. `summary.md`,
