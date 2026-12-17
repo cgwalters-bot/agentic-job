@@ -80,6 +80,83 @@ fn ambient_git_overrides_cannot_mutate_the_checkout_or_add_trailers() {
     assert!(!repo.join(".git/rebase-apply").exists());
 }
 
+/// A review's verdict comment with a field the check job's `review
+/// verdict` refuses fails `handback check`, which names the field and not
+/// its value, and its guide lists only the fields the verdict may have.
+#[test]
+fn a_review_is_held_to_the_verdict_rule_in_the_session() {
+    use agentic_job::handback::{RUN_FILE, run_file};
+    use agentic_job::run::clone::Checkout;
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("repo");
+    std::fs::create_dir_all(home.path().join("out")).unwrap();
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.org"]);
+    git(&repo, &["commit", "--allow-empty", "-qm", "Base"]);
+    let policy = serde_json::from_value(serde_json::json!({
+        "repo": "example-org/example", "clone_url": "", "base": "main",
+        "kind": "analysis", "max_outputs": 1,
+        "safe_outputs": {"add_comment": {"max": 1}, "noop": {"max": 1}},
+        "private": false, "allowed_domains": []
+    }))
+    .unwrap();
+    let checkout = Checkout {
+        dir: repo.clone(),
+        base_commit: git(&repo, &["rev-parse", "HEAD"]).trim().to_owned(),
+        secondary: None,
+    };
+    let mut file: serde_json::Value =
+        serde_json::from_str(&run_file(&policy, &checkout, "1", &Default::default()).unwrap())
+            .unwrap();
+    file["review"] = serde_json::json!({"target": 147});
+    let path = home.path().join(RUN_FILE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, file.to_string()).unwrap();
+    std::fs::write(
+        home.path().join("out/outcome.json"),
+        "{\"summary\":\"Reviewed.\"}\n",
+    )
+    .unwrap();
+    let handback = |command: &str| {
+        Command::new(env!("CARGO_BIN_EXE_agentic-job"))
+            .current_dir(&repo)
+            .env("HOME", home.path())
+            .args(["handback", command])
+            .output()
+            .unwrap()
+    };
+    let outputs = home.path().join("out/safe-outputs.jsonl");
+    let verdict =
+        serde_json::json!({"type": "add_comment", "body": "VERDICT: CHANGES\nOne blocker."});
+    let mut extra = verdict.clone();
+    extra["temporary_id"] = "aw_verdict1".into();
+
+    std::fs::write(&outputs, format!("{extra}\n")).unwrap();
+    let output = handback("check");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("remove \"temporary_id\""), "{stdout}");
+    assert!(!stdout.contains("aw_verdict1"), "{stdout}");
+
+    std::fs::write(&outputs, format!("{verdict}\n")).unwrap();
+    let output = handback("check");
+    assert!(output.status.success(), "{output:?}");
+
+    let guide = String::from_utf8(handback("guide").stdout).unwrap();
+    let line = guide
+        .lines()
+        .find(|line| line.starts_with("  - `add_comment`:"))
+        .unwrap();
+    assert!(
+        line.contains("`body`") && line.contains("`item_number`"),
+        "{line}"
+    );
+    assert!(!line.contains("`temporary_id`"), "{line}");
+}
+
 /// A token of GitHub's shape, put together here so that this file holds
 /// none itself: the way the brief tells an agent to write one.
 fn fake_token() -> String {

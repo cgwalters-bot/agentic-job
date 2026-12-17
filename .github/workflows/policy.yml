@@ -1154,6 +1154,10 @@ jobs:
           # Checked above: a number, and a repository within the bounds.
           ISSUE: ${{ steps.request.outputs.issue }}
           ITEM_REPO: ${{ inputs.item-repo || inputs.output-repo || github.repository }}
+          # The pull request a review's verdict is on, for `handback check`
+          # to hold it to as check.yml's `review verdict` does; none for a
+          # draft classifier's review, whose budget only check has.
+          REVIEW_TARGET: ${{ inputs.review && !inputs.advisory && !inputs.review-draft-classifier && steps.request.outputs.comment-target || '' }}
           SOURCE_SHA: ${{ job.workflow_sha }}
         run: |
           if [ -n "$PROFILE" ]; then
@@ -1175,7 +1179,7 @@ jobs:
             watch_item="$ITEM_REPO#$ISSUE"
           fi
           jq -n --arg id "$ID" --arg repo "$REPO" --arg agent "$AGENT" --arg fake_profile "$PROFILE" \
-            --arg agent_config_repo "$CONFIG_REPO" --arg review_head "$REVIEW_HEAD" --arg artifact_prefix "$ARTIFACT_PREFIX" \
+            --arg agent_config_repo "$CONFIG_REPO" --arg review_head "$REVIEW_HEAD" --arg review_target "$REVIEW_TARGET" --arg artifact_prefix "$ARTIFACT_PREFIX" \
             --arg apply_partial "$APPLY_PARTIAL" --arg watch_item "$watch_item" --arg source_sha "$SOURCE_SHA" '$ARGS.named' | tee "$JOB_DIR/run.json"
       # With the event's decision and the task, when there was one; a
       # refused event leaves its decision and nothing else.

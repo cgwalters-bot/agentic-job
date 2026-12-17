@@ -153,6 +153,11 @@ pub struct Args {
     /// wrote, put in the agent's home as review-history.json
     #[arg(long, value_name = "FILE", requires = "review_head")]
     pub review_history: Option<PathBuf>,
+    /// For a review, the pull request its verdict comment is on, against
+    /// which `handback check` holds the agent's requests as the check job
+    /// does; none for a draft classifier's review
+    #[arg(long, value_name = "NUMBER", requires = "review_head", value_parser = clap::value_parser!(u64).range(1..))]
+    pub review_target: Option<u64>,
     /// Item to watch with `[session] watch-item`: GitHub's
     /// `OWNER/NAME#NUMBER` (new comments and body edits), or a public
     /// GitLab issue's `https://` address (new public comments only)
@@ -222,6 +227,7 @@ struct Plan {
     review_head: Option<String>,
     /// `--review-history`'s JSON.
     review_history: Option<String>,
+    review_target: Option<u64>,
     task: String,
     sandbox: Sandbox,
     /// This binary, which the agent's launcher runs.
@@ -938,6 +944,7 @@ impl Plan {
             policy,
             review_head: args.review_head.clone(),
             review_history,
+            review_target: args.review_target,
             task,
             sandbox,
             exe: clone::utf8(&exe)?.to_owned(),
@@ -1180,6 +1187,13 @@ impl Plan {
                 &self.commit,
                 &public_base,
                 self.isolation_source,
+                // An advisory comment is no verdict.
+                self.review_head
+                    .as_ref()
+                    .filter(|_| self.policy.advisory.is_none())
+                    .map(|_| crate::handback::Review {
+                        target: self.review_target,
+                    }),
             )?),
         });
         let child = self.child.as_deref().and_then(|model| {

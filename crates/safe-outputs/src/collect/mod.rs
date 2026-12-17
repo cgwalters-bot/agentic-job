@@ -1546,6 +1546,11 @@ impl OutputType {
 /// `` `body` (string, required, …), `item_number` (number or string) ``.
 /// None for a type it does not validate.
 pub fn field_guide(name: &str, forge: Forge) -> Option<String> {
+    field_guide_of(name, forge, &|_| true)
+}
+
+/// [`field_guide`]'s fields that KEEP names, where a caller accepts fewer.
+pub fn field_guide_of(name: &str, forge: Forge, keep: &dyn Fn(&str) -> bool) -> Option<String> {
     if name == crate::document::TYPE && forge == Forge::Github {
         return Some("document: title (string), files (object of Markdown filenames to text), summary (three strings), gist_id (optional allowlisted ID)".into());
     }
@@ -1554,7 +1559,7 @@ pub fn field_guide(name: &str, forge: Forge) -> Option<String> {
         .fields
         .iter()
         .chain(forge_fields(forge, name))
-        .filter(|field| !forge.refuses_field(field.name))
+        .filter(|field| !forge.refuses_field(field.name) && keep(field.name))
         .map(|field| format!("`{}` ({})", field.name, field.rule.describe()))
         .collect();
     Some(fields.join(", "))

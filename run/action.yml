@@ -255,6 +255,7 @@ runs:
       env:
         JOB_DIR: ${{ inputs.job-dir }}
         REVIEW_HEAD: ${{ steps.settings.outputs.review_head }}
+        REVIEW_TARGET: ${{ steps.settings.outputs.review_target }}
         # The run's item, which `run` polls with GH_TOKEN for the agent
         # only where the installed configuration says (`[session] watch-item`).
         WATCH_ITEM: ${{ steps.settings.outputs.watch_item }}
@@ -285,6 +286,7 @@ runs:
         [ -z "$WATCH_ITEM" ] || set -- "$@" --watch-item "$WATCH_ITEM"
         # What agent.yml's `review-history` wrote, for a review.
         [ -z "$REVIEW_HEAD" ] || [ ! -e "$JOB_DIR/review-history.json" ] || set -- "$@" --review-history "$JOB_DIR/review-history.json"
+        [ -z "$REVIEW_HEAD" ] || [ -z "$REVIEW_TARGET" ] || set -- "$@" --review-target "$REVIEW_TARGET"
         # The policy job's binary, which prepare downloaded: the secure-host
         # image installs its own in /usr/local/bin over the one prepare put
         # there, and that is the pinned release's, not this commit's.

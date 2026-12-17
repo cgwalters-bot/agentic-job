@@ -124,7 +124,8 @@ impl Command {
                         home,
                         &run.checkout,
                         run.secondary.as_ref().map(|tree| tree.checkout.as_path()),
-                        &run.base
+                        &run.base,
+                        run.review.is_some()
                     )
                 );
                 if let Some(bases) =
@@ -166,6 +167,19 @@ struct RunFile {
     /// The clone of the policy's secondary pull request's repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secondary: Option<Tree>,
+    /// Present for a review run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<Review>,
+}
+
+/// What `handback` knows of a review run.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Review {
+    /// The pull request its verdict comment is on; none for a draft
+    /// classifier's review, whose verdict only the check job can check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<u64>,
 }
 
 /// A clone, and the commit its change is against.
@@ -225,7 +239,7 @@ pub(crate) fn run_file_with_public(
     commit: &config::Commit,
     public: &crate::run::public_addresses::PublicAddresses,
 ) -> Result<String> {
-    run_file_with_isolation(policy, checkout, run_id, commit, public, None)
+    run_file_with_isolation(policy, checkout, run_id, commit, public, None, None)
 }
 
 pub(crate) fn run_file_with_isolation(
@@ -235,6 +249,7 @@ pub(crate) fn run_file_with_isolation(
     commit: &config::Commit,
     public: &crate::run::public_addresses::PublicAddresses,
     isolation_source: Option<crate::run::isolation::Source>,
+    review: Option<Review>,
 ) -> Result<String> {
     let mut policy = Policy {
         clone_url: String::new(),
@@ -258,6 +273,9 @@ pub(crate) fn run_file_with_isolation(
     }
     if let Some(tree) = &checkout.secondary {
         file["secondary"] = json!({"checkout": tree.dir, "base": tree.base_commit});
+    }
+    if let Some(review) = review {
+        file["review"] = json!(review);
     }
     let text = serde_json::to_string(&file)?;
     Ok(text + "\n")
@@ -513,6 +531,14 @@ fn validate(home: &Path, run: &RunFile) -> Result<Report> {
             report
                 .problems
                 .extend(over_handler_limits(&collected.items));
+            // What the collector refused is reported below in its words.
+            if let Some(target) = run.review.as_ref().and_then(|review| review.target)
+                && collected.errors.is_empty()
+            {
+                report
+                    .problems
+                    .extend(review_refusal(&collected.items, target));
+            }
             let verdict = check::check_run_outputs_with_public(
                 &outputs,
                 &path,
@@ -649,6 +675,34 @@ fn redacted_links(requests: &Path, policy: &Policy) -> Vec<String> {
             })
         })
         .collect()
+}
+
+/// What `review verdict` refuses in the check job of a review's requests
+/// ITEMS, the collector's, on pull request TARGET: the same function. Its
+/// `add_labels` rule and a draft classifier's budget need values only the
+/// check job has, the caller's label bound and the classifier's pull
+/// request, so `add_labels` is left to it, and `run` is given no target
+/// for a draft classifier's review.
+fn review_refusal(items: &[serde_json::Map<String, Value>], target: u64) -> Option<Problem> {
+    let items: Vec<_> = items
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) != Some("add_labels"))
+        .collect();
+    let refused = crate::review::verdict::check_scoped(
+        &json!({ "items": items }),
+        &target.to_string(),
+        None,
+        "",
+        &Value::Null,
+    )
+    .err()?;
+    Some(Problem {
+        at: AGENT_OUTPUTS.to_owned(),
+        what: refused.to_string(),
+        fix: "write one verdict comment, with only the fields `agentic-job handback guide` \
+              lists, or a noop"
+            .to_owned(),
+    })
 }
 
 /// A problem for each request ITEMS, the collector's, holds that gh-aw's
@@ -1297,6 +1351,7 @@ mod tests {
             checkout,
             base,
             run_id: "7".into(),
+            review: None,
             commit: config::Commit::default(),
             secondary: None,
         };

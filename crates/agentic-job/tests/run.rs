@@ -918,10 +918,15 @@ fn an_analysis_review_starts_at_the_admitted_head_without_a_patch() {
             .args(["--review-head", &head])
             .arg("--review-history")
             .arg(job.path("history.json"))
+            .args(["--review-target", "147"])
             .output()
             .unwrap(),
     );
     assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
+    // What `handback check` holds the verdict to, in the agent's run file.
+    let run_file: Value =
+        serde_json::from_str(&job.text("home/.config/agentic-job/handback.json")).unwrap();
+    assert_eq!(run_file["review"], json!({"target": 147}), "{run_file}");
     let outputs: Vec<Value> = job
         .text("out/safe-outputs/outputs.jsonl")
         .lines()

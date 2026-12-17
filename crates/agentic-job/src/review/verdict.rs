@@ -38,7 +38,8 @@ const INLINE_FIELDS: [&str; 7] = [
     "body",
     "pull_request_number",
 ];
-const COMMENT_FIELDS: [&str; 3] = ["type", "body", "item_number"];
+/// The verdict comment's fields, which `handback guide` lists for a review.
+pub(crate) const COMMENT_FIELDS: [&str; 3] = ["type", "body", "item_number"];
 // One word, then the end of the line, a space or a stop.
 static VERDICT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^VERDICT: (APPROVE|CHANGES|REJECT)(?:$|[\s.,;:])").expect("valid pattern")
@@ -208,7 +209,7 @@ pub fn check_outputs(output: &Value, number: &str, classifier: bool) -> Result<O
 }
 
 /// The caller's existing add_labels bound, never agent-supplied configuration.
-pub(super) fn check_scoped(
+pub(crate) fn check_scoped(
     output: &Value,
     number: &str,
     classifier_budget: Option<usize>,
@@ -278,23 +279,35 @@ pub(super) fn check_scoped(
     // gh-aw recognizes aliases and editing/reply routes. The handler's
     // trusted configuration fixes the target. A redundant item_number
     // cannot redirect the comment; aliases and editing/reply routes
-    // remain forbidden.
-    let body = item["body"].as_str();
-    let valid = item["type"] == "add_comment"
-        && body.is_some()
-        && item.as_object().is_some_and(|fields| {
-            fields
-                .keys()
-                .all(|key| COMMENT_FIELDS.contains(&key.as_str()))
-                && fields
-                    .get("item_number")
-                    .is_none_or(|n| positive(n) == Some(number))
-        });
+    // remain forbidden. A refusal names the type or the fields, never a
+    // value: those are the agent's text. Names are quoted as JSON is, so
+    // that none can break the line it is reported on.
+    let Some(fields) = item.as_object().filter(|_| item["type"] == "add_comment") else {
+        bail!(
+            "Review output must be an add_comment or a noop, not {}",
+            item["type"]
+        );
+    };
+    let extra: Vec<String> = fields
+        .keys()
+        .filter(|key| !COMMENT_FIELDS.contains(&key.as_str()))
+        .map(|key| Value::String(key.clone()).to_string())
+        .collect();
     ensure!(
-        valid,
-        "Review output must be a comment on the triggering pull request"
+        extra.is_empty(),
+        "Review comment may have only the fields {}; remove {}",
+        COMMENT_FIELDS.join(", "),
+        extra.join(", ")
     );
-    let body = body.unwrap_or_default();
+    ensure!(
+        fields
+            .get("item_number")
+            .is_none_or(|n| positive(n) == Some(number)),
+        "Review comment's item_number must be the triggering pull request, or be left out"
+    );
+    let Some(body) = fields.get("body").and_then(Value::as_str) else {
+        bail!("Review comment must have a body");
+    };
     let Some(verdict) = of_body(body) else {
         bail!("Review comment must start with VERDICT: APPROVE or VERDICT: CHANGES");
     };
@@ -434,10 +447,16 @@ mod tests {
             "target",
             "temporary_id",
         ] {
-            let item = json!({"type": "add_comment", "body": "VERDICT: APPROVE", key: "147"});
-            assert!(check(item).is_err(), "{key}");
+            let item = json!({"type": "add_comment", "body": "VERDICT: APPROVE", key: "o/x"});
+            let err = check(item).unwrap_err().to_string();
+            assert!(err.contains(&format!("remove \"{key}\"")), "{err}");
+            assert!(!err.contains("o/x"), "{err}");
         }
-        assert!(check(json!({"type": "create_pull_request"})).is_err());
+        let err = check(json!({"type": "create_pull_request"})).unwrap_err();
+        assert!(
+            err.to_string().contains("not \"create_pull_request\""),
+            "{err}"
+        );
         for items in [
             json!([]),
             json!([{"type": "noop"}, {"type": "noop"}]),

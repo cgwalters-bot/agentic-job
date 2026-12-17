@@ -13,7 +13,9 @@ use crate::check::{MAX_OUTPUTS_BYTES, OUTPUTS_FILE};
 use crate::exit::Exit;
 use crate::files::{self, ReadError};
 use crate::policy::{Load, Policy};
-pub use safe_outputs::collect::{Collected, collect, field_guide, markdown, sanitize};
+pub use safe_outputs::collect::{
+    Collected, collect, field_guide, field_guide_of, markdown, sanitize,
+};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {

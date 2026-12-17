@@ -382,13 +382,16 @@ fn advisory_requests(text: &mut String, policy: &Policy, requests: &Path) {
 /// The whole of what a run of POLICY whose agent has the home HOME and
 /// works in CHECKOUT, from the commit BASE, and in SECONDARY, the clone of
 /// its secondary pull request's repository, is told of its hand-back,
-/// which `handback guide` prints. It ends with an empty line.
+/// which `handback guide` prints. It ends with an empty line. For a
+/// REVIEW, `add_comment` is its verdict and has only the fields the
+/// verdict's check accepts.
 pub fn guide(
     policy: &Policy,
     home: &Path,
     checkout: &Path,
     secondary: Option<&Path>,
     base: &str,
+    review: bool,
 ) -> String {
     let outputs = &policy.safe_outputs;
     let carrier = outputs
@@ -493,8 +496,14 @@ pub fn guide(
              requests refused; a field not listed is dropped.\n",
         );
         for name in allowed {
-            let fields = collect::field_guide(name, policy.forge)
-                .unwrap_or_else(|| "as gh-aw's safe outputs define them".to_owned());
+            let fields = if review && name == "add_comment" {
+                collect::field_guide_of(name, policy.forge, &|field| {
+                    crate::review::verdict::COMMENT_FIELDS.contains(&field)
+                })
+            } else {
+                collect::field_guide(name, policy.forge)
+            };
+            let fields = fields.unwrap_or_else(|| "as gh-aw's safe outputs define them".to_owned());
             let _ = writeln!(text, "  - `{name}`: {fields}");
         }
     }
@@ -673,6 +682,7 @@ mod tests {
             Path::new("/home/agent/work/r"),
             None,
             "0123abcd",
+            false,
         )
     }
 
@@ -1122,6 +1132,7 @@ mod brief_tests {
             Path::new("/home/agent/work/r"),
             None,
             "0",
+            false,
         );
         assert!(
             text.len() <= MAX_BRIEF_BYTES && text.len() * 10 <= full.len() * 6,
@@ -1184,7 +1195,7 @@ mod brief_tests {
         );
         let text = |policy: &Policy| {
             let (home, own) = (Path::new("/home/agent"), Path::new("/home/agent/work/r"));
-            guide(policy, home, own, None, "0")
+            guide(policy, home, own, None, "0", false)
         };
         let full = text(&policy);
         for want in [
@@ -1236,7 +1247,7 @@ mod brief_tests {
         let (home, own) = (Path::new("/home/agent"), Path::new("/home/agent/work/r"));
         let tree = Path::new("/home/agent/work/secondary/o/tool");
         let short = hand_back(&policy, home, own, Some(tree));
-        let full = guide(&policy, home, own, Some(tree), "0");
+        let full = guide(&policy, home, own, Some(tree), "0", false);
         for (text, wants) in [
             (
                 &short,
@@ -1275,7 +1286,7 @@ mod brief_tests {
         // Without its clone, or in an analysis run, there is none to tell of.
         for text in [
             hand_back(&policy, home, own, None),
-            guide(&policy, home, own, None, "0"),
+            guide(&policy, home, own, None, "0", false),
             hand_back(
                 &Policy {
                     kind: Kind::Analysis,
@@ -1301,6 +1312,7 @@ mod brief_tests {
             Path::new("/home/agent/work/r"),
             None,
             "0",
+            false,
         );
         println!("brief {} guide {}", brief(&policy).len(), full.len());
     }

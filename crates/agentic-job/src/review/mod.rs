@@ -27,7 +27,7 @@ mod classifier;
 pub mod history;
 mod submit;
 mod task;
-mod verdict;
+pub(crate) mod verdict;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
