@@ -64,12 +64,29 @@ to `run --runner-home` with a clean environment and caller overrides from
 | Managed Vibe | Set `agent.name = "vibe"` to select the managed Vibe installer. You do not need a `setup.agents` entry for Vibe. |
 | Caller-selected npm packages | Install npm on the host and use exact `NAME@VERSION` entries in `setup.npm` (the workflow's `npm` input). npm resolves transitive dependencies at setup time and can run install scripts as root, before network lockdown. Never take this list from a task or target checkout. |
 | Caller-installed OpenCode or Claude on a standalone host | Install in a trusted step before hardening and before credentials arrive, never from the target checkout. Leave `setup.agents` and `setup.npm` unset or empty in the standalone configuration. Put the executable on the effective `PATH` (`/usr/local/bin:/usr/bin:/bin` by default, overridden by `host.env.PATH`). Protect the search directories, executable, symlink targets and dependencies from changes by the runner user. |
-| External runner image | Install the agent and its dependencies in the image, including an `env` that supports `-C` (such as GNU `env`). For Claude, a trusted build step must produce `/etc/claude-code/managed-settings.json` from the same run configuration. See the [`managed_settings` Rust function](../crates/agentic-job/src/run/agent.rs#L1555-L1565); it takes the agent kind and inference endpoint, not a TOML file. `run` checks the exact bytes; keep the file unwritable by the runner. For Vibe, provide the virtual environment at `/opt/agentic-job/vibe`, the same path managed setup uses. |
+| External runner image | Install the agent and its dependencies in the image, including an `env` that supports `-C` (such as GNU `env`). For Claude, a trusted build step must produce `/etc/claude-code/managed-settings.json` from the same run configuration; keep the file unwritable by the runner. For Vibe, provide the virtual environment at `/opt/agentic-job/vibe`, the same path managed setup uses. |
 
 Leaving `npm` empty in the composed workflow is not the same as leaving
 `setup.npm` empty on a standalone host. The workflow can still select a
 pinned package that replaces or shadows the caller's executable. See
 [agent adapters](harness.md#agent-adapters) for the supported agents.
+
+When `[session] listen = false` (the default), work that needs a later turn
+can be lost when a run ends. The Claude Code managed settings and launcher
+disable background commands, background subagents, scheduled wakeups and
+monitors for these runs. The OpenCode launcher disables experimental
+background subagents but keeps foreground delegation. Listening sessions
+keep their existing behavior. The pinned Vibe launcher uses Legacy Harness,
+where delegation is synchronous and managed background shell tools are
+already off; its configuration does not change.
+
+Before switching binaries on a Claude host prepared with an older build,
+regenerate the root-owned managed settings with the build you will run.
+`run` compares the file byte for byte. Prepare the host with the same
+inference configuration and `[session] listen` value as the run. An external
+image builder can use [`managed_settings`](../crates/agentic-job/src/run/agent.rs#L1673),
+which takes the agent kind, inference endpoint and whether the run is
+non-listening, not a TOML file.
 
 ### Network access
 

@@ -117,6 +117,25 @@ pub const CLAUDE_QUIET: &[(&str, &str)] = &[
     ("DISABLE_AUTOUPDATER", "1"),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
 ];
+
+/// The run ends at the end of the turn; no later turn will collect results.
+const CLAUDE_FOREGROUND: &[(&str, &str)] = &[
+    ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
+    ("CLAUDE_CODE_DISABLE_CRON", "1"),
+];
+
+/// Claude switches shared by the launcher and the managed settings.
+pub(super) fn claude_switches(
+    foreground_only: bool,
+) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let foreground = if foreground_only {
+        CLAUDE_FOREGROUND
+    } else {
+        &[]
+    };
+    CLAUDE_QUIET.iter().chain(foreground).copied()
+}
+
 /// Keys of opencode's configuration that choose where inference goes.
 const OPENCODE_PROVIDER_KEYS: &[&str] = &["provider", "enabled_providers", "disabled_providers"];
 /// The provider of the configuration written when the caller names no
@@ -702,10 +721,9 @@ pub fn claude_env(endpoint: &Endpoint, token: &Token) -> BTreeMap<&'static str, 
 /// `sandbox setup` or `sandbox prepare` writes them, and `run` refuses
 /// any difference. In an agent job `sandbox prepare` is the policy job's
 /// binary, as `run` is; a host set up by an older release lacks a key
-/// added here, which stops its runs (#2194). What is not about
-/// where inference goes or what the agent may run without asking belongs
-/// in [`claude_user_settings`].
-pub fn claude_managed_settings(endpoint: &Endpoint) -> Value {
+/// added here, which stops its runs (#2194). Preferences such as attribution
+/// belong in [`claude_user_settings`].
+fn claude_managed_settings(endpoint: &Endpoint, foreground_only: bool) -> Value {
     let base = if endpoint.front {
         format!("{}{}", api_key::front_url(), api_key::FRONT_ANTHROPIC)
     } else {
@@ -721,17 +739,22 @@ pub fn claude_managed_settings(endpoint: &Endpoint) -> Value {
             .iter()
             .map(|name| ((*name).into(), json!(""))),
     );
-    env.extend(
-        CLAUDE_QUIET
-            .iter()
-            .map(|(name, value)| ((*name).into(), json!(value))),
-    );
-    json!({
+    env.extend(claude_switches(foreground_only).map(|(name, value)| (name.into(), json!(value))));
+    let mut settings = json!({
         "env": env,
         "allowManagedHooksOnly": true,
         "allowManagedPermissionRulesOnly": true,
-        "permissions": {"defaultMode": "default", "disableBypassPermissionsMode": "disable"},
-    })
+        "permissions": {
+            "defaultMode": "default",
+            "disableBypassPermissionsMode": "disable",
+        },
+    });
+    if foreground_only {
+        // ScheduleWakeup is distinct from the cron tools. Neither it nor
+        // a Monitor can deliver a notification after the run ends.
+        settings["permissions"]["deny"] = json!(["ScheduleWakeup", "Monitor"]);
+    }
+    settings
 }
 
 /// Claude Code's user settings, which `run` writes in the agent's home.
@@ -751,7 +774,12 @@ pub fn claude_user_settings() -> Value {
 }
 
 /// Claude Code's configuration for the run.
-pub fn claude(endpoint: &Endpoint, token: &Token, source: &Source) -> Configuration {
+fn claude(
+    endpoint: &Endpoint,
+    token: &Token,
+    source: &Source,
+    foreground_only: bool,
+) -> Configuration {
     let instructions = source
         .instructions
         .as_deref()
@@ -771,10 +799,7 @@ pub fn claude(endpoint: &Endpoint, token: &Token, source: &Source) -> Configurat
                 content: Some(instructions.to_owned()),
             },
         ],
-        managed: Some((
-            MANAGED_SETTINGS_FILE,
-            pretty(&claude_managed_settings(endpoint)),
-        )),
+        managed: managed_settings(Kind::Claude, Some(endpoint), foreground_only),
         model: None,
         options: Vec::new(),
     }
@@ -1290,6 +1315,7 @@ fn source_skills(
 /// `[agent] context-windows`.
 pub fn generate(
     kind: Kind,
+    foreground_only: bool,
     endpoint: Option<&Endpoint>,
     token: Option<&Token>,
     model: Option<&str>,
@@ -1325,7 +1351,7 @@ pub fn generate(
             };
             Configuration {
                 model,
-                ..claude(endpoint, token, source)
+                ..claude(endpoint, token, source, foreground_only)
             }
         }
         Kind::Opencode => {
@@ -1641,12 +1667,18 @@ pub fn install(sandbox: &Sandbox, configuration: &Configuration) -> Result<()> {
 
 /// The managed settings of the agent KIND behind ENDPOINT, if it has
 /// any: a root-owned file, readable by all, with no secret in it. Written
-/// by `sandbox setup`, as root, from the same configuration `run` reads.
-pub fn managed_settings(kind: Kind, endpoint: Option<&Endpoint>) -> Option<(&'static str, String)> {
+/// by `sandbox setup`, as root, from the same inference configuration
+/// and session mode that `run` reads. `foreground_only` is true for a
+/// non-listening run.
+pub fn managed_settings(
+    kind: Kind,
+    endpoint: Option<&Endpoint>,
+    foreground_only: bool,
+) -> Option<(&'static str, String)> {
     match (kind, endpoint) {
         (Kind::Claude, Some(endpoint)) => Some((
             MANAGED_SETTINGS_FILE,
-            pretty(&claude_managed_settings(endpoint)),
+            pretty(&claude_managed_settings(endpoint, foreground_only)),
         )),
         _ => None,
     }
@@ -1785,8 +1817,16 @@ mod tests {
         ] {
             let source = fetch_source(&sandbox, &agent, kind).unwrap();
             for (model, expected) in [(None, native), (Some(override_model), override_model)] {
-                let mut got =
-                    generate(kind, Some(&endpoint), Some(&token()), model, &source, &NONE).unwrap();
+                let mut got = generate(
+                    kind,
+                    true,
+                    Some(&endpoint),
+                    Some(&token()),
+                    model,
+                    &source,
+                    &NONE,
+                )
+                .unwrap();
                 if kind == Kind::Opencode && model.is_none() {
                     assert!(got.model.is_none());
                     assert_eq!(json_file(&got, OPENCODE_CONFIG_FILE)["model"], expected);
@@ -1846,8 +1886,16 @@ mod tests {
             ),
             (Kind::Opencode, opencode_source("")),
         ] {
-            let mut configuration =
-                generate(kind, Some(&endpoint), Some(&token()), None, &source, &NONE).unwrap();
+            let mut configuration = generate(
+                kind,
+                true,
+                Some(&endpoint),
+                Some(&token()),
+                None,
+                &source,
+                &NONE,
+            )
+            .unwrap();
             let err = require_model(kind, &mut configuration, &source).unwrap_err();
             assert!(err.to_string().contains("no model selected"), "{err:#}");
         }
@@ -1857,7 +1905,7 @@ mod tests {
     /// asserting they equal those `sandbox setup` writes for CONFIGURED,
     /// and that its user settings turn off Claude Code's own attribution.
     fn written_managed_settings(configuration: &Configuration, configured: &Endpoint) -> Value {
-        let written = managed_settings(Kind::Claude, Some(configured));
+        let written = managed_settings(Kind::Claude, Some(configured), true);
         assert_eq!(configuration.managed, written);
         assert_eq!(
             json_file(configuration, CLAUDE_SETTINGS_FILE),
@@ -1871,7 +1919,7 @@ mod tests {
     #[test]
     fn claude_gets_the_proxy_and_the_token_in_one_file() {
         let configured = endpoint(Mode::Plain);
-        let got = claude(&configured, &token(), &Source::default());
+        let got = claude(&configured, &token(), &Source::default(), true);
         written_managed_settings(&got, &configured);
         assert_eq!(
             json_file(&got, CLAUDE_ENV_FILE),
@@ -1895,10 +1943,16 @@ mod tests {
                     "CLAUDE_CODE_USE_FOUNDRY": "",
                     "DISABLE_AUTOUPDATER": "1",
                     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                    "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+                    "CLAUDE_CODE_DISABLE_CRON": "1",
                 },
                 "allowManagedHooksOnly": true,
                 "allowManagedPermissionRulesOnly": true,
-                "permissions": {"defaultMode": "default", "disableBypassPermissionsMode": "disable"},
+                "permissions": {
+                    "defaultMode": "default",
+                    "disableBypassPermissionsMode": "disable",
+                    "deny": ["ScheduleWakeup", "Monitor"],
+                },
             })
         );
         let holders: Vec<_> = got
@@ -1925,7 +1979,7 @@ mod tests {
             ..Source::default()
         };
         let configured = endpoint(mode);
-        let got = claude(&configured, &token(), &source);
+        let got = claude(&configured, &token(), &source, true);
         assert_eq!(
             json_file(&got, CLAUDE_ENV_FILE),
             json!({"env": {
@@ -1946,7 +2000,7 @@ mod tests {
     fn external_runs_give_the_agent_no_credential() {
         let configured = endpoint(Mode::External);
         let placeholder = Token::new(super::super::inference::NO_CREDENTIAL).unwrap();
-        let got = claude(&configured, &placeholder, &Source::default());
+        let got = claude(&configured, &placeholder, &Source::default(), true);
         assert_eq!(
             json_file(&got, CLAUDE_ENV_FILE),
             json!({"env": {
@@ -1985,7 +2039,7 @@ mod tests {
             mistral_url: format!("{root}/mistral/v1"),
             ..configured.clone()
         };
-        let got = claude(&agent, &token(), &Source::default());
+        let got = claude(&agent, &token(), &Source::default(), true);
         let managed = written_managed_settings(&got, &configured);
         let private = json_file(&got, CLAUDE_ENV_FILE);
         assert_eq!(managed["env"]["ANTHROPIC_BASE_URL"], agent.anthropic_url);
@@ -2267,14 +2321,25 @@ mod tests {
         }
         // An agent with a model behind it does not start without a proxy.
         for kind in [Kind::Claude, Kind::Opencode, Kind::Vibe] {
-            let err = generate(kind, None, None, Some("m"), &Source::default(), &NONE).unwrap_err();
+            let err =
+                generate(kind, true, None, None, Some("m"), &Source::default(), &NONE).unwrap_err();
             assert!(format!("{err:#}").contains("needs inference"), "{err:#}");
         }
-        let fake = generate(Kind::Fake, None, None, None, &Source::default(), &NONE).unwrap();
+        let fake = generate(
+            Kind::Fake,
+            true,
+            None,
+            None,
+            None,
+            &Source::default(),
+            &NONE,
+        )
+        .unwrap();
         assert_eq!(fake, Configuration::default());
         let endpoint = endpoint(Mode::Plain);
         let claude = generate(
             Kind::Claude,
+            true,
             Some(&endpoint),
             Some(&token()),
             Some("sonnet"),
@@ -2288,6 +2353,7 @@ mod tests {
         };
         let vibe = generate(
             Kind::Vibe,
+            true,
             Some(&endpoint),
             Some(&token()),
             None,
@@ -3001,6 +3067,7 @@ provider = "llamacpp"
             std::fs::write(&custom, "---\nname: custom-reviewer\n---\nKeep me.\n").unwrap();
             let mut configuration = generate(
                 kind,
+                true,
                 Some(&endpoint(Mode::Plain)),
                 Some(&token()),
                 Some("example/lead"),

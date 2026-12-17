@@ -21,8 +21,8 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 use super::agent::{
-    CHILD_VIBE_HOME, CLAUDE_ENV_FILE, CLAUDE_QUIET, GITHUB_TOKEN_FILE, GITHUB_TOKEN_VAR, Kind,
-    OPENCODE_PROFILE_FILE, VIBE_HOME,
+    CHILD_VIBE_HOME, CLAUDE_ENV_FILE, GITHUB_TOKEN_FILE, GITHUB_TOKEN_VAR, Kind,
+    OPENCODE_PROFILE_FILE, VIBE_HOME, claude_switches,
 };
 use crate::exit::Exit;
 use crate::session::agents;
@@ -32,6 +32,8 @@ use crate::session::process::is_inherited_setting;
 pub const COMMAND: &str = "launch-agent";
 /// Its flag for the run's child agent.
 const CHILD: &str = "--child";
+/// Its flag for a run without a listening session.
+const FOREGROUND_ONLY: &str = "--foreground-only";
 /// Where Vibe keeps its configuration, logs and sessions.
 const VIBE_HOME_VAR: &str = "VIBE_HOME";
 /// The one setting of an agent that comes from the session's command
@@ -82,6 +84,9 @@ pub struct Args {
     /// own configuration
     #[arg(long)]
     pub child: bool,
+    /// Disable tools that need a later turn to deliver results
+    #[arg(long)]
+    pub foreground_only: bool,
     /// The agent to become: claude or opencode
     pub agent: String,
     /// Arguments passed on to the agent's program
@@ -142,6 +147,7 @@ fn program(kind: Kind) -> Result<Vec<String>> {
 /// working directory, which is the target repository.
 fn environment(
     kind: Kind,
+    foreground_only: bool,
     inherited: impl Iterator<Item = (OsString, OsString)>,
     home: &Path,
     read: impl Fn(&Path) -> std::io::Result<String>,
@@ -168,13 +174,16 @@ fn environment(
                 set(name, value);
             }
             // Also in the managed settings, for the adapter itself.
-            for (name, value) in CLAUDE_QUIET {
+            for (name, value) in claude_switches(foreground_only) {
                 set(name, value);
             }
         }
         Kind::Opencode => {
             for (name, value) in OPENCODE_SWITCHES {
                 set(name, value);
+            }
+            if foreground_only {
+                set("OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS", "false");
             }
             // Where there is no profile, opencode's own choice of its
             // global configuration is left alone.
@@ -210,7 +219,7 @@ fn child_environment(
     read: impl Fn(&Path) -> std::io::Result<String>,
 ) -> Result<BTreeMap<OsString, OsString>> {
     ensure!(kind == Kind::Vibe, "only vibe can be a child agent");
-    let mut env = environment(kind, inherited, home, read)?;
+    let mut env = environment(kind, false, inherited, home, read)?;
     env.insert(VIBE_HOME_VAR.into(), home.join(CHILD_VIBE_HOME).into());
     Ok(env)
 }
@@ -226,7 +235,7 @@ pub fn run(args: &Args) -> Result<Exit> {
     let env = if args.child {
         child_environment(kind, std::env::vars_os(), &home, read)?
     } else {
-        environment(kind, std::env::vars_os(), &home, read)?
+        environment(kind, args.foreground_only, std::env::vars_os(), &home, read)?
     };
     let (first, rest) = program.split_first().context("the agent has no program")?;
     let err = Command::new(first)
@@ -240,8 +249,13 @@ pub fn run(args: &Args) -> Result<Exit> {
 
 /// The session's command for KIND: this binary as the launcher, by the
 /// path EXE, which the sandbox user must be able to run.
-pub fn command(exe: &str, kind: Kind) -> Vec<String> {
-    [exe, COMMAND, kind.as_str()].map(str::to_owned).to_vec()
+pub fn command(exe: &str, kind: Kind, foreground_only: bool) -> Vec<String> {
+    let mut command = vec![exe, COMMAND];
+    if foreground_only && matches!(kind, Kind::Claude | Kind::Opencode) {
+        command.push(FOREGROUND_ONLY);
+    }
+    command.push(kind.as_str());
+    command.into_iter().map(str::to_owned).collect()
 }
 
 /// What `acp-drive` starts the run's child agent KIND with: as
@@ -286,6 +300,8 @@ mod tests {
             ("ANTHROPIC_BASE_URL", "https://elsewhere.example"),
             ("ANTHROPIC_MODEL", "opus"),
             ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "0"),
+            ("CLAUDE_CODE_DISABLE_CRON", "0"),
             ("CLAUDE_CONFIG_DIR", "/tmp/x"),
             ("OPENCODE_CONFIG", "/tmp/y"),
             ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "t"),
@@ -307,7 +323,14 @@ mod tests {
                 "ANTHROPIC_CUSTOM_HEADERS": "x-run-token: t"}}"#
                 .to_owned())
         };
-        let env = environment(Kind::Claude, inherited(&ambient), Path::new(HOME), read).unwrap();
+        let env = environment(
+            Kind::Claude,
+            false,
+            inherited(&ambient),
+            Path::new(HOME),
+            read,
+        )
+        .unwrap();
         assert_eq!(
             strings(&env),
             BTreeMap::from([
@@ -328,9 +351,13 @@ mod tests {
     #[test]
     fn claude_does_not_start_without_its_environment() {
         let with = |text: &'static str| {
-            environment(Kind::Claude, inherited(&[]), Path::new(HOME), move |_| {
-                Ok(text.to_owned())
-            })
+            environment(
+                Kind::Claude,
+                false,
+                inherited(&[]),
+                Path::new(HOME),
+                move |_| Ok(text.to_owned()),
+            )
         };
         let cases = [
             ("not json", "claude-env.json"),
@@ -352,9 +379,22 @@ mod tests {
             let err = format!("{:#}", with(text).unwrap_err());
             assert!(err.contains(want), "{text}: {err}");
         }
-        let err = environment(Kind::Claude, inherited(&[]), Path::new(HOME), missing).unwrap_err();
+        let err = environment(
+            Kind::Claude,
+            false,
+            inherited(&[]),
+            Path::new(HOME),
+            missing,
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").contains("reading /home/agent/.config/agentic-job"));
-        let err = environment(Kind::Claude, inherited(&[]), Path::new("home"), missing);
+        let err = environment(
+            Kind::Claude,
+            false,
+            inherited(&[]),
+            Path::new("home"),
+            missing,
+        );
         assert!(format!("{:#}", err.unwrap_err()).contains("HOME must be an absolute path"));
     }
 
@@ -371,6 +411,7 @@ mod tests {
             ("OPENCODE_DISABLE_CLAUDE_CODE", "0"),
             ("OPENCODE_DISABLE_DEFAULT_PLUGINS", "0"),
             ("OPENCODE_DISABLE_AUTOUPDATE", "0"),
+            ("OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS", "true"),
             ("ANTHROPIC_API_KEY", "ambient"),
             ("CLAUDE_CONFIG_DIR", "/tmp/x"),
             ("XDG_CONFIG_HOME", "/tmp/xdg"),
@@ -391,6 +432,7 @@ mod tests {
         ]);
         let env = environment(
             Kind::Opencode,
+            false,
             inherited(&ambient),
             Path::new(HOME),
             missing,
@@ -398,6 +440,7 @@ mod tests {
         assert_eq!(strings(&env.unwrap()), base);
         let env = environment(
             Kind::Opencode,
+            false,
             inherited(&ambient),
             Path::new(HOME),
             |path| {
@@ -419,8 +462,64 @@ mod tests {
         );
         assert_eq!(strings(&env), with_profile);
         let denied = |_: &Path| Err(std::io::ErrorKind::PermissionDenied.into());
-        let err = environment(Kind::Opencode, inherited(&[]), Path::new(HOME), denied);
+        let err = environment(
+            Kind::Opencode,
+            false,
+            inherited(&[]),
+            Path::new(HOME),
+            denied,
+        );
         assert!(format!("{:#}", err.unwrap_err()).contains("opencode-runner.json"));
+    }
+
+    #[test]
+    fn only_non_listening_runs_set_foreground_switches() {
+        use clap::Parser;
+
+        for (kind, switches) in [
+            (
+                Kind::Claude,
+                &[
+                    ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
+                    ("CLAUDE_CODE_DISABLE_CRON", "1"),
+                ][..],
+            ),
+            (
+                Kind::Opencode,
+                &[("OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS", "false")][..],
+            ),
+        ] {
+            for foreground_only in [false, true] {
+                let args = command("agentic-job", kind, foreground_only);
+                let cli = crate::cli::Cli::try_parse_from(args).unwrap();
+                let crate::cli::Command::LaunchAgent(args) = cli.command else {
+                    panic!("expected launch-agent");
+                };
+                let read = |path: &Path| {
+                    if path == Path::new(HOME).join(CLAUDE_ENV_FILE) {
+                        Ok(r#"{"env": {}}"#.to_owned())
+                    } else {
+                        missing(path)
+                    }
+                };
+                let env = environment(
+                    kind,
+                    args.foreground_only,
+                    inherited(&[]),
+                    Path::new(HOME),
+                    read,
+                )
+                .unwrap();
+                let env = strings(&env);
+                for &(name, value) in switches {
+                    assert_eq!(
+                        env.get(name).copied(),
+                        foreground_only.then_some(value),
+                        "{name}"
+                    );
+                }
+            }
+        }
     }
 
     /// Every agent gets the run's GitHub token, and no other.
@@ -445,7 +544,7 @@ mod tests {
                     _ if kind == Kind::Claude => Ok(r#"{"env": {}}"#.to_owned()),
                     _ => missing(path),
                 };
-                let got = environment(kind, inherited(&ambient), Path::new(HOME), read)
+                let got = environment(kind, false, inherited(&ambient), Path::new(HOME), read)
                     .map(|env| {
                         strings(&env)
                             .into_iter()
@@ -465,7 +564,7 @@ mod tests {
     #[test]
     fn commands() {
         assert_eq!(
-            command("/usr/local/bin/agentic-job", Kind::Claude),
+            command("/usr/local/bin/agentic-job", Kind::Claude, false),
             ["/usr/local/bin/agentic-job", "launch-agent", "claude"]
         );
         assert_eq!(program(Kind::Opencode).unwrap(), ["opencode", "acp"]);
@@ -477,6 +576,7 @@ mod tests {
     fn vibe_ignores_ambient_configuration() {
         let env = environment(
             Kind::Vibe,
+            true,
             inherited(&[
                 ("VIBE_HOME", "/evil"),
                 ("VIBE_PROVIDERS", "[]"),

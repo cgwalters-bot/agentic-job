@@ -5034,6 +5034,7 @@ impl Deployment {
         let (_, settings) = agentic_job::run::agent::managed_settings(
             agentic_job::run::agent::Kind::Claude,
             Some(&endpoint),
+            !parsed.session.listen,
         )
         .unwrap();
         let deployment = Self {

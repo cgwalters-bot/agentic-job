@@ -266,7 +266,11 @@ pub(crate) fn managed_settings(config: &Config) -> Result<Option<(&'static str, 
         return Ok(None);
     };
     let endpoint = Endpoint::from_config(&config.inference)?;
-    Ok(agent::managed_settings(kind, endpoint.as_ref()))
+    Ok(agent::managed_settings(
+        kind,
+        endpoint.as_ref(),
+        !config.session.listen,
+    ))
 }
 
 /// The agent's managed settings, root's, from the same configuration

@@ -70,6 +70,7 @@ fn worker_profiles_select_their_model() {
     for kind in [Kind::Opencode, Kind::Claude, Kind::Vibe] {
         let mut config = agent::generate(
             kind,
+            true,
             Some(&endpoint()),
             Some(&agentic_job::run::inference::Token::new("unused-test-token").unwrap()),
             Some("example/lead"),

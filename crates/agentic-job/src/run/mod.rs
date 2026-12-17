@@ -1137,6 +1137,7 @@ impl Plan {
         };
         let mut configuration = agent::generate(
             self.kind,
+            self.session.is_none(),
             endpoint.as_ref(),
             run.as_deref().map(Run::agent_token),
             self.agent.model.as_deref(),
@@ -1288,7 +1289,7 @@ impl Plan {
     ) -> Result<(Options, Option<inference::Counter>, log::Shared)> {
         let mut spec = session::agents::builtin(self.kind.as_str())?;
         if self.kind != Kind::Fake {
-            spec.command = launch::command(&self.exe, self.kind);
+            spec.command = launch::command(&self.exe, self.kind, self.session.is_none());
         }
         let (requests, counter) = run.and_then(Run::watch_requests).unzip();
         // The agent can read its token, and its words are in these lines
