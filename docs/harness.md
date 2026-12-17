@@ -215,7 +215,9 @@ network link going down, and when the last of each did. These are entries
 whose message matches, not events: one OOM kill can have several entries,
 and they don't show who stopped the runner. The newest 5000 entries are
 read, up to 4 MiB, and the report says when the read was cut short or
-`journalctl` failed. `systemctl` and `journalctl` are taken from `/usr/bin`
+`journalctl` failed. If the read times out, the report counts the complete
+entries read so far and marks the read incomplete if any were read.
+`systemctl` and `journalctl` are taken from `/usr/bin`
 or `/bin`, not from `PATH`. A fact not read in time is reported as not read,
 and nothing in the report changes how the run ends.
 

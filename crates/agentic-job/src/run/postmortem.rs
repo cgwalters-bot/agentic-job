@@ -17,13 +17,14 @@
 //! everything on a thread of its own while `run` cleans up and says how it
 //! ended as it would without it. `print`, the last thing before the
 //! process exits, waits for those reads until `LIMIT` after the signal at
-//! most, says "not read" of a fact not read by then, and writes the report
+//! most, says "not read" of a fact not read by then (but counts complete
+//! journal entries from an incomplete read), and writes the report
 //! in one piece of at most `MAX_REPORT` bytes, waiting `WRITE_LIMIT` at
 //! most for a standard error nobody reads any more. `systemctl` and
 //! `journalctl` are taken from `HELPER_DIRS`, never from `PATH`.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -47,8 +48,8 @@ const WRITE_LIMIT: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_millis(10);
 /// Where `systemctl` and `journalctl` are looked for, in this order.
 const HELPER_DIRS: &[&str] = &["/usr/bin", "/bin"];
-/// In a debug build, as the CLI tests run, the one directory the helpers
-/// are taken from instead.
+/// In a debug build, as the CLI tests run, the directory with fake helpers
+/// and a cgroup fixture.
 #[cfg(debug_assertions)]
 const TEST_HELPERS: &str = "AGENTIC_JOB_TEST_POSTMORTEM_HELPERS";
 const MAX_REPORT: usize = 2 << 10;
@@ -125,8 +126,9 @@ const MEMINFO: &str = "/proc/meminfo";
 const MIB: u64 = 1 << 20;
 const KIB_PER_MIB: u64 = 1024;
 
+const EVENT_KINDS: usize = 5;
 /// The kinds of journal entry counted, by what their message says.
-static EVENTS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
+static EVENTS: LazyLock<[(&str, Regex); EVENT_KINDS]> = LazyLock::new(|| {
     [
         (
             "OOM kills",
@@ -146,9 +148,7 @@ static EVENTS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
             r"(?i)\blink is down\b|\blost carrier\b|\blink down\b",
         ),
     ]
-    .into_iter()
     .map(|(kind, pattern)| (kind, Regex::new(pattern).expect("a valid pattern")))
-    .collect()
 });
 
 /// The facts of the report, in its order.
@@ -225,7 +225,7 @@ impl Report {
                 &std::fs::read_to_string(MEMINFO).unwrap_or_default(),
             )],
         );
-        let cgroup = std::fs::read_to_string(CGROUP_SELF).unwrap_or_default();
+        let cgroup = std::fs::read_to_string(cgroup_path()).unwrap_or_default();
         match own_unit(&cgroup) {
             Some((unit, dir)) => {
                 found(Fact::UnitMemory, vec![unit_memory(&dir)]);
@@ -312,8 +312,8 @@ fn write(text: String) {
 }
 
 /// What a helper wrote.
-struct Output {
-    bytes: Vec<u8>,
+struct Output<T> {
+    data: T,
     /// It wrote all it was read: what was left was not read.
     full: bool,
     /// How it exited; none if it was stopped.
@@ -332,9 +332,23 @@ fn helper(name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// The first MAX bytes helper NAME writes when run with ARGS, read until
-/// DEADLINE; or why not, in fixed words.
-fn run_helper(name: &str, args: &[&str], max: u64, deadline: Instant) -> Result<Output, String> {
+fn cgroup_path() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os(TEST_HELPERS) {
+        return Path::new(&dir).join("cgroup");
+    }
+    PathBuf::from(CGROUP_SELF)
+}
+
+/// Collects what READ makes of the first MAX bytes NAME writes, until
+/// DEADLINE. READ publishes progress without holding the lock during I/O.
+fn run_helper<T: Default + Send + 'static>(
+    name: &str,
+    args: &[&str],
+    max: u64,
+    deadline: Instant,
+    read: impl FnOnce(&mut dyn BufRead, &Mutex<T>) -> io::Result<()> + Send + 'static,
+) -> Result<Output<T>, String> {
     let path = helper(name).ok_or_else(|| format!("no {name}"))?;
     let mut child = Command::new(path)
         .args(args)
@@ -345,47 +359,40 @@ fn run_helper(name: &str, args: &[&str], max: u64, deadline: Instant) -> Result<
         .map_err(|_| format!("{name} did not start"))?;
     let stdout = child.stdout.take().expect("a piped output");
     let (send, received) = mpsc::channel();
-    // A thread of its own, which is left reading if DEADLINE passes.
-    let reader = std::thread::Builder::new().spawn(move || {
-        let mut bytes = Vec::new();
-        let read = stdout.take(max).read_to_end(&mut bytes);
-        let _ = send.send(read.map(|_| bytes));
-    });
-    let read = match reader {
-        Ok(_) => received.recv_timeout(deadline.saturating_duration_since(Instant::now())),
-        Err(_) => Err(mpsc::RecvTimeoutError::Disconnected),
-    };
-    let bytes = match read {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) => {
-            stop(&mut child);
-            return Err(format!("{name}'s output was not read"));
-        }
-        Err(_) => {
-            stop(&mut child);
-            return Err(format!("{name} did not end in time"));
-        }
-    };
-    // Whether there was more or not, MAX is all it was read.
-    let full = bytes.len() as u64 == max;
-    if full {
-        stop(&mut child);
-        return Ok(Output {
-            bytes,
-            full,
-            status: None,
-        });
+    let data = Arc::new(Mutex::new(T::default()));
+    let shared = Arc::clone(&data);
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let mut stdout = BufReader::new(stdout.take(max));
+            let result = read(&mut stdout, &shared);
+            let _ = send.send(result.map(|()| stdout.get_ref().limit() == 0));
+        })
+        .is_err()
+    {
+        stop(child);
+        return Err(format!("{name}'s output was not read"));
     }
-    let status = wait_until(&mut child, deadline);
-    Ok(Output {
-        bytes,
-        full,
-        status,
-    })
+    let (full, timed_out) =
+        match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(full)) => (full, false),
+            Err(mpsc::RecvTimeoutError::Timeout) => (false, true),
+            _ => {
+                stop(child);
+                return Err(format!("{name}'s output was not read"));
+            }
+        };
+    let data = std::mem::take(&mut *data.lock().unwrap_or_else(PoisonError::into_inner));
+    let status = if full || timed_out {
+        stop(child);
+        None
+    } else {
+        wait_until(child, deadline)
+    };
+    Ok(Output { data, full, status })
 }
 
 /// How CHILD exits by DEADLINE; none if it is stopped then.
-fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+fn wait_until(mut child: Child, deadline: Instant) -> Option<ExitStatus> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
@@ -398,9 +405,13 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
     }
 }
 
-fn stop(child: &mut Child) {
+fn stop(mut child: Child) {
     let _ = child.kill();
-    let _ = child.wait();
+    // A helper stuck in I/O may not exit immediately even after SIGKILL.
+    // Reap it without making the report wait for it.
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = std::thread::Builder::new().spawn(move || child.wait());
+    }
 }
 
 /// How a helper ended, in fixed words.
@@ -441,9 +452,18 @@ fn unit_state(unit: &str, deadline: Instant) -> String {
         "--",
         unit,
     ];
-    let text = match run_helper("systemctl", &args, UNIT_BYTES, deadline) {
+    let text = match run_helper("systemctl", &args, UNIT_BYTES, deadline, |stdout, data| {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes)?;
+        *data.lock().unwrap_or_else(PoisonError::into_inner) = bytes;
+        Ok(())
+    }) {
         Ok(out) if !out.full && out.status.is_some_and(|status| status.success()) => {
-            String::from_utf8_lossy(&out.bytes).into_owned()
+            String::from_utf8_lossy(&out.data).into_owned()
+        }
+        Ok(out) if out.full => return "outer system unit: not read, output cut short".to_owned(),
+        Ok(out) if out.status.is_none() => {
+            return "outer system unit: not read, systemctl did not end in time".to_owned();
         }
         Ok(out) => return format!("outer system unit: not read ({})", ended(out.status)),
         Err(why) => return format!("outer system unit: not read, {why}"),
@@ -509,21 +529,15 @@ fn host_memory(meminfo: &str) -> String {
 }
 
 /// What the journal's entries say, as counted so far.
+#[derive(Clone, Copy, Default)]
 struct Journal {
     entries: usize,
     /// For each of `EVENTS`, how many, and the time of the newest in
     /// microseconds since the epoch.
-    events: Vec<(usize, Option<i64>)>,
+    events: [(usize, Option<i64>); EVENT_KINDS],
 }
 
 impl Journal {
-    fn new() -> Self {
-        Self {
-            entries: 0,
-            events: vec![(0, None); EVENTS.len()],
-        }
-    }
-
     /// Counts an entry, a line of `journalctl --output=json`.
     fn add(&mut self, line: &[u8]) {
         self.entries += 1;
@@ -576,24 +590,36 @@ fn journal(deadline: Instant) -> Vec<String> {
         "+",
         "_TRANSPORT=kernel",
     ];
-    let out = match run_helper("journalctl", &args, JOURNAL_BYTES, deadline) {
+    let out = match run_helper(
+        "journalctl",
+        &args,
+        JOURNAL_BYTES,
+        deadline,
+        |stdout, data| {
+            let mut journal = Journal::default();
+            let mut line = Vec::new();
+            // A line cut at the deadline or JOURNAL_BYTES is not an entry.
+            while stdout.read_until(b'\n', &mut line)? != 0 && line.ends_with(b"\n") {
+                // Count entries as they arrive so there is nothing left to parse
+                // at the deadline. Publish only the counts, not the journal text.
+                journal.add(&line);
+                *data.lock().unwrap_or_else(PoisonError::into_inner) = journal;
+                line.clear();
+            }
+            Ok(())
+        },
+    ) {
         Ok(out) => out,
         Err(why) => return vec![format!("journal: not read, {why}")],
     };
-    let mut journal = Journal::new();
-    // A line cut at `JOURNAL_BYTES` is not an entry.
-    for line in out.bytes.split_inclusive(|b| *b == b'\n') {
-        if line.ends_with(b"\n") {
-            journal.add(line);
-        }
-    }
+    let journal = out.data;
     let succeeded = out.status.is_some_and(|status| status.success());
     let cut = if out.full {
         Some(format!("cut at {} MiB", JOURNAL_BYTES / MIB))
-    } else if journal.entries >= JOURNAL_ENTRIES {
-        Some(format!("cut at {JOURNAL_ENTRIES} entries"))
     } else if !succeeded && journal.entries > 0 {
         Some(format!("incomplete ({})", ended(out.status)))
+    } else if journal.entries >= JOURNAL_ENTRIES {
+        Some(format!("cut at {JOURNAL_ENTRIES} entries"))
     } else {
         None
     };

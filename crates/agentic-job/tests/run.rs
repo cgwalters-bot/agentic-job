@@ -4632,25 +4632,12 @@ fn a_signal_ends_the_run_and_the_agent() {
     }
 }
 
-/// Where a debug build of `run` takes the SIGTERM report's helpers from.
+/// Where a debug build of `run` takes the SIGTERM report's fixtures from.
 const POSTMORTEM_HELPERS: &str = "AGENTIC_JOB_TEST_POSTMORTEM_HELPERS";
 /// A standard error pipe this small, with nobody reading it and all but
-/// `PIPE_ROOM` taken, holds what a run says (about 450 bytes) but not
-/// the report too (about 900).
+/// `PIPE_ROOM` taken, holds what a run says but not the report too.
 const SMALL_PIPE: usize = 4096;
 const PIPE_ROOM: usize = 768;
-/// Where the report's fake `systemctl` notes the unit it was asked about.
-const SYSTEMCTL_ASKED: &str = "systemctl-asked";
-
-/// The unit a report from this process asks the system manager about:
-/// the outermost service or scope of its cgroup, none outside any.
-fn outer_system_unit() -> Option<String> {
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
-    path.split('/')
-        .find(|part| part.ends_with(".service") || part.ends_with(".scope"))
-        .map(str::to_owned)
-}
 
 /// JOB's `run`, with `sample-resources` if SAMPLE and JOURNALCTL as the
 /// report's `journalctl`, stopped by SIGTERM once the agent's tool has
@@ -4666,12 +4653,14 @@ fn stopped_by_sigterm(
 ) -> (Finished, Duration) {
     use std::os::unix::fs::PermissionsExt;
 
-    // It notes the unit it is asked about, its last argument.
-    let systemctl = format!(
-        "#!/bin/sh\nfor unit; do :; done\nprintf '%s\\n' \"$unit\" > {}\n\
-         printf 'ActiveState=active\\nSubState=new-state\\nResult=success\\nExecMainStatus=0\\n'\n",
-        job.path(SYSTEMCTL_ASKED).display()
-    );
+    let systemctl = r#"#!/bin/sh
+for unit; do :; done
+case "$unit" in
+  fixture-runner.service) printf 'ActiveState=active\nSubState=new-state\nResult=success\nExecMainStatus=0\n';;
+  fixture-session.scope) printf 'ActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=1\n';;
+  *) exit 1;;
+esac
+"#;
     let proxy = Proxy::start();
     proxy.admit_unproven();
     job.own_repository();
@@ -4681,10 +4670,11 @@ fn stopped_by_sigterm(
         "command": format!("touch {} && exec sleep 60", started.display()),
     }}]));
     std::fs::create_dir(job.path("fakes")).unwrap();
-    for (name, script) in [
-        ("journalctl", journalctl),
-        ("systemctl", systemctl.as_str()),
-    ] {
+    job.write(
+        "fakes/cgroup",
+        "0::/system.slice/fixture-runner.service/fixture-session.scope\n",
+    );
+    for (name, script) in [("journalctl", journalctl), ("systemctl", systemctl)] {
         let path = format!("fakes/{name}");
         job.write(&path, script);
         std::fs::set_permissions(job.path(&path), PermissionsExt::from_mode(0o755)).unwrap();
@@ -4806,6 +4796,19 @@ fn a_sigterm_report_counts_what_happened_before_the_run_ends() {
                 "entries about OOM kills: 0",
             ],
         ),
+        (
+            "partial-timeout",
+            &format!(
+                "{journal}yes '{{\"MESSAGE\":\"{}\"}}' | head -n 128\nprintf '%s' '{oom}'\nexec sleep 60\n",
+                "x".repeat(1009)
+            ),
+            &[
+                "journal: 130 root and kernel entries of this boot read, newest first, \
+                 incomplete (stopped at 2s)",
+                "entries about OOM kills: 1, the last at 2026-12-17T14:58:20Z",
+                STOPPING,
+            ],
+        ),
         ("hang", "#!/bin/sh\nexec sleep 60\n", &["journal: not read"]),
     ];
     for (case, journalctl, want) in cases {
@@ -4817,24 +4820,10 @@ fn a_sigterm_report_counts_what_happened_before_the_run_ends() {
             .filter_map(|line| line.strip_prefix("SIGTERM report: "))
             .collect();
         assert!(report.len() > 4, "{case}: {}", got.all());
-        // Unless these tests run outside any systemd unit.
-        let asked = std::fs::read_to_string(job.path(SYSTEMCTL_ASKED)).ok();
-        match outer_system_unit() {
-            Some(unit) => {
-                assert_eq!(asked, Some(format!("{unit}\n")), "{case}");
-                assert_eq!(
-                    report[0], "outer system unit: active/other, result success, exit status 0",
-                    "{case}: {report:?}"
-                );
-            }
-            None => {
-                assert_eq!(asked, None, "{case}");
-                assert_eq!(
-                    report[0], "outer system unit: none, not in a systemd unit",
-                    "{case}: {report:?}"
-                );
-            }
-        }
+        assert_eq!(
+            report[0], "outer system unit: active/other, result success, exit status 0",
+            "{case}: {report:?}"
+        );
         for want in want {
             assert!(
                 report.iter().any(|line| line.starts_with(want)),
@@ -4847,7 +4836,14 @@ fn a_sigterm_report_counts_what_happened_before_the_run_ends() {
             "{case}: {}",
             got.all()
         );
-        for secret in [SECRET, HOST, "backup", "xxxx"] {
+        for secret in [
+            SECRET,
+            HOST,
+            "backup",
+            "xxxx",
+            "fixture-runner.service",
+            "fixture-session.scope",
+        ] {
             assert!(!got.all().contains(secret), "{case}: {}", got.all());
         }
     }
@@ -4858,9 +4854,18 @@ fn a_sigterm_report_counts_what_happened_before_the_run_ends() {
 /// soon as it would without the report.
 #[test]
 fn a_sigterm_report_never_holds_up_the_run() {
+    // Match all five kinds so each line includes a timestamp.
     let journal = r#"#!/bin/sh
-echo '{"MESSAGE":"Out of memory: Killed process 42","__REALTIME_TIMESTAMP":"1797519500000000"}'
+echo '{"MESSAGE":"Stopping after out of memory, received SIGTERM, system is powering off, link is down","__REALTIME_TIMESTAMP":"1797519500000000"}'
 "#;
+    let (unblocked, _) = stopped_by_sigterm(&Job::new("unblocked"), true, journal, None);
+    let report_bytes: usize = unblocked
+        .stderr
+        .lines()
+        .filter(|line| line.starts_with("SIGTERM report: "))
+        .map(|line| line.len() + 1)
+        .sum();
+    assert!(report_bytes > PIPE_ROOM, "{}", unblocked.all());
     let without = stopped_by_sigterm(&Job::new("without"), false, journal, Some(PIPE_ROOM));
     let with = stopped_by_sigterm(&Job::new("with"), true, journal, Some(PIPE_ROOM));
     assert!(
