@@ -677,14 +677,23 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         None => (None, None),
     };
     let (stop_tx, stop_rx) = watch::channel(None);
-    let tap = Arc::new(Tap::create(
+    let tap = match Tap::create(
         &out,
         log,
         limits.clone(),
         stop_tx.clone(),
         clients,
         spec.provider_error.clone(),
-    )?);
+    ) {
+        Ok(tap) => Arc::new(tap),
+        Err(error) => {
+            if let Some(hang_up) = hang_up {
+                let (_, ending) = hang_up.close().await;
+                ending.report(SessionEnd::Failed);
+            }
+            return Err(error);
+        }
+    };
     let (argv, env) = spec.command(launch.wrapper(), model.as_deref());
     // A task run's startup watchdog includes setup. A taskless run is
     // deliberately idle: arm it only when the first client prompt starts.
@@ -830,7 +839,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         reminded,
         mut no_handback,
         mut class,
-        end,
+        mut end,
         ..
     } = ended;
     let transcript = tap.finish();
@@ -841,6 +850,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
     // tree handed back as if the provider had stopped it.
     if let Some(e) = transcript.write_error {
         outcome = Outcome::Failure;
+        end = Some(SessionEnd::Failed);
         message = Some(e);
         class = None;
         no_handback = false;
@@ -849,6 +859,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
     // of such a session stands.
     if let Err(e) = &revoked {
         outcome = Outcome::Failure;
+        end = Some(SessionEnd::Failed);
         message = Some(format!("{e:#}"));
         no_handback = false;
     }
@@ -1085,9 +1096,7 @@ struct Ended {
     /// The model provider's failure the turn ended on, by class; none
     /// when it ended on nothing of the kind.
     class: Option<Class>,
-    /// Why a session that succeeded ended, where its outcome does not
-    /// say: the bridge's client left or went quiet, or a limit came as
-    /// the turn ended.
+    /// Why a session ended, when distinct from the run's outcome.
     end: Option<SessionEnd>,
 }
 
@@ -1161,15 +1170,22 @@ impl Ended {
         Ended {
             class,
             reminded: self.reminded,
+            end: self.end,
             ..Ended::failure(format!(
                 "{AGENT_EXITED} ({status}){of}{last_words}{request}"
             ))
         }
     }
 
-    /// A conversation that ended as it may, for END: the client left, or
-    /// went quiet.
-    fn done(end: SessionEnd, message: String) -> Self {
+    /// A conversation ended because the client left or went quiet. Keep
+    /// the outcome and diagnostics of an unsuccessful last turn.
+    fn done(end: SessionEnd, message: String, last_failed: Option<Self>) -> Self {
+        if let Some(last_failed) = last_failed {
+            return Ended {
+                end: Some(end),
+                ..last_failed
+            };
+        }
         Ended {
             outcome: Outcome::Success,
             stop_reason: None,
@@ -1285,16 +1301,15 @@ fn stopped(why: &Stop) -> (Outcome, String) {
     }
 }
 
-/// Why a session with a bridge ended, from its OUTCOME and the END it
-/// carried, which only a success needs.
+/// Why a session with a bridge ended, falling back to its run outcome.
 fn session_end(outcome: Outcome, end: Option<SessionEnd>) -> SessionEnd {
-    match outcome {
+    end.unwrap_or(match outcome {
         Outcome::Timeout => SessionEnd::Timeout,
         Outcome::Budget => SessionEnd::Budget,
         Outcome::NoRequests => SessionEnd::NoRequests,
         Outcome::Failure | Outcome::Cancelled => SessionEnd::Failed,
-        Outcome::Success => end.unwrap_or(SessionEnd::Finished),
-    }
+        Outcome::Success => SessionEnd::Finished,
+    })
 }
 
 /// Waits until something decides to stop the session.
@@ -2257,12 +2272,11 @@ async fn converse(
             biased;
             why = wait_stop(stop) => return Talked::Ended(stopped_by(why)),
             _ = tokio::time::sleep_until(deadline) => {
-                return Talked::Ended(last_failed.unwrap_or_else(|| {
-                    Ended::done(
-                        SessionEnd::Idle,
-                        format!("no prompt from the client for {}s", idle.as_secs()),
-                    )
-                }));
+                return Talked::Ended(Ended::done(
+                    SessionEnd::Idle,
+                    format!("no prompt from the client for {}s", idle.as_secs()),
+                    last_failed,
+                ));
             }
             Some(nudge) = nudges.recv() => match nudge {
                 // A notice is for a turn, and none is running.
@@ -2289,9 +2303,11 @@ async fn converse(
         };
         let (prompt, answer) = match next {
             None | Some(FromClient::Left) => {
-                return Talked::Ended(last_failed.unwrap_or_else(|| {
-                    Ended::done(SessionEnd::ClientLeft, CLIENT_LEFT.to_owned())
-                }));
+                return Talked::Ended(Ended::done(
+                    SessionEnd::ClientLeft,
+                    CLIENT_LEFT.to_owned(),
+                    last_failed,
+                ));
             }
             // No turn to cancel.
             Some(FromClient::Cancel) => continue,
@@ -2385,8 +2401,10 @@ async fn converse(
                             Some(r) => prompt_result(r, tap),
                             None => Ended::failure(format!("{CLIENT_LEFT}; {NO_CANCEL_ANSWER}")),
                         };
-                        last_failed = (ended.outcome != Outcome::Success).then_some(ended);
-                        return Talked::Ended(last_failed.unwrap_or_else(|| Ended::done(SessionEnd::ClientLeft, CLIENT_LEFT.to_owned())));
+                        return Talked::Ended(Ended::done(
+                            SessionEnd::ClientLeft, CLIENT_LEFT.to_owned(),
+                            (ended.outcome != Outcome::Success).then_some(ended),
+                        ));
                     }
                 },
             }

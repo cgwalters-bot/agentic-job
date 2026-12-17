@@ -71,8 +71,10 @@
 //! summary has too.
 
 use std::collections::VecDeque;
+use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -189,7 +191,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 /// The refusals printed in a run's log; later ones are only counted.
-const MAX_REFUSAL_LINES: u32 = 10;
+const MAX_REFUSAL_LINES: u64 = 10;
 
 /// Why a connection was turned away, in fixed words for the public log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +203,7 @@ pub enum Refusal {
     Handshake,
     /// Another client is connected.
     Busy,
-    /// The client left, and the session is ending.
+    /// The session is ending.
     Closing,
 }
 
@@ -305,13 +307,19 @@ fn log(what: &str) {
 #[derive(Debug, Default)]
 struct Tally {
     counts: Connections,
-    refusals_printed: u32,
+    pending: usize,
+    ended: bool,
 }
 
 impl Tally {
     /// A panic while the lock was held loses nothing a later count needs.
     fn lock(tally: &Mutex<Self>) -> MutexGuard<'_, Self> {
         tally.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open(tally: &Mutex<Self>) -> Option<MutexGuard<'_, Self>> {
+        let tally = Self::lock(tally);
+        (!tally.ended).then_some(tally)
     }
 
     fn accepted(&mut self) {
@@ -331,11 +339,9 @@ impl Tally {
 
     /// Counts a refusal for REASON, and prints it, with WHY where the
     /// admission check gave one, while fewer than [`MAX_REFUSAL_LINES`]
-    /// were; then once that later ones are only counted. Whether it
-    /// printed a line.
-    fn refused(&mut self, reason: Refusal, why: Option<&str>) -> bool {
-        *self.counts.refused.count(reason) += 1;
-        match self.refusals_printed {
+    /// were; then once that later ones are only counted.
+    fn refused(&mut self, reason: Refusal, why: Option<&'static str>) {
+        match self.counts.refused.total() {
             n if n < MAX_REFUSAL_LINES => {
                 log(&format!(
                     "refused a connection: {}",
@@ -345,10 +351,15 @@ impl Tally {
             MAX_REFUSAL_LINES => {
                 log("more refused connections are only counted, in the line at the session's end");
             }
-            _ => return false,
+            _ => (),
         }
-        self.refusals_printed += 1;
-        true
+        *self.counts.refused.count(reason) += 1;
+    }
+
+    fn refuse_pending(&mut self, reason: Refusal) {
+        for _ in 0..std::mem::take(&mut self.pending) {
+            self.refused(reason, None);
+        }
     }
 }
 
@@ -367,7 +378,12 @@ impl Ending {
     }
 
     fn print(&self, end: SessionEnd) -> SessionReport {
-        let connections = Tally::lock(&self.tally).counts.clone();
+        let mut tally = Tally::lock(&self.tally);
+        // A signal can drop the driver before the reader stops. Finalize
+        // under the same lock so no connection is counted after this line.
+        tally.refuse_pending(Refusal::Closing);
+        tally.ended = true;
+        let connections = tally.counts.clone();
         let Connections {
             accepted,
             dropped,
@@ -1059,9 +1075,10 @@ impl Close {
             Some(guard) => guard.close().await,
             None => Ok(()),
         };
-        self.reader.abort();
         // The writer sends what was queued for the client, and hangs up.
         self.closing.send_replace(true);
+        self.reader.abort();
+        let _ = self.reader.await;
         let writer = self
             .writer
             .lock()
@@ -1126,7 +1143,14 @@ impl Bridge {
             writer: writer.clone(),
             tally: tally.clone(),
         };
-        let reader = tokio::spawn(serve(waiting));
+        let mut cancelled = waiting.closing.clone();
+        let reader = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = session_ended(&mut cancelled) => (),
+                () = serve(waiting) => (),
+            }
+        });
         Ok(Connected {
             // A client that went away, or has not come yet, is no reason
             // to stop the agent: what it says is kept for the next.
@@ -1171,9 +1195,7 @@ async fn serve(waiting: Waiting) {
         writer,
         tally,
     } = waiting;
-    loop {
-        let socket = admit(&listener, &admission, &tally).await;
-        Tally::lock(&tally).accepted();
+    while let Some(socket) = admit(&listener, &admission, &tally).await {
         let (sink, stream) = socket.split();
         let (lines, outgoing) = mpsc::unbounded_channel();
         let hang_up = HangUp::new();
@@ -1199,15 +1221,24 @@ async fn serve(waiting: Waiting) {
         relay.detach();
         match gone {
             Gone::Left => {
-                Tally::lock(&tally).left();
+                if let Some(mut tally) = Tally::open(&tally) {
+                    tally.left();
+                }
                 // Nothing more reaches a client that closed; the writer
                 // ends with the session.
                 let _ = inbox.send(FromClient::Left).await;
                 break;
             }
             Gone::Dropped => {
+                // The writer also hangs up after sending the session's
+                // close frame. That isn't a dropped client.
+                if *closing.borrow() || closing.has_changed().is_err() {
+                    return;
+                }
                 hang_up.now();
-                Tally::lock(&tally).dropped();
+                if let Some(mut tally) = Tally::open(&tally) {
+                    tally.dropped();
+                }
             }
         }
     }
@@ -1216,37 +1247,71 @@ async fn serve(waiting: Waiting) {
 
 /// A stalled unauthenticated connection cannot occupy the only admission
 /// slot. Bound both the number of pending upgrades and their lifetime.
-async fn admit(listener: &TcpListener, admission: &Admission, tally: &Mutex<Tally>) -> Socket {
+async fn admit(
+    listener: &TcpListener,
+    admission: &Admission,
+    tally: &Mutex<Tally>,
+) -> Option<Socket> {
     let mut pending = Vec::new();
     loop {
         tokio::select! {
-            stream = accept(listener) => {
+            stream = accept(listener, tally, None) => {
+                let stream = stream?;
+                let mut tally = Tally::open(tally)?;
                 if pending.len() == MAX_HANDSHAKES {
                     // Do not let parked unauthenticated sockets reserve all
                     // slots: a newcomer displaces the oldest pending upgrade.
                     drop(pending.remove(0));
-                    Tally::lock(tally).refused(Refusal::Handshake, None);
+                    tally.refused(Refusal::Handshake, None);
                 }
                 pending.push(Box::pin(tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(stream, admission))));
+                tally.pending = pending.len();
             }
             (result, index, _) = async { futures::future::select_all(pending.iter_mut()).await }, if !pending.is_empty() => {
+                let mut tally = Tally::open(tally)?;
                 drop(pending.remove(index));
+                tally.pending = pending.len();
                 let refused = match result {
-                    Ok(Ok(socket)) => return socket,
+                    Ok(Ok(socket)) => {
+                        tally.accepted();
+                        tally.refuse_pending(Refusal::Busy);
+                        return Some(socket);
+                    }
                     Ok(Err(Some(why))) => (Refusal::NotAdmitted, Some(why)),
                     Ok(Err(None)) | Err(_) => (Refusal::Handshake, None),
                 };
-                Tally::lock(tally).refused(refused.0, refused.1);
+                tally.refused(refused.0, refused.1);
             }
         }
     }
 }
 
-/// The next connection on LISTENER.
-async fn accept(listener: &TcpListener) -> TcpStream {
+/// Take and tally a connection together: on a signal the end line can
+/// finalize the count from another thread. No lock is held while waiting.
+async fn accept(
+    listener: &TcpListener,
+    tally: &Mutex<Tally>,
+    refusal: Option<Refusal>,
+) -> Option<TcpStream> {
     loop {
-        match listener.accept().await {
-            Ok((stream, _)) => return stream,
+        let result = poll_fn(|cx| {
+            let Some(mut tally) = Tally::open(tally) else {
+                return Poll::Ready(None);
+            };
+            listener.poll_accept(cx).map(|result| {
+                Some(result.map(|(stream, _)| {
+                    if let Some(reason) = refusal {
+                        tally.refused(reason, None);
+                    } else {
+                        tally.pending += 1;
+                    }
+                    stream
+                }))
+            })
+        })
+        .await;
+        match result? {
+            Ok(stream) => return Some(stream),
             // Out of descriptors, for one: not a reason to stop, nor to
             // spin.
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -1255,12 +1320,9 @@ async fn accept(listener: &TcpListener) -> TcpStream {
 }
 
 /// Closes every connection on LISTENER as it comes, counted as refused
-/// for REASON; never returns.
+/// for REASON, until the tally is finalized.
 async fn refuse_all(listener: &TcpListener, tally: &Mutex<Tally>, reason: Refusal) {
-    loop {
-        drop(accept(listener).await);
-        Tally::lock(tally).refused(reason, None);
-    }
+    while accept(listener, tally, Some(reason)).await.is_some() {}
 }
 
 /// The WebSocket handshake on STREAM, refused unless ADMISSION lets the
@@ -1645,7 +1707,10 @@ mod tests {
             let tally = Mutex::default();
             let (server, client) = tokio::join!(admit(&listener, &admission, &tally), client);
             client.unwrap();
-            drop(server);
+            drop(server.unwrap());
+            let refused = &Tally::lock(&tally).counts.refused;
+            assert_eq!(refused.handshake, 1);
+            assert_eq!(refused.busy, (MAX_HANDSHAKES - 1) as u64);
         })
         .await
         .expect("one stalled handshake must not hold up an operator for ten seconds");
@@ -1816,55 +1881,88 @@ mod tests {
             .unwrap();
     }
 
-    /// Refusals are printed up to the limit, then once that more are only
-    /// counted, and then not at all; every one is counted.
-    #[test]
-    fn refusals_are_counted_in_full_and_printed_within_a_limit() {
-        let mut tally = Tally::default();
-        let reasons = [
-            Refusal::NotAdmitted,
-            Refusal::Handshake,
-            Refusal::Busy,
-            Refusal::Closing,
-        ];
-        let printed: Vec<bool> = (0..3 * MAX_REFUSAL_LINES as usize)
-            .map(|n| tally.refused(reasons[n % reasons.len()], None))
-            .collect();
-        let lines = MAX_REFUSAL_LINES as usize + 1;
-        assert!(printed[..lines].iter().all(|p| *p), "{printed:?}");
-        assert!(!printed[lines..].iter().any(|p| *p), "{printed:?}");
-        let refused = &tally.counts.refused;
-        assert_eq!(
-            (
-                refused.not_admitted,
-                refused.handshake,
-                refused.busy,
-                refused.closing
-            ),
-            (8, 8, 7, 7)
-        );
-        assert_eq!(refused.total(), 3 * u64::from(MAX_REFUSAL_LINES));
+    fn gateway() -> (Bridge, SocketAddr) {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let bridge = Bridge {
+            listen: Listen {
+                bind: Some(address),
+                ..Listen::from_config(&table(true, &[OPERATOR], &[ORIGIN], 0))
+                    .unwrap()
+                    .unwrap()
+            },
+            listener,
+            secret: Some(AttachSecret::new(SECRET).unwrap()),
+            redact: Arc::new(str::to_owned),
+        };
+        (bridge, address)
     }
 
-    /// The end is reported with the counts, as the run's result has them.
-    #[test]
-    fn the_end_is_reported_with_the_counts() {
-        let tally = Arc::new(Mutex::new(Tally::default()));
-        Tally::lock(&tally).accepted();
-        Tally::lock(&tally).dropped();
-        Tally::lock(&tally).accepted();
-        Tally::lock(&tally).left();
-        let ending = Ending {
-            tally,
-            reported: false,
-        };
-        let report = ending.report(SessionEnd::ClientLeft);
-        assert_eq!(
-            serde_json::to_value(&report).unwrap(),
-            json!({"end": "client_left", "connections": {"accepted": 2, "dropped": 1, "left": 1,
-                   "refused": {"not_admitted": 0, "handshake": 0, "busy": 0, "closing": 0}}})
+    #[tokio::test]
+    async fn closing_counts_unfinished_handshakes() {
+        use tokio::io::AsyncReadExt;
+
+        for signal in [false, true] {
+            let (bridge, address) = gateway();
+            let (_id, session_id) = watch::channel(None);
+            let connected = bridge.start(session_id).unwrap();
+            let mut stalled = TcpStream::connect(address).await.unwrap();
+            let tally = connected.close.ending.tally.clone();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while Tally::lock(&tally).pending == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the reader did not take the connection");
+
+            let refused = if signal {
+                drop(connected);
+                Tally::lock(&tally).counts.refused.clone()
+            } else {
+                let (revoked, ending) = connected.close.close().await;
+                revoked.unwrap();
+                ending.report(SessionEnd::Idle).connections.refused
+            };
+            assert_eq!(
+                refused,
+                Refused {
+                    closing: 1,
+                    ..Refused::default()
+                }
+            );
+            let read = tokio::time::timeout(Duration::from_secs(2), stalled.read(&mut [0])).await;
+            assert_eq!(read.unwrap().unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_session_ends_normally_before_acp_attach() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let (bridge, address) = gateway();
+        let (_id, session_id) = watch::channel(None);
+        let connected = bridge.start(session_id).unwrap();
+        let mut request = format!("ws://{address}/").into_client_request().unwrap();
+        request.headers_mut().insert(
+            "Authorization",
+            format!("{BEARER}{SECRET}").parse().unwrap(),
         );
-        // Older results, without the counts, still read.
+        let stream = TcpStream::connect(address).await.unwrap();
+        let (mut client, _) = tokio_tungstenite::client_async(request, stream)
+            .await
+            .unwrap();
+
+        let (revoked, ending) = connected.close.close().await;
+        revoked.unwrap();
+        let counts = ending.report(SessionEnd::Idle).connections;
+        assert_eq!((counts.accepted, counts.dropped), (1, 0));
+        let close = client.next().await.unwrap().unwrap();
+        assert!(matches!(close, Message::Close(Some(frame)) if frame.code == CloseCode::Normal));
+    }
+
+    #[test]
+    fn older_reports_without_counts_still_read() {
         let old: SessionReport = serde_json::from_value(json!({"end": "idle"})).unwrap();
         assert_eq!(old.connections, Connections::default());
     }

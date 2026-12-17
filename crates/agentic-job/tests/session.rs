@@ -684,6 +684,14 @@ async fn count_requests(
 /// directory that holds `work/` (the agent's cwd), `out/` and the setup's
 /// files. `{dir}` in any of them is that directory.
 fn run(mode: &[&str], setup: Setup) -> Run {
+    try_run(mode, setup, |_| {}).unwrap_or_else(|e| panic!("the session could not be run: {e:#}"))
+}
+
+fn try_run(
+    mode: &[&str],
+    setup: Setup,
+    configure: impl FnOnce(&mut Options),
+) -> anyhow::Result<Run> {
     let dir = tempfile::tempdir().unwrap();
     let here = dir.path().to_string_lossy().into_owned();
     let path = |name: &str| dir.path().join(name);
@@ -736,7 +744,7 @@ fn run(mode: &[&str], setup: Setup) -> Run {
             )
         })
         .unzip();
-    let options = Options {
+    let mut options = Options {
         name: "fake".to_owned(),
         agent: session::agents::parse(&registry, "fake").unwrap(),
         model: setup.model.map(str::to_owned),
@@ -791,6 +799,7 @@ fn run(mode: &[&str], setup: Setup) -> Run {
             .then(agentic_job::session::Samples::default),
         on_notice: setup.on_notice.clone(),
     };
+    configure(&mut options);
     let mut builder = if setup.advance_startup_clock || rate_responses.is_some() {
         tokio::runtime::Builder::new_current_thread()
     } else {
@@ -847,7 +856,7 @@ fn run(mode: &[&str], setup: Setup) -> Run {
         returned
     });
     let elapsed = start.elapsed();
-    let returned = returned.unwrap_or_else(|e| panic!("the session could not be run: {e:#}"));
+    let returned = returned?;
     let read = |name: &str| std::fs::read_to_string(path("out").join(name)).unwrap();
     let result: Value = serde_json::from_str(&read(session::RESULT_FILE)).unwrap();
     assert_eq!(result["result"], returned.result.as_str());
@@ -858,7 +867,7 @@ fn run(mode: &[&str], setup: Setup) -> Run {
         .collect();
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     let client = client.map_or_else(Vec::new, |thread| thread.join().unwrap());
-    Run {
+    Ok(Run {
         exit: returned.result.exit(),
         elapsed,
         log,
@@ -866,7 +875,7 @@ fn run(mode: &[&str], setup: Setup) -> Run {
         result,
         records,
         dir,
-    }
+    })
 }
 
 #[test]
@@ -3480,6 +3489,7 @@ fn unsuccessful_client_turns_survive_disconnect_or_idle() {
     for (reason, code, outcome) in [
         ("max_turn_requests", 3, "budget"),
         ("not_an_acp_stop_reason", 1, "failure"),
+        ("cancelled", 1, "cancelled"),
     ] {
         for wait in [false, true] {
             let later = json!([{"stop": reason}]).to_string();
@@ -3509,6 +3519,7 @@ fn unsuccessful_client_turns_survive_disconnect_or_idle() {
                 },
             );
             assert_result(&r, code, outcome);
+            assert_eq!(ended(&r).0, if wait { "idle" } else { "client_left" });
         }
     }
 }
@@ -3550,6 +3561,7 @@ fn a_client_leaving_an_unanswered_turn_fails() {
         },
     );
     assert_result(&r, 1, "failure");
+    assert_eq!(ended(&r), ("client_left", 1, 0, 1));
     assert_eq!(
         r.result["message"], "the client left; the agent did not answer the cancellation",
         "{}",
@@ -3747,6 +3759,69 @@ fn a_port_that_is_taken_is_refused() {
 const ATTACH_SECRET: &str = "0123456789abcdef0123456789abcdef";
 const GATEWAY_ADMITTED: Headers = &[("Authorization", "Bearer 0123456789abcdef0123456789abcdef")];
 
+/// Run just this test in a child to capture the bridge's real stderr without
+/// redirecting it for other tests. The child runs the fixture with no capture.
+fn capture_session_test(test: &str) -> Option<(String, String)> {
+    const CASE: &str = "AGENTIC_JOB_TEST_SESSION_STDERR";
+    if std::env::var(CASE).as_deref() == Ok(test) {
+        return None;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CASE, test)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    Some((stdout, stderr))
+}
+
+fn session_lines(stderr: &str) -> impl Iterator<Item = &str> {
+    stderr.lines().filter_map(|line| {
+        let (time, message) = line.strip_prefix("session: [")?.split_once("] ").unwrap();
+        assert!(time.ends_with('Z'));
+        chrono::DateTime::parse_from_rfc3339(time).unwrap();
+        Some(message)
+    })
+}
+
+#[test]
+fn a_transcript_startup_failure_is_not_a_signal() {
+    if let Some((_, stderr)) = capture_session_test("a_transcript_startup_failure_is_not_a_signal")
+    {
+        let ends: Vec<_> = session_lines(&stderr)
+            .filter(|line| line.starts_with("the session ended:"))
+            .collect();
+        assert_eq!(ends.len(), 1, "{stderr}");
+        assert!(
+            ends[0].starts_with("the session ended: failed;"),
+            "{stderr}"
+        );
+        return;
+    }
+
+    let error = try_run(SCRIPT_AND_LATER, Setup::default(), |opts| {
+        std::fs::create_dir_all(opts.out.join(session::ACP_LOG)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        opts.bridge = Some(Bridge {
+            listen: Listen {
+                operators: Vec::new(),
+                origins: Vec::new(),
+                capability: None,
+                bind: Some(listener.local_addr().unwrap()),
+                idle: Duration::from_secs(60),
+            },
+            listener,
+            secret: Some(bridge::AttachSecret::new(ATTACH_SECRET).unwrap()),
+            redact: Arc::new(str::to_owned),
+        });
+    })
+    .err()
+    .expect("a transcript cannot be created over a directory");
+    assert!(error.to_string().ends_with(session::ACP_LOG), "{error:#}");
+}
+
 /// Isolate environment changes in subprocesses: no test mutates the
 /// multithreaded test runner's environment.
 #[test]
@@ -3830,6 +3905,35 @@ fn a_gateway_uses_the_configured_bind_and_environment_secret() {
 /// connection is closed unanswered while it is there.
 #[test]
 fn only_the_operator_attaches() {
+    if let Some((stdout, stderr)) = capture_session_test("only_the_operator_attaches") {
+        let lines: Vec<_> = session_lines(&stderr).collect();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("refused a connection:"))
+                .count(),
+            10,
+            "{stderr}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("more refused connections are only counted,"))
+                .count(),
+            1,
+            "{stderr}"
+        );
+        let ends: Vec<_> = lines
+            .into_iter()
+            .filter(|l| l.starts_with("the session ended:"))
+            .collect();
+        let expected = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("expected end: "))
+            .unwrap();
+        assert_eq!(ends, [expected], "{stderr}");
+        return;
+    }
     let r = run(
         SCRIPT_AND_LATER,
         Setup {
@@ -3899,6 +4003,15 @@ fn only_the_operator_attaches() {
     assert_eq!(ended(&r), ("client_left", 1, 0, 1));
     assert_eq!(refused(&r, "not_admitted"), 11, "{:#}", r.result);
     assert!(refused(&r, "busy") >= 1, "{:#}", r.result);
+    let (end, accepted, dropped, left) = ended(&r);
+    let [not_admitted, handshake, busy, closing] =
+        ["not_admitted", "handshake", "busy", "closing"].map(|reason| refused(&r, reason));
+    let total = not_admitted + handshake + busy + closing;
+    println!(
+        "expected end: the session ended: {end}; connections: {accepted} accepted, {dropped} dropped, \
+         {left} left, {total} refused ({not_admitted} not let in, {handshake} without a handshake, \
+         {busy} while another was connected, {closing} while ending)"
+    );
 }
 
 /// `session connect`, as a tagged node the capability lets in with no
