@@ -2237,6 +2237,19 @@ fn visibility_admission_and_publication_fail_closed() {
             false,
             false,
         ),
+        // Turned public during a private run: its evidence stays.
+        (
+            "owner/repo",
+            "",
+            "public",
+            "public",
+            true,
+            "owner/repo",
+            "owner/repo",
+            "0",
+            false,
+            true,
+        ),
         (
             "owner/repo",
             "owner/config",
@@ -2388,14 +2401,22 @@ fn visibility_admission_and_publication_fail_closed() {
                 &dir.path().join("gh"),
                 "#!/bin/bash\nif [ \"$2\" = \"repos/$REPO\" ]; then printf '%s\\n' \"$TARGET\"; else printf '%s\\n' \"$OTHER\"; fi\nexit \"$API_EXIT\"\n",
             );
+            // A private policy as `policy` writes it, with the risk accepted.
             std::fs::write(
                 dir.path().join("policy.json"),
-                serde_json::json!({"repo":policy_repo,"private":private}).to_string(),
+                serde_json::json!({
+                    "repo": policy_repo,
+                    "private": private,
+                    "accept_exfiltration": private,
+                })
+                .to_string(),
             )
             .unwrap();
             let output = dir.path().join("output");
             std::fs::write(&output, "").unwrap();
             let search = format!("{}:/usr/bin:/bin", dir.path().display());
+            // The policy job's `private-repo`, as the agent job passes it.
+            let private_repo = if private { policy_repo } else { "" };
             let result = run_step(
                 file,
                 name,
@@ -2403,6 +2424,7 @@ fn visibility_admission_and_publication_fail_closed() {
                 &[
                     ("PATH", &search),
                     ("GH_TOKEN", "fixture-token"),
+                    ("PRIVATE_REPO", private_repo),
                     ("REPO", repo),
                     ("REPOS", repos),
                     ("TARGET", target),
@@ -2437,6 +2459,53 @@ fn visibility_admission_and_publication_fail_closed() {
             }
         }
     }
+    // The upload follows the policy job's `private-repo`, not policy.json,
+    // which the agent can rewrite; a private file without it uploads
+    // nothing.
+    let private = r#"{"repo":"owner/repo","private":true,"accept_exfiltration":true}"#;
+    let public = r#"{"repo":"owner/repo"}"#;
+    for (private_repo, policy, target, ok) in [
+        ("owner/repo", private, "private", true),
+        ("owner/repo", public, "private", true),
+        ("owner/repo", public, "public", false),
+        ("", private, "private", false),
+        ("", private, "public", false),
+        (
+            "",
+            r#"{"repo":"owner/repo","private":true}"#,
+            "public",
+            false,
+        ),
+        ("", "not json", "public", false),
+        ("", public, "public", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        executable(&dir.path().join("curl"), MOCK_CURL);
+        std::fs::write(dir.path().join("policy.json"), policy).unwrap();
+        let search = format!("{}:/usr/bin:/bin", dir.path().display());
+        let result = run_step(
+            "run/action.yml",
+            "Check again that the repositories are public",
+            dir.path(),
+            &[
+                ("PATH", &search),
+                ("GH_TOKEN", "fixture-token"),
+                ("PRIVATE_REPO", private_repo),
+                ("REPO", "owner/repo"),
+                ("REPOS", ""),
+                ("TARGET", target),
+                ("OTHER", "public"),
+                ("API_EXIT", "0"),
+                ("JOB_DIR", path(dir.path())),
+                ("GITHUB_REPOSITORY", "owner/repo"),
+            ],
+        );
+        assert_eq!(
+            result.status.success(),
+            ok,
+            "{private_repo:?} {policy} {target}: {result:?}"
+        );
+    }
 }
 
 #[test]
@@ -2455,7 +2524,10 @@ fn runner_admission_precedes_setup_and_setup_is_isolated() {
     let home = dir.path().join("agent-home");
     let config = dir.path().join(".agentic-job/config.toml");
     let write_policy = "[egress]\nwrite-policy = true\n";
+    // `private = true` alone, which `policy` no longer writes, and a
+    // private run that accepts the risk of exfiltration.
     let private = r#"{"private":true}"#;
+    let accepted = r#"{"private":true,"accept_exfiltration":true}"#;
     for (caller, policy, text, runner) in [
         ("false", "{}", "", true),
         ("false", r#"{"private":false}"#, "", true),
@@ -2463,6 +2535,21 @@ fn runner_admission_precedes_setup_and_setup_is_isolated() {
         ("true", "{}", "", false),
         ("null", "{}", "", false),
         ("false", private, "", false),
+        ("true", private, "", false),
+        ("true", accepted, "", true),
+        ("true", accepted, write_policy, true),
+        ("true", accepted, "[session]\nlisten = true", true),
+        (
+            "true",
+            r#"{"private":true,"accept_exfiltration":"true"}"#,
+            "",
+            false,
+        ),
+        ("true", r#"{"accept_exfiltration":true}"#, "", false),
+        ("false", accepted, "", false),
+        ("null", accepted, "", false),
+        ("false", r#"{"accept_exfiltration":true}"#, "", false),
+        ("true", accepted, "[inference]\nregister = 'api-key'", false),
         ("true", "{}", write_policy, false),
         ("null", "{}", write_policy, false),
         ("true", private, write_policy, false),

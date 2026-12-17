@@ -28,6 +28,9 @@ const ITEM: &str = "42";
 /// The line of allow.toml that opts into private runs.
 const OPT_IN: &str = "private = true\n";
 
+/// The line of allow.toml that accepts what a private run can leak.
+const ACCEPT: &str = "accept_exfiltration = true\n";
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -90,6 +93,11 @@ fn the_bounds_admit_one_comment_in_the_private_repository_alone() {
     let dir = temp.path();
     let opted = bounds(dir, "allow.toml", true, "");
     let not_opted = bounds(dir, "not-opted.toml", false, "");
+    // `private = true` without the accepted risk, as before the second key.
+    let unaccepted = dir.join("unaccepted.toml");
+    let text = std::fs::read_to_string(&opted).unwrap();
+    assert!(text.contains(ACCEPT));
+    std::fs::write(&unaccepted, text.replace(ACCEPT, "")).unwrap();
     let wider = bounds(
         dir,
         "wider.toml",
@@ -124,6 +132,20 @@ fn the_bounds_admit_one_comment_in_the_private_repository_alone() {
             Some(&not_opted),
             &[],
             Some("do not set `private = true`"),
+        ),
+        (
+            "the caller does not accept exfiltration",
+            &unaccepted,
+            None,
+            &[],
+            Some("without `accept_exfiltration = true`"),
+        ),
+        (
+            "the organization does not accept exfiltration",
+            &opted,
+            Some(&unaccepted),
+            &[],
+            Some("without `accept_exfiltration = true`"),
         ),
         (
             "another target",
@@ -212,6 +234,7 @@ fn the_bounds_admit_one_comment_in_the_private_repository_alone() {
                 assert!(output.status.success(), "{name}: {stderr}");
                 let policy: Value = serde_json::from_slice(&output.stdout).unwrap();
                 assert_eq!(policy["private"], true, "{name}");
+                assert_eq!(policy["accept_exfiltration"], true, "{name}");
                 assert_eq!(policy["max_outputs"], 1, "{name}");
                 assert_eq!(
                     policy["safe_outputs"],
@@ -320,6 +343,7 @@ fn policy_yml_runs_the_example_as_a_private_run() {
     let policy: Value =
         serde_json::from_slice(&std::fs::read(dir.join("job/policy.json")).unwrap()).unwrap();
     assert_eq!(policy["private"], true);
+    assert_eq!(policy["accept_exfiltration"], true);
     assert_eq!(policy["repo"], REPO);
     assert_eq!(policy["safe_outputs"], json!({"add_comment": {"max": 1}}));
     // A public run of the same request is not marked private.
@@ -328,6 +352,7 @@ fn policy_yml_runs_the_example_as_a_private_run() {
     let policy: Value =
         serde_json::from_slice(&std::fs::read(dir.join("job/policy.json")).unwrap()).unwrap();
     assert!(policy.get("private").is_none(), "{policy}");
+    assert!(policy.get("accept_exfiltration").is_none(), "{policy}");
     for (change, refusal) in [
         (&[][..], "issue is not a number"),
         (
@@ -337,6 +362,23 @@ fn policy_yml_runs_the_example_as_a_private_run() {
                 ("output-repo", "owner/public"),
             ][..],
             "applies only to its own repository",
+        ),
+        // A review's history and head fetches carry no read token.
+        (
+            &[
+                ("comment-target", ITEM),
+                ("issue", ITEM),
+                ("review", "true"),
+            ][..],
+            "a private run cannot be a review",
+        ),
+        (
+            &[
+                ("comment-target", ITEM),
+                ("issue", ITEM),
+                ("review-head", "0123456789abcdef0123456789abcdef01234567"),
+            ][..],
+            "a private run cannot be a review",
         ),
     ] {
         let (output, _) = policy_step(dir, change, true);
@@ -627,11 +669,11 @@ fn collected_digest_body_limits_count_utf16_and_preserve_truncation_notices() {
 }
 
 /// The configuration turns on the proxy and names the example's egress
-/// policy, which `run` admits for a private run where the shipped policy
-/// or one without the allowlist is refused. Run the actual host handoff
-/// from a caller checkout, then read its policy from the host's root.
+/// policy, which `run` does not require of a private run. Run the actual
+/// host handoff from a caller checkout, then read its policy from the
+/// host's root.
 #[test]
-fn the_configuration_keeps_the_agent_behind_the_allowlist() {
+fn the_configuration_installs_the_example_egress_policy() {
     let temp = tempfile::tempdir().unwrap();
     let checkout = temp.path().join("caller");
     std::fs::create_dir_all(checkout.join(DIR)).unwrap();
@@ -715,24 +757,6 @@ fn the_configuration_keeps_the_agent_behind_the_allowlist() {
             "static.crates.io".into(),
         ]
     );
-    secure_host::egress::check_private_policy(&text).unwrap();
-    let shipped =
-        std::fs::read_to_string(root().join("crates/secure-host/egress/policy.toml")).unwrap();
-    for refused in [
-        text.replace("mode = \"allowlist\"\n", ""),
-        {
-            let mut policy = egress.clone();
-            policy["egress"].as_table_mut().unwrap().remove("allow");
-            policy["egress"]["mode"] = "reads-anywhere".into();
-            toml::to_string(&policy).unwrap()
-        },
-        shipped,
-    ] {
-        assert!(
-            secure_host::egress::check_private_policy(&refused).is_err(),
-            "{refused}"
-        );
-    }
 }
 
 /// The workflow is inert here, calls policy.yml, check.yml and apply.yml
@@ -804,14 +828,13 @@ fn the_workflow_composes_the_private_path() {
     let steps = jobs["agent"]["steps"].as_vec().unwrap();
     let run = steps.last().unwrap();
     assert_eq!(run["uses"].as_str(), Some("./.agentic-job-source/run"));
-    // The runner's user, which `run` refuses for a private target since
-    // the sandbox user was removed (agentic-job#2989).
+    // The runner's user, which `run` refuses beside `id-token: write`
+    // since the sandbox user was removed (agentic-job#2989).
     assert!(run["with"]["agent-user"].is_badvalue());
     assert_eq!(
         run["with"]["runner-home"].as_str(),
         Some("${{ runner.temp }}/agent-home")
     );
-    assert!(text.contains("`run` refuses a private target"));
     assert_eq!(
         run["with"]["github-token"].as_str(),
         Some("${{ github.token }}")
@@ -843,7 +866,12 @@ fn the_workflow_composes_the_private_path() {
     let admit = &steps[index("Admit the private run")];
     std::fs::create_dir(temp.path().join(".agentic-job")).unwrap();
     for (policy, admitted) in [
-        (json!({"repo": REPO, "private": true}), true),
+        (
+            json!({"repo": REPO, "private": true, "accept_exfiltration": true}),
+            true,
+        ),
+        (json!({"repo": REPO, "private": true}), false),
+        (json!({"repo": REPO, "accept_exfiltration": true}), false),
         (json!({"repo": REPO}), false),
         (json!({"repo": REPO, "private": "true"}), false),
         (json!({"repo": "owner/other", "private": true}), false),

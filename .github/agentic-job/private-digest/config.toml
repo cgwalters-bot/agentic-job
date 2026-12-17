@@ -33,9 +33,8 @@ allow-sockets = [
     "/run/systemd/resolve.hook/",
 ]
 
-# `run` refuses a private policy without the proxy, or with a proxy
-# policy that is not a domain allowlist or keeps a write rule other than
-# git fetch's. The path is in the calling repository, relative to its
+# This caller's own choice: `run` does not require the proxy or its
+# allowlist of a private run. The path is in the calling repository, relative to its
 # root: keep this directory where it is when copying it. The workflow makes
 # it absolute for the host image, whose working directory is /.
 [egress]

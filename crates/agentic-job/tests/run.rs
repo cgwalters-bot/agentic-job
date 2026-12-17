@@ -128,6 +128,7 @@ impl Job {
             commit_author: None,
             push_repo: None,
             private: false,
+            accept_exfiltration: false,
             allowed_domains: Vec::new(),
             allow_http: Vec::new(),
             memory: None,
@@ -520,10 +521,17 @@ fn credential_and_session_refusals(delegation: Delegation) {
     private.write("policy.json", &policy.to_string());
     let mut command = private.own_command(&delegation.config(&base));
     delegation.environment(&mut command);
+    // With the read token and binding a private run needs, what refuses
+    // it is the missing acceptance, not the host's isolation.
+    command.env(GITHUB_TOKEN_VAR, "fixture-read-token");
+    command
+        .arg("--private-repo")
+        .arg(policy["repo"].as_str().unwrap());
     let got = Finished::of(command.output().unwrap());
     assert_eq!(got.code, Some(EXIT_ERROR), "{}", got.all());
     assert!(
-        got.stderr.contains("a private run needs the egress proxy"),
+        got.stderr
+            .contains("a private target without `accept_exfiltration = true`"),
         "{}",
         got.all()
     );
@@ -552,6 +560,102 @@ fn credential_and_session_refusals(delegation: Delegation) {
             "{}",
             got.all()
         );
+    }
+}
+
+/// A private run through the command the run action calls: it launches
+/// with both keys, the read token and the policy job's binding, and is
+/// refused before the agent starts without the acceptance or the read
+/// token, with evidence uploaded while the agent runs, or without the
+/// binding or against it.
+#[test]
+fn a_private_run_launches_only_as_its_policy_job_bound_it() {
+    let proxy = Proxy::start();
+    proxy.admit_unproven();
+    let config = own_config(&plain(&proxy));
+    let evidence = config.replace("[sandbox]", "[session]\nupload-evidence = true\n[sandbox]");
+    let own = Some(None);
+    // The name, whether the policy is private and whether it accepts the
+    // risk, the binding (`Some(None)` for the policy's own repository),
+    // the configuration, whether there is a read token, and a part of the
+    // refusal if it is refused.
+    let cases: [(_, _, Option<Option<&str>>, &str, _, _); 7] = [
+        ("bound", (true, true), own, &config, true, None),
+        (
+            "unaccepted",
+            (true, false),
+            own,
+            &config,
+            true,
+            Some("without `accept_exfiltration = true`"),
+        ),
+        (
+            "live evidence",
+            (true, true),
+            own,
+            &evidence,
+            true,
+            Some("session.upload-evidence"),
+        ),
+        (
+            "no read token",
+            (true, true),
+            own,
+            &config,
+            false,
+            Some("read token"),
+        ),
+        (
+            "unbound",
+            (true, true),
+            None,
+            &config,
+            true,
+            Some("no --private-repo came with it"),
+        ),
+        (
+            "bound to another",
+            (true, true),
+            Some(Some("local/other")),
+            &config,
+            true,
+            Some("is not the private policy's repository"),
+        ),
+        (
+            "public, bound",
+            (false, false),
+            own,
+            &config,
+            true,
+            Some("the policy is not private"),
+        ),
+    ];
+    for (name, (private, accept), binding, config, token, want) in cases {
+        let job = Job::new(&format!("private-{}", name.replace([' ', ','], "-")));
+        job.own_repository();
+        let mut policy = job.json("policy.json");
+        policy["private"] = json!(private);
+        policy["accept_exfiltration"] = json!(accept);
+        job.write("policy.json", &policy.to_string());
+        let mut command = job.own_command(config);
+        if token {
+            command.env(GITHUB_TOKEN_VAR, "fixture-read-token");
+        } else {
+            command.env_remove(GITHUB_TOKEN_VAR);
+        }
+        if let Some(binding) = binding {
+            let repo = policy["repo"].as_str().unwrap();
+            command.arg("--private-repo").arg(binding.unwrap_or(repo));
+        }
+        let got = Finished::of(command.output().unwrap());
+        match want {
+            None => assert_eq!(got.code, Some(EXIT_SUCCESS), "{name}: {}", got.all()),
+            Some(want) => {
+                assert_eq!(got.code, Some(EXIT_ERROR), "{name}: {}", got.all());
+                assert!(got.stderr.contains(want), "{name}: {}", got.all());
+                assert!(!job.path(HOME_DIR).exists(), "{name}");
+            }
+        }
     }
 }
 

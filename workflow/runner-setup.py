@@ -18,8 +18,17 @@ def main():
             policy = json.load(source)
         # The caller checkout is present even when the target is elsewhere.
         # Missing visibility is not evidence that either source is public.
-        if os.environ.get('CALLER_PRIVATE') != 'false' or policy.get('private', False) is not False:
-            sys.exit('the agent job refuses a private or unknown caller/target')
+        # A private caller runs only the private policy `policy` admitted
+        # with every bounds file's accept_exfiltration
+        # (docs/private-repositories.md), the decision `run` makes too.
+        caller = os.environ.get('CALLER_PRIVATE')
+        public = caller == 'false' and policy.get('private', False) is False \
+            and policy.get('accept_exfiltration', False) is False
+        accepted = caller == 'true' and policy.get('private') is True \
+            and policy.get('accept_exfiltration') is True
+        if not (public or accepted):
+            sys.exit('the agent job refuses a private or unknown caller/target without '
+                     'private = true and accept_exfiltration = true in every bounds file')
         # agentic-job.yml passes neither credential on, whichever user the
         # agent is, so `run` would have none: refused here, before setup.
         if config.get('inference', {}).get('register') == 'api-key' or config.get('mcp'):

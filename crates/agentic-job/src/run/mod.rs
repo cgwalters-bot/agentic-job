@@ -180,6 +180,12 @@ pub struct Args {
     /// passes it when its `runner-gate` input is true
     #[arg(long, requires = "runner_home")]
     pub runner_gate: bool,
+    /// The repository of a private run, as the policy job named it (its
+    /// `private-repo` output), not the policy file: a private policy
+    /// without it or with another, or it with a public policy, is refused
+    /// before the agent starts
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub private_repo: Option<String>,
 }
 
 /// Everything a run is, checked before anything is started or spent.
@@ -535,29 +541,51 @@ fn separate_tokens(key: Option<&str>, token: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// What a private run (docs/private-repositories.md) needs of this
-/// machine before it clones: the proxy, with a policy that holds the
-/// sandbox to its allowlist and git fetch writes
-/// ([`crate::sandbox::egress::check_private_policy`]); and the job's read
-/// token, the only credential its clone gets. Each refusal names what is
-/// missing.
-fn check_private(
-    proxy: bool,
-    installed_policy: impl FnOnce() -> Result<()>,
-    token: bool,
-) -> Result<()> {
+/// What a private run (docs/private-repositories.md) needs before it
+/// clones: no evidence uploaded while the agent runs, and the job's read
+/// token, the only credential its clone gets. Nothing limits where its
+/// agent connects, so neither the egress proxy nor its policy is required.
+/// Each refusal names what is missing.
+fn check_private(token: bool, live_evidence: bool) -> Result<()> {
+    // The action checks visibility again before it uploads; evidence sent
+    // while the agent runs would precede that check.
     ensure!(
-        proxy,
-        "a private run needs the egress proxy (egress.proxy): without it the sandbox's network \
-         is open"
+        !live_evidence,
+        "a private run uploads no evidence while the agent runs (session.upload-evidence): \
+         its repository could turn public before the check that precedes the upload"
     );
-    installed_policy()?;
     ensure!(
         token,
         "a private run needs the job's read token ({}, github-reads) to clone its repository",
         agent::GITHUB_TOKEN_VAR
     );
     Ok(())
+}
+
+/// Whether the policy file and BINDING, the policy job's word that the
+/// run is private and for which repository, agree. The check before
+/// upload trusts only the binding, as the agent can rewrite the file: a
+/// caller that passed none, or one the file contradicts, is refused here,
+/// before the agent starts, not after it. That check guards against a
+/// repository turned public by accident; the agent, the same user, could
+/// still tamper with it.
+fn check_private_binding(policy: &policy::Policy, binding: Option<&str>) -> Result<()> {
+    match (policy.private, binding) {
+        (false, None) => Ok(()),
+        (true, Some(repo)) if repo == policy.repo => Ok(()),
+        (true, None) => bail!(
+            "the policy is private, but no --private-repo came with it: pass the policy job's \
+             `private-repo` output to the run action's `private-repo` input \
+             (docs/private-repositories.md)"
+        ),
+        (true, Some(repo)) => bail!(
+            "--private-repo {repo:?} is not the private policy's repository {:?}",
+            policy.repo
+        ),
+        (false, Some(repo)) => {
+            bail!("--private-repo {repo:?} names a private run, but the policy is not private")
+        }
+    }
 }
 
 /// What a run asks for that holds only where its agent is a second user.
@@ -608,9 +636,10 @@ fn refuse_without_second_user(asks: SecondUserAsks) -> Result<()> {
         ),
         (
             asks.private,
-            "a private target: the egress proxy holds the runner's user only under \
-             egress.write-policy, and even then with the runner's own Actions-service writes, \
-             so the agent could send its source to another repository's artifacts",
+            "a private target without `accept_exfiltration = true` in every bounds file: the \
+             egress proxy holds the runner's user only under egress.write-policy, and even then \
+             with the runner's own Actions-service writes, so the agent could send its source \
+             to another repository's artifacts",
         ),
         (
             asks.child,
@@ -798,12 +827,15 @@ impl Plan {
                     })
                     .ok()
             });
+        check_private_binding(&policy, args.private_repo.as_deref())?;
         if policy.private {
-            check_private(
-                config.egress.proxy,
-                crate::sandbox::egress::check_installed_private,
-                github_token()?.is_some(),
-            )?;
+            check_private(github_token()?.is_some(), upload_evidence)?;
+            // policy.yml refuses it first; the fetches of a review's
+            // history and head carry no read token.
+            ensure!(
+                args.review_head.is_none(),
+                "a private run cannot be an exact-head review yet (docs/private-repositories.md)"
+            );
         }
         if let Some(head) = &args.review_head {
             clone::check_review_head(&policy, head)?;
@@ -883,7 +915,7 @@ impl Plan {
             ),
             front: endpoint.as_ref().is_some_and(|endpoint| endpoint.front),
             mcp: mcp.is_some(),
-            private: policy.private,
+            private: policy.private && !policy.private_run_admitted(),
             child: child.is_some(),
         })?;
         let sandbox = Sandbox::own(&config, home)?;
@@ -2089,37 +2121,6 @@ pub fn run(args: &Args) -> Result<Exit> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A private run starts only with every condition, and each refusal
-    /// names the one that is missing.
-    #[test]
-    fn private_runs_need_the_proxy_its_allowlist_and_a_read_token() {
-        // The name, whether there is a proxy, the refusal of its policy if
-        // it has one, whether there is a token, and a part of the refusal
-        // if it is refused.
-        let cases = [
-            ("all", true, None, true, None),
-            ("no proxy", false, None, true, Some("egress.proxy")),
-            (
-                "the policy is refused",
-                true,
-                Some("not the allowlist"),
-                true,
-                Some("not the allowlist"),
-            ),
-            ("no token", true, None, false, Some("read token")),
-        ];
-        for (name, proxy, refusal, token, want) in cases {
-            let installed = || refusal.map_or(Ok(()), |refusal| Err(anyhow::anyhow!(refusal)));
-            match (check_private(proxy, installed, token), want) {
-                (Ok(()), None) => {}
-                (Err(err), Some(want)) => {
-                    assert!(format!("{err:#}").contains(want), "{name}: {err:#}");
-                }
-                (result, _) => panic!("{name}: {result:?}"),
-            }
-        }
-    }
 
     /// Without a sandbox user, each thing that needs one is refused by
     /// name, and a run that asks for none of them goes ahead.

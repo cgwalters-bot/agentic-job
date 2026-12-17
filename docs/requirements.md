@@ -33,7 +33,7 @@ toolchain, and inference service.
 | --- | --- |
 | Host privileges | With host lockdown, later steps lose root. This does not isolate processes running under the same user account. The agent can read that user's files and credentials and interfere with the process supervising it, including its logs and local limits. |
 | Read and inference access | The GitHub workflow forwards a read token by default. Set `github-reads: false` to stop forwarding it, not to isolate same-user CI state. The [inference run token](inference.md), when used, is reachable by the agent. |
-| Repository visibility | Runner execution requires a public target; the reusable agent workflow also requires a public caller. [Private-target policy](private-repositories.md) does not override these restrictions. |
+| Repository visibility | Runner execution requires a public target and, in the reusable agent workflow, a public caller, unless every bounds file sets both `private = true` and `accept_exfiltration = true` for the calling repository; such a [private run](private-repositories.md) does not prevent exfiltration. |
 | Network access | Host setup makes the [egress write policy](secure-host.md#the-egress-write-policy-for-an-agent-job) opt-in, but agent runs with the proxy enabled require it. It restricts writes, not all traffic, and on GitHub it permits runner writes to the Actions service. An allowed read request can still carry data out. |
 | Cleanup | Stopping the agent does not guarantee that every process it started has stopped. Discard the runner after the job. Do not rely on it for availability or for protecting other workloads on the same machine. |
 

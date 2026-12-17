@@ -1279,6 +1279,7 @@ mod tests {
             commit_author: None,
             push_repo: None,
             private: false,
+            accept_exfiltration: false,
             allowed_domains: crate::policy::link_domains().to_vec(),
             allow_http: Vec::new(),
             memory: None,

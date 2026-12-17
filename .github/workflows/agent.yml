@@ -188,9 +188,13 @@ jobs:
         run: |
           agentic-job review history --output .agentic-job/review-history.json ||
             { rm -f .agentic-job/review-history.json; echo '::warning::the review runs without its earlier reviews'; }
-      # No caller code may run with open egress while private source is in
-      # this checkout, including when the requested target is public.
-      # Only the runner's user is refused what needs a second user.
+      # A private checkout is admitted only for a private policy whose
+      # bounds accept exfiltration (docs/private-repositories.md), never
+      # when the requested target is public. Only the runner's user is
+      # refused what needs a second user.
+      # TODO(agentic-job#5669): stronger runner egress filtering for
+      # private repositories comes later; until then nothing limits where
+      # a private run's agent connects.
       - name: Admit the runner-user configuration
         env:
           CALLER_PRIVATE: ${{ toJSON(github.event.repository.private) }}
@@ -267,6 +271,7 @@ jobs:
         uses: ./.agentic-job-source/run # zizmor: ignore[self-repository] Execute the policy-selected source checkout, not the caller repository.
         with:
           runner-home: ${{ format('{0}/agent-home', runner.temp) }}
+          private-repo: ${{ fromJSON(inputs.policy).private-repo }}
           github-token: ${{ inputs.github-reads && github.token || '' }}
           runner-gate: ${{ inputs.runner-gate }}
           inference-run-token: ${{ secrets.INFERENCE_RUN_TOKEN }}

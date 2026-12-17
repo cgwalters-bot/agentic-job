@@ -17,14 +17,16 @@
 #
 # What makes it a private run (docs/private-repositories.md): policy.yml
 # admits the repository only as the calling repository and passes
-# `--private`, which allow.toml opts into and which keeps the comment in
-# this repository; the agent was the sandbox user, behind config.toml's
-# egress allowlist, with the job's token, which reads only this
-# repository; check holds the one comment to DIGEST_ISSUE.
+# `--private`, which allow.toml opts into, accepting exfiltration, and
+# which keeps the comment in this repository; the agent is the runner's
+# user, with the job's token, which reads only this repository; check
+# holds the one comment to DIGEST_ISSUE. config.toml's egress allowlist is
+# this caller's choice, not something a private run requires.
 #
-# Since the sandbox user was removed (agentic-job#2989) the agent is the
-# runner's user, and `run` refuses a private target: this caller fails at
-# its run step until a private run has a design without a second user.
+# `run` still refuses this job's `id-token: write`, which the runner's
+# user could use for any audience (agentic-job#2989): this caller fails at
+# its run step until it registers outside the agent's job, as
+# agentic-job.yml does.
 #
 # Three conditions are the operator's to establish before installing
 # it, and nothing here checks them:
@@ -92,7 +94,7 @@ jobs:
     timeout-minutes: 90
     # The job token, read only, is the one credential the clone and the
     # agent's GitHub reads get. `id-token` is for `run` to register at the
-    # inference proxy; the sandbox user never sees the request token.
+    # inference proxy, which `run` refuses (see the top of this file).
     permissions:
       contents: read
       issues: read
@@ -124,12 +126,12 @@ jobs:
         with:
           binary-artifact-id: ${{ needs.policy.outputs.binary-artifact-id }}
           policy-artifact-id: ${{ needs.policy.outputs.policy-artifact-id }}
-      # In place of agent.yml's admit step, which refuses every private
-      # run: this job is for the one policy marked private, on this
-      # repository, and for nothing else.
+      # In place of agent.yml's admit step: this job is for the one policy
+      # marked private with the risk accepted, on this repository, and for
+      # nothing else.
       - name: Admit the private run
         run: |
-          jq -e --arg repo "$GITHUB_REPOSITORY" '.private == true and .repo == $repo' .agentic-job/policy.json > /dev/null ||
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.private == true and .accept_exfiltration == true and .repo == $repo' .agentic-job/policy.json > /dev/null ||
             { echo "::error::this job runs only a private policy for $GITHUB_REPOSITORY"; exit 1; }
       # Placeholder: the deployment's join of the inference proxy's network
       # (a VPN or tailnet), as agent.yml's `network` step does, as root
@@ -160,13 +162,14 @@ jobs:
       - uses: ./.agentic-job-source/secure-host # zizmor: ignore[self-repository] Execute the policy-selected source checkout, not the caller repository.
         with:
           config: ${{ runner.temp }}/agentic-job-host.toml
-      # The agent as the runner's user, which `run` refuses for a private
-      # target (see the top of this file). No step follows it here.
+      # The agent as the runner's user, which `run` refuses beside
+      # `id-token: write` (see the top of this file). No step follows it here.
       - id: run
         timeout-minutes: 70
         uses: ./.agentic-job-source/run # zizmor: ignore[self-repository] Execute the policy-selected source checkout, not the caller repository.
         with:
           runner-home: ${{ runner.temp }}/agent-home
+          private-repo: ${{ needs.policy.outputs.private-repo }}
           github-token: ${{ github.token }}
 
   check:

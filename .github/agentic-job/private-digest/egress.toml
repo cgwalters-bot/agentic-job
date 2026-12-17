@@ -2,7 +2,8 @@
 # the binary's egress/policy.toml (config.toml beside this file names
 # it). Every allowed domain, and its subdomains, is a place the agent can
 # send the repository's source in a GET's path or query, so the list is
-# what the run needs and nothing else (docs/private-repositories.md).
+# what the run needs and nothing else. A private run does not require
+# this policy (docs/private-repositories.md).
 # The inference proxy is not here: on the tailnet the workflow's network
 # step joins, `egress.direct` reaches it around this proxy, and is a
 # destination to review in the same way. A broker on a public host would
@@ -25,8 +26,9 @@ allow = [
     "static.crates.io",
 ]
 
-# The only write a private run may keep: git fetch's POST. Any other rule
-# is a channel to whatever its endpoint stores, and `run` refuses one.
+# The only write this caller keeps: git fetch's POST. Any other rule is a
+# channel to whatever its endpoint stores. `run` requires none of this of
+# a private run, which does not prevent exfiltration.
 [[write]]
 name = "git fetch (smart HTTP)"
 why = "Cloning the repository POSTs to git-upload-pack; pushing (git-receive-pack) stays refused."

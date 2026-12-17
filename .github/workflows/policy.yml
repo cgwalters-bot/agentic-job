@@ -100,7 +100,7 @@ on:
         type: boolean
         default: false
       repo:
-        description: The repository the agent works on, OWNER/NAME on github.com; it must be public, or the calling repository where the bounds set `private = true` (docs/private-repositories.md)
+        description: The repository the agent works on, OWNER/NAME on github.com; it must be public, or the calling repository where every bounds file sets `private = true` and `accept_exfiltration = true` (docs/private-repositories.md)
         type: string
         required: true
       base:
@@ -417,6 +417,11 @@ on:
           The domains, comma-separated, whose links gh-aw keeps in what is posted, subdomains
           included: the policy's `allowed_domains`, every top-level domain
         value: ${{ jobs.policy.outputs.allowed-domains }}
+      private-repo:
+        description: >-
+          The repository of an admitted private run, the calling one; empty for a public run. The
+          agent job passes it to the run action's `private-repo`
+        value: ${{ jobs.policy.outputs.private-repo }}
       review-head:
         description: The exact review head resolved by the read-only policy job
         value: ${{ jobs.policy.outputs.review-head }}
@@ -538,6 +543,9 @@ jobs:
       comment-target: ${{ steps.request.outputs.comment-target }}
       issue: ${{ steps.request.outputs.issue }}
       allowed-domains: ${{ steps.request.outputs.allowed-domains }}
+      # Only a private target passes `--private`, which the binary admits
+      # or the job fails.
+      private-repo: ${{ steps.visibility.outputs.private == 'true' && inputs.repo || '' }}
       push-item: ${{ inputs.push-item }}
       review-head: ${{ steps.event.outputs.review-head || steps.dispatch-review.outputs.review-head }}
       source-repository: ${{ job.workflow_repository }}
@@ -656,9 +664,9 @@ jobs:
       # is the calling repository and private: its logs and artifacts are
       # its collaborators' alone and the job token reads it. The policy
       # step passes `--private`, which the binary refuses unless every
-      # bounds file sets `private = true`; the agent configuration is
-      # cloned without a credential and stays public
-      # (docs/private-repositories.md).
+      # bounds file sets `private = true` and `accept_exfiltration = true`;
+      # the agent configuration is cloned without a credential and stays
+      # public (docs/private-repositories.md).
       - name: Check that the repositories are public
         id: visibility
         env:
@@ -668,7 +676,7 @@ jobs:
         run: |
           set -f
           name='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
-          refuse() { echo "::error::$1 cannot be confirmed to be public; private runs are refused unless the target is the calling repository and the bounds set private = true, because run evidence can disclose source. See docs/private-repositories.md in the agentic-job source"; exit 1; }
+          refuse() { echo "::error::$1 cannot be confirmed to be public; private runs are refused unless the target is the calling repository and every bounds file sets private = true and accept_exfiltration = true, because run evidence can disclose source. See docs/private-repositories.md in the agentic-job source"; exit 1; }
           visibility() {
             gh api "repos/$1" --jq 'if .private == false and .visibility == "public" then "public"
               elif .private == true and .visibility == "private" then "private" else "unknown" end' || echo unknown
@@ -875,6 +883,8 @@ jobs:
           EVENT: ${{ inputs.event }}
           REVIEW_ITEM: ${{ inputs.review-item }}
           REVIEW: ${{ inputs.review }}
+          REVIEW_HEAD: ${{ inputs.review-head }}
+          REVIEW_DRAFT_CLASSIFIER: ${{ inputs.review-draft-classifier && 'true' || '' }}
           CONTEXT_REPOS: ${{ inputs.context }}
           ADVISORY: ${{ inputs.advisory }}
           EXTERNAL_RECEIPT: ${{ inputs.external-receipt }}
@@ -908,8 +918,12 @@ jobs:
             set -- "$@" --continuation-run-id "$GITHUB_RUN_ID" --continuation-attempt "$GITHUB_RUN_ATTEMPT"
           fi
           # A private run names where its outputs go, for the binary to
-          # hold them to its own repository.
+          # hold them to its own repository. An exact-head review is
+          # refused: `run` fetches its history and head without the read
+          # token the private clone gets.
           if [ "$PRIVATE" = true ]; then
+            [ "$REVIEW" != true ] && [ -z "$REVIEW_ITEM$REVIEW_HEAD$REVIEW_DRAFT_CLASSIFIER" ] ||
+              { echo '::error::a private run cannot be a review yet: run it without review, review-item, review-head or review-draft-classifier (docs/private-repositories.md)'; exit 1; }
             set -- "$@" --private
             [ -n "$PUSH_ITEM" ] || set -- "$@" --output-repo "${OUTPUT_REPO:-$GITHUB_REPOSITORY}"
           fi

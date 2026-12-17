@@ -525,8 +525,9 @@ Built:
   refusals stay, and `a_session_run_talks_to_its_operator_and_hands_back` in
   [run.rs](../crates/agentic-job/tests/run.rs) starts `run` with `listen`.
 - [runner-setup.py](../workflow/runner-setup.py) admits `session.listen`;
-  its test admits it on and off and still refuses it beside a private
-  caller or target, `api-key` or `[mcp]`.
+  its test admits it on and off, beside a private caller only where the
+  policy accepts exfiltration (docs/private-repositories.md), and still
+  refuses it beside `api-key` or `[mcp]`.
 - `network.rs` no longer writes the bridge's rules for the empty
   `sandbox_uids` set.
 - The documentation says `session.listen` is taken and what it gives the

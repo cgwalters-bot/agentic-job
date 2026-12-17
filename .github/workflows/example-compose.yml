@@ -168,7 +168,11 @@ jobs:
       # ---- End of your privileged steps. ----
       # As agent.yml does, after your privileged steps: refuses what the
       # runner's user cannot hold for the agent (an API key, an MCP
-      # credential, a session) and a private repository.
+      # credential, a session) and a private repository whose bounds do
+      # not accept exfiltration.
+      # TODO(agentic-job#5669): stronger runner egress filtering for
+      # private repositories comes later; until then nothing limits where
+      # a private run's agent connects.
       - name: Admit the runner-user configuration
         env:
           CALLER_PRIVATE: ${{ toJSON(github.event.repository.private) }}
@@ -209,6 +213,9 @@ jobs:
         uses: ./.agentic-job-source/run # zizmor: ignore[self-repository] Execute the policy-selected source checkout, not the caller repository.
         with:
           runner-home: ${{ runner.temp }}/agent-home
+          # Whether the run is private, from the policy job: `run` refuses
+          # a policy.json that says otherwise.
+          private-repo: ${{ needs.policy.outputs.private-repo }}
           # The job's own read-only token expires when the job ends.
           github-token: ${{ github.token }}
       # ---- Your later steps go here. They run as the runner's user, the ----

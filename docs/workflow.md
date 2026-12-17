@@ -63,7 +63,9 @@ separate jobs on separate machines. The apply job's additional checks are
    what may be uploaded. The job holds nothing the agent may not read:
    read-only permissions, no `id-token`, no secret but the run token.
    `run` refuses what would need a second user there: `api-key`, an MCP
-   server, a private target, fronting and a child agent. A session
+   server, a private target unless its bounds
+   [accept exfiltration](private-repositories.md#opting-in), fronting and
+   a child agent. A session
    (`session: true`) is taken: the agent can attach to its own bridge
    ahead of the operator, which denies the operator the chat, and its
    writes still wait for check and apply
@@ -553,6 +555,7 @@ jobs:
         uses: ./.agentic-job-source/run
         with:
           runner-home: ${{ runner.temp }}/agent-home
+          private-repo: ${{ needs.policy.outputs.private-repo }}
           github-token: ${{ github.token }}
       # Your later steps: the runner's user, without root.
       # Use /usr/local/libexec/agentic-job if you need the full CLI;
@@ -744,7 +747,7 @@ action's own refusals are its documentation's.
 | apply-token / Check SAFE_OUTPUTS_PAT | `require-safe-outputs-pat`, the secret, `output-repo` | `workflow/apply-token.cjs` | a missing or unusable PAT, before the agent runs | yes |
 | register / The policy call is this workflow's commit, Register the run | the policy outputs, step debug logging | `agentic-job.yml`; `src/run/register.rs` | a call whose pieces are not one commit; a run with step debug logging on, which would print the token | the commit yes; the logging no |
 | agent / prepare | the policy outputs, `run.json`, `task.md` | `prepare/action.yml` (Require trusted upload IDs, The policy call is this action's commit, Write what the run is called) | non-numeric upload IDs; a version skew; an empty task | yes, except the skew |
-| agent / Admit the runner-user configuration | the calling repository's visibility, `policy.json`'s `private`, `config.toml`, `agent-user` | `workflow/runner-setup.py` `admit` | a private or unknown caller or target; `inference.register = "api-key"` or `[mcp.NAME]`, whose credentials the workflow does not pass; with `agent-user: runner`, `host.check.before-agent` or `setup.tools`, which need a second user | the configuration yes; `agent-user` is not a policy input |
+| agent / Admit the runner-user configuration | the calling repository's visibility, `policy.json`'s `private` and `accept_exfiltration`, `config.toml`, `agent-user` | `workflow/runner-setup.py` `admit` | a private or unknown caller or target, unless both fields are true for a private caller; `inference.register = "api-key"` or `[mcp.NAME]`, whose credentials the workflow does not pass; with `agent-user: runner`, `host.check.before-agent` or `setup.tools`, which need a second user | the configuration yes; `agent-user` is not a policy input |
 | agent / Check inference proxy reachability | `config.toml`'s proxy URL, the runner's network | `src/secure_host/inference.rs` `check` | a malformed URL; a proxy the runner cannot reach by TCP | the URL yes; the reach no |
 | agent / The host's configuration | `config.toml` | `src/config/checked.rs` `check_host` | the host checks the policy job already made (a repeat) | yes |
 | agent / secure-host | the host configuration | `secure-host/action.yml` | the removed inputs; a backslash or multi-line string in the host configuration | yes |
@@ -753,14 +756,14 @@ action's own refusals are its documentation's.
 | run / The policy call is this action's commit, Read the run's settings | `run.json` | `run/action.yml` | a version skew; a setting with a line break in it | the line break yes |
 | run / Install the built-in scripted session | `fake-profile`, `agent-user` | `run/action.yml` | an unknown profile (a repeat); a profile with the sandbox user | the profile yes |
 | run / Refuse a GitHub token that can write | the token given to the agent | `run/action.yml` | a token GitHub rejects or a classic token with a write scope | no |
-| run / Run the agent | `config.toml`, `policy.json`, `task.md`, `meta.json`, `run.json`, `--runner-home`, the tokens, the installed egress policy, the output directory | `src/run/mod.rs` `Plan::load` (`config.check` again), `run_id`, `watch_item`, the task's size (`MAX_TASK_BYTES`) and emptiness, `check_private`, `refuse_without_second_user`, `separate_tokens`; `src/run/clone.rs` `check`, `check_review_head`; `src/run/upload.rs` `refuse_earlier_results`; `src/policy.rs` `Policy::load` | the configuration and policy checks again; a bad run id; an item or API URL that is not one; an oversized or blank task; a private run without proxy, policy or token; with `--runner-home`, `id-token`, `api-key`, `inference.front`, `[mcp]`, a private target, `before-agent`, `setup.tools` or `[child-agent]`; a key equal to the agent's GitHub token; a bad checkout name, ref or clone URL; a review head on a non-analysis run; earlier results in the output directory | the configuration, policy, task and review head yes; `agent-user`, the tokens, the host and the directory no |
-| run / Check again that the repositories are public | the repositories' visibility after the agent worked | `run/action.yml` | a repository that became private | no, by design |
+| run / Run the agent | `config.toml`, `policy.json`, `task.md`, `meta.json`, `run.json`, `--runner-home`, `private-repo`, the tokens, the output directory | `src/run/mod.rs` `Plan::load` (`config.check` again), `run_id`, `watch_item`, the task's size (`MAX_TASK_BYTES`) and emptiness, `check_private_binding`, `check_private`, `refuse_without_second_user`, `separate_tokens`; `src/run/clone.rs` `check`, `check_review_head`; `src/run/upload.rs` `refuse_earlier_results`; `src/policy.rs` `Policy::load` | the configuration and policy checks again; a bad run id; an item or API URL that is not one; an oversized or blank task; a `policy.json` whose privacy or repository `private-repo` does not match; a private run without the read token, or with `[session] upload-evidence`; with `--runner-home`, `id-token`, `api-key`, `inference.front`, `[mcp]`, a private target without `accept_exfiltration`, `before-agent`, `setup.tools` or `[child-agent]`; a key equal to the agent's GitHub token; a bad checkout name, ref or clone URL; a review head on a non-analysis run; earlier results in the output directory | the configuration, policy, task and review head yes; `agent-user`, the tokens, the host and the directory no |
+| run / Check again that the repositories are public | the repositories' visibility after the agent worked | `run/action.yml` | a repository that became private, or a private run's target that became public | no, by design |
 | run / upload | what the agent produced | `src/run/upload.rs` | an upload with a secret or private key in it | no |
 | check, apply | the agent's outputs, the forge | `check.yml`, `apply.yml`, `src/check/`, `crates/safe-outputs/src/check/` | outputs outside the policy; `create_check_run` for another repository; a push to another repository; a partial run with nothing to mark partial | `create_check_run` and the push repository yes; the rest no |
 
 What refuses after `secure-host` on inputs the policy job had: the
 configuration-only rules of `runner-setup.py admit` (`api-key`, `[mcp]`;
-a private target), `lock-runner` off, a line break in a `run.json`
+a private caller or target without `accept_exfiltration`), `lock-runner` off, a line break in a `run.json`
 setting, a task over 256 KiB or blank (the policy job checks only that
 it is not empty), the repeated configuration and policy checks in `run`,
 the item of `watch-item`, an unknown `fake-profile`, and in apply

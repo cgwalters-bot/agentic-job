@@ -96,7 +96,7 @@ on:
         type: boolean
         default: false
       repo:
-        description: The repository the agent works on, OWNER/NAME on github.com; it must be public, or the calling repository where the bounds set `private = true` (docs/private-repositories.md)
+        description: The repository the agent works on, OWNER/NAME on github.com; it must be public, or the calling repository where every bounds file sets `private = true` and `accept_exfiltration = true` (docs/private-repositories.md)
         type: string
         required: true
       base:
@@ -259,7 +259,8 @@ on:
           Hold the agent job's every process after secure-host, the agent's included, to the egress
           proxy's write rules (egress.write-policy, docs/secure-host.md#the-egress-write-policy-for-an-agent-job):
           writes only where a rule allows and to the inference proxy. The agent keeps
-          the runner's own Actions-service writes, so a private caller or target stays refused.
+          the runner's own Actions-service writes, so a private caller or target stays refused
+          unless every bounds file sets `private` and `accept_exfiltration` (docs/private-repositories.md).
           False leaves it to the `config` file, where it is on unless the file sets it or turns
           egress.proxy off, since the agent is the runner's user (agentic-job#2989)
         type: boolean

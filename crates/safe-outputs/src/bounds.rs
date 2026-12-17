@@ -89,6 +89,12 @@ pub struct Bounds<Trigger = toml::Table> {
     /// (docs/private-repositories.md).
     #[serde(default)]
     pub private: bool,
+    /// With `private`, in every bounds file: the run goes ahead although
+    /// nothing stops the agent sending what it reads out through CI
+    /// storage, a web address or DNS. `private` alone is still refused
+    /// (docs/private-repositories.md).
+    #[serde(default)]
+    pub accept_exfiltration: bool,
     /// No longer used, and accepted so that a bounds file naming it still
     /// reads: links to every public host are kept ([`crate::link_domains`]).
     #[serde(default)]
@@ -761,6 +767,8 @@ pub fn intersect(mut policy: Policy, other: Policy) -> Result<Policy, Vec<String
     policy
         .allow_http
         .retain(|host| allows_http(&other.allow_http, host));
+    // Each file's compile refused a private run without it.
+    policy.accept_exfiltration &= other.accept_exfiltration;
     if policy.forge != other.forge {
         return Err(vec![format!(
             "the bounds files name different forges: {:?} and {:?}",

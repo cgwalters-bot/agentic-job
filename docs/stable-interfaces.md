@@ -173,7 +173,7 @@ The opt-in `[commit] refuse-build-caches` setting applies only to
 [working-tree handbacks](safe-outputs.md#what-the-agent-does).
 
 The bounds file has these top-level keys: `hosts`, `allow_http`, `repos`,
-`item_sources`, `bases`, `private`, `max_outputs`, `max_patch_bytes`, `max_patch_files`,
+`item_sources`, `bases`, `private`, `accept_exfiltration`, `max_outputs`, `max_patch_bytes`, `max_patch_files`,
 `protected`, `commit_author`, `native_handlers` and `dedupe`, the tables
 `[unprotected_files]` and
 [`[provenance]`](safe-outputs.md#provenance-footer), and exactly one forge section: `[github]`, `[gitlab]`

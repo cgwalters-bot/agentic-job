@@ -936,6 +936,10 @@ pub struct Policy {
     /// conditions of docs/private-repositories.md before it clones.
     #[serde(default, skip_serializing_if = "is_false")]
     pub private: bool,
+    /// A private run whose every bounds file set `accept_exfiltration`:
+    /// see [`Self::private_run_admitted`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub accept_exfiltration: bool,
     /// What check and apply give gh-aw as `GH_AW_ALLOWED_DOMAINS`:
     /// [`link_domains`], or empty, leaving gh-aw its own
     /// [`crate::GH_AW_LINK_DOMAINS`], in a policy written by hand.
@@ -1515,6 +1519,14 @@ pub const MAX_PATCH_ARTIFACT_BYTES: u64 = 64 << 20;
 pub const MAX_REPLACEMENT_ARTIFACT_BYTES: u64 = 4 << 20;
 
 impl Policy {
+    /// The one decision every check that refuses a private run makes
+    /// (docs/private-repositories.md): `policy` set both fields only where
+    /// every bounds file set `private` and `accept_exfiltration`, and the
+    /// workflows' shell checks test the same two fields.
+    pub fn private_run_admitted(&self) -> bool {
+        self.private && self.accept_exfiltration
+    }
+
     pub fn patch_read_limit(&self) -> u64 {
         self.max_patch_bytes
             .map_or(MAX_PATCH_ARTIFACT_BYTES, |max| {
@@ -1573,6 +1585,10 @@ impl Policy {
         if let Some(continuation) = &self.continuation {
             continuation.validate(self)?;
         }
+        ensure!(
+            self.private || !self.accept_exfiltration,
+            "accept_exfiltration is only for a private run"
+        );
         if let Some(base) = &self.stack_base {
             ensure!(
                 self.forge == Forge::Github

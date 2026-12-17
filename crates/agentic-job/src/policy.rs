@@ -84,6 +84,22 @@ const ITEM_SOURCE_OUTPUTS: &[&str] = &[CREATE_PULL_REQUEST, NOOP, "missing_tool"
 /// goes to, and agentic-job publish posts it only once that push is made.
 const OWN_PULL_REQUEST_COMMENT: &str = "add_comment";
 
+/// The output types a private run is refused, by name and in `all`, as
+/// they publish beyond the repository's readers whatever its visibility.
+/// Every other type writes only to the run's own repository, which
+/// `compile` holds the output and item repositories to, or nowhere; the
+/// two that carry a patch are refused by their fork below.
+const NOT_FOR_A_PRIVATE_RUN: &[(&str, &str)] = &[
+    (
+        UPDATE_PROJECT,
+        "its project can be read outside the repository",
+    ),
+    (
+        safe_outputs::document::TYPE,
+        "a gist, secret or public, can be read outside the repository",
+    ),
+];
+
 /// The forge whose private-repository rules a bounds file's `push_repo`
 /// leaves as they are (docs/private-repositories.md).
 const GITHUB_HOST: &str = "github.com";
@@ -203,7 +219,7 @@ pub struct Args {
     #[arg(long, value_name = "REPO", allow_hyphen_values = true)]
     pub item_repo: Option<String>,
     /// The repository could not be confirmed public: refused unless every
-    /// bounds file sets `private = true`
+    /// bounds file sets `private = true` and `accept_exfiltration = true`
     #[arg(long)]
     pub private: bool,
 }
@@ -520,6 +536,12 @@ impl Admit for Bounds {
                 errors.push(format!(
                     "repo {repo:?} is not public, and the bounds do not set `private = true`"
                 ));
+            } else if !self.accept_exfiltration {
+                errors.push(format!(
+                    "repo {repo:?} is not public, and the bounds set `private = true` without \
+                     `accept_exfiltration = true`: nothing stops the agent sending what it reads \
+                     out (docs/private-repositories.md)"
+                ));
             }
             if !output_repo.is_some_and(|output_repo| output_repo.eq_ignore_ascii_case(repo)) {
                 errors.push(format!(
@@ -539,6 +561,12 @@ impl Admit for Bounds {
         let no_change = kind == Kind::Analysis;
         // What apply could not do with the credential it will hold: asked
         // for, it is refused here, not after an agent ran for it.
+        let not_private = |output: &str| {
+            NOT_FOR_A_PRIVATE_RUN
+                .iter()
+                .find(|(name, _)| private && *name == output)
+                .map(|(_, why)| *why)
+        };
         let needs_token = |output: &str| {
             NOT_FOR_THE_JOB_TOKEN
                 .iter()
@@ -563,9 +591,8 @@ impl Admit for Bounds {
                             && matches!(*output, CREATE_PULL_REQUEST | PUSH_TO_PULL_REQUEST_BRANCH))
                     })
                     .filter(|output| *output != other_carrier)
-                    .filter(|output| {
-                        !(private && (carries_patch(output) || *output == UPDATE_PROJECT))
-                    })
+                    .filter(|output| !(private && carries_patch(output)))
+                    .filter(|output| not_private(output).is_none())
                     .filter(|output| needs_token(output).is_none()),
             );
         } else {
@@ -673,15 +700,11 @@ impl Admit for Bounds {
                 )
             })
         }));
-        // A project's fields are read by the project's audience, which no
-        // check here confines to the private repository's: refused until
-        // that destination can be bounded, as patches are below.
-        if private && types.contains(&UPDATE_PROJECT) {
-            errors.push(format!(
-                "a private run can't {UPDATE_PROJECT}: its project can be read outside the \
-                 repository"
-            ));
-        }
+        // Refused until their destinations can be bounded to the private
+        // repository's readers, as patches are below.
+        errors.extend(types.iter().filter_map(|output| {
+            not_private(output).map(|why| format!("a private run can't {output}: {why}"))
+        }));
         for carrier in [CREATE_PULL_REQUEST, PUSH_TO_PULL_REQUEST_BRANCH] {
             if no_change && types.contains(&carrier) {
                 errors.push(format!(
@@ -956,6 +979,8 @@ impl Admit for Bounds {
             provenance_footer: self.provenance_footer().map(str::to_owned),
             push_repo: push_repo.filter(|_| to_fork).map(str::to_owned),
             private,
+            // Admitted private, so this file set both keys.
+            accept_exfiltration: private,
             allowed_domains: link_domains().to_vec(),
             memory: self.memory().cloned(),
             test_evidence: self.test_evidence().cloned(),
@@ -4172,9 +4197,11 @@ max_patch_files = 10
                 None,
             ),
         ];
+        // A file that opts in sets both keys.
         let with = |private: bool| {
             let mut bounds = Bounds {
                 private,
+                accept_exfiltration: private,
                 ..bounds()
             };
             bounds.outputs_mut().unwrap().insert(
@@ -4197,6 +4224,7 @@ max_patch_files = 10
             match (compiled, want) {
                 (Ok(policy), None) => {
                     assert_eq!(policy.private, request.private, "{name}");
+                    assert_eq!(policy.private_run_admitted(), request.private, "{name}");
                     assert!(
                         !request.private || policy.safe_outputs.patch_carrier().is_none(),
                         "{name}"
@@ -4209,7 +4237,9 @@ max_patch_files = 10
                     let json = serde_json::to_value(&policy).unwrap();
                     // Absent unless set, so a public run's policy.json is
                     // what it was before the setting.
-                    assert_eq!(json.get("private").is_some(), request.private, "{name}");
+                    for key in ["private", "accept_exfiltration"] {
+                        assert_eq!(json.get(key).is_some(), request.private, "{name}: {key}");
+                    }
                     let loaded: Policy = serde_json::from_value(json).unwrap();
                     assert_eq!(loaded, policy, "{name}");
                 }
@@ -4222,8 +4252,18 @@ max_patch_files = 10
                 (result, _) => panic!("{name}: {result:?}"),
             }
         }
-        let bounds: Bounds = toml::from_str(&format!("private = true\n{BOUNDS}")).unwrap();
-        assert!(bounds.private && !self::bounds().private);
+        let bounds: Bounds = toml::from_str(&format!(
+            "private = true\naccept_exfiltration = true\n{BOUNDS}"
+        ))
+        .unwrap();
+        assert!(bounds.private && bounds.accept_exfiltration);
+        assert!(!self::bounds().private && !self::bounds().accept_exfiltration);
+        // A policy.json that accepts the risk of a run that is not private
+        // was not written by `policy`.
+        let mut json = serde_json::to_value(with(false).compile(&request()).unwrap()).unwrap();
+        json["accept_exfiltration"] = true.into();
+        let policy: Policy = serde_json::from_value(json).unwrap();
+        assert!(policy.validate().is_err());
     }
 
     /// Off GitHub, a private run may open a pull request when every bounds
@@ -4348,6 +4388,7 @@ max_patch_files = 10
             let with = |push_repo: Option<&str>| {
                 let private = Bounds {
                     private: true,
+                    accept_exfiltration: true,
                     ..bounds()
                 };
                 let mut bounds = match push_repo {

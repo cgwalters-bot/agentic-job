@@ -18,7 +18,8 @@ what has been tested and where.
 Host hardening does not hide [credentials from code running as the same
 user](sandbox.md#keep-credentials-and-publishing-separate). An egress write
 policy is not a read allowlist; see [network access](sandbox.md#network-access).
-The runner-mode launch refuses [private targets](private-repositories.md).
+The runner-mode launch refuses [private targets](private-repositories.md)
+unless every bounds file accepts that exfiltration is not prevented.
 
 ### External host isolation
 

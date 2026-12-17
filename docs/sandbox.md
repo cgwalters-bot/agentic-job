@@ -96,7 +96,7 @@ probe coverage and failure diagnosis.
 Assume an agent can be induced to follow instructions in an issue, log, or
 checkout. Do not place anything in its job that it must not read. `run` refuses
 identity-token request credentials, inference provider keys, MCP credentials,
-`inference.front`, private targets, and `[child-agent]` with the runner-user
+`inference.front`, private targets that do not [accept exfiltration](private-repositories.md#opting-in), and `[child-agent]` with the runner-user
 model. The [run token](workflow.md#the-run-token) is for the agent to use.
 In an [interactive session](../specs/session.md), the agent can take the
 connection slot before the operator. The session bridge does not authorize

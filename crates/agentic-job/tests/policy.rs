@@ -642,18 +642,46 @@ fn unprotected_files_rules_hold_to_the_checkout_destination() {
 }
 
 /// `--private` reaches the bounds: refused unless the caller's and the
-/// organization's files both set `private = true`, and then recorded.
+/// organization's files both set `private = true` and
+/// `accept_exfiltration = true`, and then recorded.
 #[test]
 fn a_private_request_needs_every_bounds_file_to_opt_in() {
     let temp = tempfile::tempdir().unwrap();
     let opted = temp.path().join("private.toml");
+    let unaccepted = temp.path().join("unaccepted.toml");
     let shipped = std::fs::read_to_string(data("allow.toml")).unwrap();
-    std::fs::write(&opted, format!("private = true\n{shipped}")).unwrap();
+    std::fs::write(
+        &opted,
+        format!("private = true\naccept_exfiltration = true\n{shipped}"),
+    )
+    .unwrap();
+    std::fs::write(&unaccepted, format!("private = true\n{shipped}")).unwrap();
+    let accepted = temp.path().join("accepted.toml");
+    std::fs::write(&accepted, format!("accept_exfiltration = true\n{shipped}")).unwrap();
+    let no_acceptance = "without `accept_exfiltration = true`";
     // The bounds file, the organization's, the outputs, the exit status
     // and a part of the refusal.
     for (allow, org, outputs, code, refusal) in [
         (&opted, None, "noop", 0, ""),
         (&data("allow.toml"), None, "noop", 1, "private = true"),
+        (&unaccepted, None, "noop", 1, no_acceptance),
+        (
+            &unaccepted,
+            Some(unaccepted.clone()),
+            "noop",
+            1,
+            no_acceptance,
+        ),
+        (&opted, Some(unaccepted.clone()), "noop", 1, no_acceptance),
+        (&unaccepted, Some(opted.clone()), "noop", 1, no_acceptance),
+        // The acceptance alone admits nothing private.
+        (
+            &accepted,
+            Some(accepted.clone()),
+            "noop",
+            1,
+            "do not set `private = true`",
+        ),
         (
             &opted,
             Some(data("allow.toml")),
@@ -694,15 +722,81 @@ fn a_private_request_needs_every_bounds_file_to_opt_in() {
         if code == 0 {
             let policy: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(policy["private"], true);
+            assert_eq!(policy["accept_exfiltration"], true);
         } else {
             assert!(output.stdout.is_empty());
             assert!(stderr.contains(refusal), "{stderr}");
         }
     }
-    // Opting in admits a private run; it does not mark a public one.
-    let output = policy(&opted, &[]);
-    let policy: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(policy.get("private").is_none(), "{policy}");
+    // Opting in admits a private run, and neither key marks a public one.
+    for allow in [&opted, &accepted] {
+        let output = policy(allow, &[]);
+        assert!(output.status.success(), "{output:?}");
+        let policy: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(policy.get("private").is_none(), "{policy}");
+        assert!(policy.get("accept_exfiltration").is_none(), "{policy}");
+    }
+}
+
+/// A gist can be read outside the repository whatever its visibility, so
+/// a private run is refused `document` by name and `all` leaves it out,
+/// though the bounds allow it to public runs.
+#[test]
+fn a_private_run_publishes_no_document() {
+    let temp = tempfile::tempdir().unwrap();
+    let allow = temp.path().join("private.toml");
+    let shipped = std::fs::read_to_string(data("allow.toml")).unwrap();
+    std::fs::write(
+        &allow,
+        format!(
+            "private = true\naccept_exfiltration = true\nnative_handlers = [\"document\"]\n{}",
+            shipped.replace(
+                "[github.outputs]\n",
+                "[github.outputs]\ndocument = { max = 1, document = { public = true } }\n"
+            )
+        ),
+    )
+    .unwrap();
+    for (private, outputs, refusal) in [
+        (true, "document,noop", Some("a private run can't document")),
+        (true, "all", None),
+        (false, "all", None),
+    ] {
+        let mut command = Command::new(BIN);
+        command.arg("policy").arg("--allow").arg(&allow);
+        for (flag, value) in REQUEST {
+            let value = match *flag {
+                "--outputs" => outputs,
+                // No patch to hand back: `all` then means no carrier.
+                "--kind" => "analysis",
+                _ => value,
+            };
+            command.args([flag, value]);
+        }
+        if private {
+            command.args(["--private", "--output-repo", "example-org/example-repo"]);
+        }
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let case = format!("private {private}, {outputs}");
+        match refusal {
+            Some(refusal) => {
+                assert_eq!(output.status.code(), Some(1), "{case}: {stderr}");
+                assert!(stderr.contains(refusal), "{case}: {stderr}");
+            }
+            None => {
+                assert_eq!(output.status.code(), Some(0), "{case}: {stderr}");
+                let policy: Value = serde_json::from_slice(&output.stdout).unwrap();
+                let outputs = &policy["safe_outputs"];
+                assert!(outputs.get("add_comment").is_some(), "{case}: {policy}");
+                assert_eq!(
+                    outputs.get("document").is_some(),
+                    !private,
+                    "{case}: {policy}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

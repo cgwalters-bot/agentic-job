@@ -2,13 +2,16 @@
 # one comment, on one issue, in the private repository the workflow runs
 # in. Replace OWNER/PRIVATE-REPO with that repository. policy.yml reads
 # only this file; where an organization's bounds file is also given
-# (`agentic-job policy --org-allow`), it has to set `private = true` too
+# (`agentic-job policy --org-allow`), it has to set both keys below too
 # (docs/private-repositories.md).
 
-# Admit a target that is not public. `policy --private` still refuses
+# Admit a target that is not public, accepting that nothing stops the
+# agent sending what it reads out through CI storage, a web address or
+# DNS. `private = true` alone is refused. `policy --private` still refuses
 # one that is not the calling repository, outputs anywhere else, and a
 # patch or a project update.
 private = true
+accept_exfiltration = true
 
 hosts = ["github.com"]
 repos = ["OWNER/PRIVATE-REPO"]

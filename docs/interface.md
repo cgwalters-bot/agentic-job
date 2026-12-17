@@ -102,7 +102,7 @@ write-policy = true
 | `host.create-user`, `host.user`, `host.groups`, `host.allow-existing-user`, `host.filesystem-view`, `host.check.before-agent`, or `setup.tools` | Delete the keys, even if set to `false`. The same applies under the `[sandbox]` alias for host keys. |
 | `agent-user: sandbox` | Remove it from the workflow inputs; `run` requires `--runner-home`. |
 | `register = "api-key"`, `[mcp.NAME]`, `[child-agent]`, or `inference.front` | Remove these settings; runner mode does not support them. |
-| OIDC request credentials in the run job or a private target | Do not launch in that context. Register separately when using OIDC, and use a public target. A policy opt-in does not grant launch support. |
+| OIDC request credentials in the run job, or a private target without `accept_exfiltration` | Do not launch in that context. Register separately when using OIDC, and use a public target or [opt in to an unprotected private run](private-repositories.md#opting-in); `private = true` alone does not grant launch support. |
 
 ## Files written
 

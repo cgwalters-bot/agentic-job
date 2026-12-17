@@ -693,6 +693,7 @@ mod tests {
             commit_author: None,
             push_repo: None,
             private: false,
+            accept_exfiltration: false,
             allowed_domains: Vec::new(),
             allow_http: Vec::new(),
             memory: None,

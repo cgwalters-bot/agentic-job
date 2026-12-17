@@ -28,6 +28,15 @@ inputs:
       controls, no `github-token` and no inference but `external`. Off by default
       until a hosted runner passes it; any value but `true` or `false` stops the step
     default: "false"
+  private-repo:
+    description: >-
+      The policy job's `private-repo` output, passed from the workflow expression: the repository
+      of an admitted private run, empty for a public one. `run` refuses to start the agent unless
+      it matches policy.json, and the check before upload reads it, never the workspace's
+      policy.json, which the agent can write. That check guards against a repository turned
+      public by accident, not against the agent, which runs as the same user and could tamper
+      with it
+    default: ""
   github-token:
     description: >-
       Read-only GitHub token the agent gets as GH_TOKEN, for gh and the API; empty gives it none.
@@ -200,6 +209,8 @@ runs:
           { echo '::error::run.json is not one line per setting'; exit 1; }
         jq -r 'to_entries[] | "\(.key)=\(.value)"' "$JOB_DIR/run.json" | tee -a "$GITHUB_OUTPUT"
         python3 -c 'import tomllib; c = tomllib.load(open("/etc/agentic-job/config.toml", "rb")); print("upload_evidence=" + str(c.get("session", {}).get("upload-evidence") is True).lower())' | tee -a "$GITHUB_OUTPUT"
+        ! jq -e '.private == true and .accept_exfiltration == true' "$JOB_DIR/policy.json" > /dev/null ||
+          echo 'Private run: exfiltration is not prevented. Nothing limits where the agent connects: text it reads could make it send what it knows to any host, through CI storage or DNS (docs/private-repositories.md).' >> "$GITHUB_STEP_SUMMARY"
     # `[session] upload-evidence`: the runner gives its artifact service to
     # JavaScript actions only, so this one hands it, masked, to `run`, which
     # passes no ACTIONS_* variable to the agent. The agent is this job's
@@ -272,6 +283,9 @@ runs:
         AGENTIC_JOB_INFERENCE_RUN_TOKEN: ${{ inputs.inference-run-token }}
         RUNNER_HOME: ${{ inputs.runner-home }}
         RUNNER_GATE: ${{ inputs.runner-gate }}
+        # `run` refuses, before the agent starts, a policy.json whose
+        # privacy this does not match.
+        PRIVATE_REPO: ${{ inputs.private-repo }}
         # Empty unless the configuration asks for evidence while the agent
         # runs (the step above); `run` names each snapshot after the prefix.
         ACTIONS_RUNTIME_TOKEN: ${{ steps.evidence.outputs.token }}
@@ -283,6 +297,7 @@ runs:
         state=0
         [ -z "$REVIEW_HEAD" ] || set -- --review-head "$REVIEW_HEAD"
         [ -z "$WATCH_ITEM" ] || set -- "$@" --watch-item "$WATCH_ITEM"
+        [ -z "$PRIVATE_REPO" ] || set -- "$@" --private-repo "$PRIVATE_REPO"
         # What agent.yml's `review-history` wrote, for a review.
         [ -z "$REVIEW_HEAD" ] || [ ! -e "$JOB_DIR/review-history.json" ] || set -- "$@" --review-history "$JOB_DIR/review-history.json"
         # The policy job's binary, which prepare downloaded: the secure-host
@@ -348,19 +363,25 @@ runs:
     # while the agent works. This credential stays with the runner user,
     # and in a session with whoever attaches: the caller must grant reads only
     # (specs/session.md#a-listening-job-holds-only-read-scopes).
-    # A policy the binary marked private admitted the calling repository,
-    # private, as its target; that target may stay so, nothing else.
+    # A private run, as the policy job's `private-repo` says, not the
+    # agent-writable policy.json, admitted the calling repository, private,
+    # as its target; that target must still be private, so that evidence
+    # of a run that saw it private is not uploaded where it has turned
+    # public by accident. Nothing else may be private. This is no boundary
+    # against the agent: it runs as the same user as this step and could
+    # tamper with it (docs/private-repositories.md#what-stays-open).
     - name: Check again that the repositories are public
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
         JOB_DIR: ${{ inputs.job-dir }}
+        PRIVATE_REPO: ${{ inputs.private-repo }}
         REPO: ${{ steps.settings.outputs.repo }}
         REPOS: ${{ steps.settings.outputs.agent_config_repo }}
       run: |
         name='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
         [[ "$REPO" =~ $name ]] || { echo '::error::run requires a public target repository name'; exit 1; }
-        refuse() { echo "::error::$1 cannot be confirmed to be public; private runs are refused unless the target is the calling repository and the bounds set private = true, because run evidence can disclose source. See docs/private-repositories.md in the agentic-job source"; exit 1; }
+        refuse() { echo "::error::$1 cannot be confirmed to be ${2:-public}; private runs are refused unless the target is the calling repository and every bounds file sets private = true and accept_exfiltration = true, because run evidence can disclose source. See docs/private-repositories.md in the agentic-job source"; exit 1; }
         # The REST API with curl, not gh, which a runner need not have (RHEL
         # has it only in EPEL). The token goes on stdin, not on a command
         # line other users could read; -q leaves out any ~/.curlrc.
@@ -415,12 +436,26 @@ runs:
           limited=$1
           ! delay=$(rate_wait)
         }
-        private=$(jq -r --arg repo "$REPO" 'if .private == true and .repo == $repo then "true" else "false" end' "$JOB_DIR/policy.json")
+        # A private policy.json with no `private-repo` fails closed: its
+        # caller passed nothing, or the agent rewrote the file.
+        if [ -n "$PRIVATE_REPO" ]; then
+          private=true
+          [ "$REPO" = "$PRIVATE_REPO" ] || refuse "$REPO" "the private run's repository $PRIVATE_REPO"
+        else
+          private=false
+          jq -e '.private != true' "$JOB_DIR/policy.json" > /dev/null ||
+            { echo '::error::policy.json is marked private, but the private-repo input names no private run; refusing upload'; exit 1; }
+        fi
         set -f
         # One pass over every repository; fails when one is rate-limited.
         check() {
           visibility "$REPO" || return 1
-          [ "$answer" = public ] || { [ "$answer/$private" = private/true ] && [ "$REPO" = "$GITHUB_REPOSITORY" ]; } || refuse "$REPO"
+          if [ "$private" = true ]; then
+            [ "$answer" = private ] && [ "$REPO" = "$GITHUB_REPOSITORY" ] ||
+              refuse "$REPO" "private still, as when its private run was admitted"
+          else
+            [ "$answer" = public ] || refuse "$REPO"
+          fi
           for repo in $REPOS; do
             [[ "$repo" =~ $name ]] || { echo "::error::not a repository name: $repo"; exit 1; }
             visibility "$repo" || return 1
