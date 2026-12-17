@@ -52,6 +52,7 @@ pub mod key_check;
 pub mod launch;
 pub mod log;
 pub mod mcp;
+pub mod postmortem;
 mod prices;
 pub mod probe;
 pub(crate) mod public_addresses;
@@ -1790,6 +1791,8 @@ struct Signals {
     terminate: tokio::signal::unix::Signal,
     interrupt: tokio::signal::unix::Signal,
     hangup: tokio::signal::unix::Signal,
+    /// What is reported on the first SIGTERM; none to report nothing.
+    report: Option<postmortem::Report>,
 }
 
 impl Signals {
@@ -1799,6 +1802,7 @@ impl Signals {
             terminate: listen(SignalKind::terminate())?,
             interrupt: listen(SignalKind::interrupt())?,
             hangup: listen(SignalKind::hangup())?,
+            report: None,
         })
     }
 
@@ -1812,12 +1816,19 @@ impl Signals {
     }
 
     /// WORK's result, or the signal that came first. WORK is dropped
-    /// then: what it started is the caller's to stop.
+    /// then: what it started is the caller's to stop. A SIGTERM starts
+    /// the report, which `postmortem::print` writes at the very end.
     async fn or<T>(&mut self, work: impl Future<Output = T>) -> Result<T, &'static str> {
-        tokio::select! {
-            done = work => Ok(done),
-            name = self.next() => Err(name),
+        let name = tokio::select! {
+            done = work => return Ok(done),
+            name = self.next() => name,
+        };
+        if name == "SIGTERM"
+            && let Some(report) = self.report.take()
+        {
+            report.start();
         }
+        Err(name)
     }
 }
 
@@ -1863,6 +1874,10 @@ async fn end_run(run: Arc<Run>, work: &Path) -> Result<Settled> {
 /// behind outside its process group runs until the job ends.
 async fn supervise(plan: Plan) -> Result<Exit> {
     let mut signals = Signals::new()?;
+    signals.report = plan.sample_resources.is_some().then(|| postmortem::Report {
+        work: plan.sandbox.home.join(clone::WORK_DIR),
+        out: plan.out.clone(),
+    });
     let plan = Arc::new(plan);
     let shared = Arc::new(Shared::default());
 

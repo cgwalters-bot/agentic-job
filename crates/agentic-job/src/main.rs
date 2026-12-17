@@ -24,7 +24,7 @@ fn main() -> ExitCode {
     } else {
         Cli::parse().command.run()
     };
-    match result {
+    let code = match result {
         Ok(code) => code.into(),
         Err(err) => {
             eprintln!(
@@ -33,5 +33,8 @@ fn main() -> ExitCode {
             );
             ExitCode::from(exit::ERROR)
         }
-    }
+    };
+    // After how the run ended is said, so that it cannot hold that up.
+    agentic_job::run::postmortem::print();
+    code
 }

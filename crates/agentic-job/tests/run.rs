@@ -4609,6 +4609,12 @@ fn a_signal_ends_the_run_and_the_agent() {
             "{case}: {}",
             got.all()
         );
+        // Without `sample-resources`, no report.
+        assert!(
+            !got.stderr.contains("SIGTERM report"),
+            "{case}: {}",
+            got.all()
+        );
         let left = processes_in(&job.path(HOME_DIR));
         assert!(left.is_empty(), "{case}: {left:?}");
         assert_eq!(proxy.run_states(), ["finished"], "{case}: {}", got.all());
@@ -4619,6 +4625,250 @@ fn a_signal_ends_the_run_and_the_agent() {
             got.all()
         );
     }
+}
+
+/// Where a debug build of `run` takes the SIGTERM report's helpers from.
+const POSTMORTEM_HELPERS: &str = "AGENTIC_JOB_TEST_POSTMORTEM_HELPERS";
+/// A standard error pipe this small, with nobody reading it and all but
+/// `PIPE_ROOM` taken, holds what a run says (about 450 bytes) but not
+/// the report too (about 900).
+const SMALL_PIPE: usize = 4096;
+const PIPE_ROOM: usize = 768;
+/// Where the report's fake `systemctl` notes the unit it was asked about.
+const SYSTEMCTL_ASKED: &str = "systemctl-asked";
+
+/// The unit a report from this process asks the system manager about:
+/// the outermost service or scope of its cgroup, none outside any.
+fn outer_system_unit() -> Option<String> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    path.split('/')
+        .find(|part| part.ends_with(".service") || part.ends_with(".scope"))
+        .map(str::to_owned)
+}
+
+/// JOB's `run`, with `sample-resources` if SAMPLE and JOURNALCTL as the
+/// report's `journalctl`, stopped by SIGTERM once the agent's tool has
+/// started. Its standard error is a pipe, of `SMALL_PIPE` bytes with all
+/// but ROOM of them taken if there is a ROOM. Nothing reads its output
+/// before it has exited: what it wrote, and how long after the signal it
+/// exited.
+fn stopped_by_sigterm(
+    job: &Job,
+    sample: bool,
+    journalctl: &str,
+    room: Option<usize>,
+) -> (Finished, Duration) {
+    use std::os::unix::fs::PermissionsExt;
+
+    // It notes the unit it is asked about, its last argument.
+    let systemctl = format!(
+        "#!/bin/sh\nfor unit; do :; done\nprintf '%s\\n' \"$unit\" > {}\n\
+         printf 'ActiveState=active\\nSubState=new-state\\nResult=success\\nExecMainStatus=0\\n'\n",
+        job.path(SYSTEMCTL_ASKED).display()
+    );
+    let proxy = Proxy::start();
+    proxy.admit_unproven();
+    job.own_repository();
+    let started = job.path("tool-started");
+    job.script(&json!([{"execute": {
+        "title": "Bash",
+        "command": format!("touch {} && exec sleep 60", started.display()),
+    }}]));
+    std::fs::create_dir(job.path("fakes")).unwrap();
+    for (name, script) in [
+        ("journalctl", journalctl),
+        ("systemctl", systemctl.as_str()),
+    ] {
+        let path = format!("fakes/{name}");
+        job.write(&path, script);
+        std::fs::set_permissions(job.path(&path), PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let (read, write) = rustix::pipe::pipe().unwrap();
+    let taken = room.map_or(0, |room| SMALL_PIPE - room);
+    if room.is_some() {
+        rustix::pipe::fcntl_setpipe_size(&write, SMALL_PIPE).unwrap();
+        assert_eq!(
+            rustix::io::write(&write, &vec![b'.'; taken]).unwrap(),
+            taken
+        );
+    }
+    let sample = if sample {
+        "[session]\nsample-resources = true\n"
+    } else {
+        ""
+    };
+    let config = format!("{}{sample}", own_config(&plain(&proxy)));
+    let mut child = job
+        .own_command(&config)
+        .env(POSTMORTEM_HELPERS, job.path("fakes"))
+        .stderr(write)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the tool never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pid = rustix::process::Pid::from_child(&child);
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let signalled = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if signalled.elapsed() > Duration::from_secs(30) {
+            child.kill().unwrap();
+            panic!("still running 30s after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let took = signalled.elapsed();
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    std::fs::File::from(read).read_to_end(&mut stderr).unwrap();
+    stderr.drain(..taken);
+    let got = Finished::of(Output {
+        status,
+        stdout,
+        stderr,
+    });
+    assert_eq!(got.code, Some(EXIT_FAILURE), "{}", got.all());
+    assert!(got.stderr.contains("stopped by SIGTERM"), "{}", got.all());
+    assert!(
+        processes_in(&job.path(HOME_DIR)).is_empty(),
+        "{}",
+        got.all()
+    );
+    (got, took)
+}
+
+/// With `sample-resources`, a SIGTERM has `run` print counts and states,
+/// never a journal message, after it has said how the run ended; what it
+/// could not read in time, it says.
+#[test]
+fn a_sigterm_report_counts_what_happened_before_the_run_ends() {
+    const SECRET: &str = "backup-recovery-passphrase-0123456789";
+    const HOST: &str = "db7.corp.internal";
+    const STOPPING: &str = "entries about units stopping: 1, the last at 2026-12-17T15:00:00Z";
+    let oom = r#"{"MESSAGE":"Out of memory: Killed process 42","__REALTIME_TIMESTAMP":"1797519500000000"}"#;
+    let journal = format!(
+        "#!/bin/sh\n\
+         echo '{{\"MESSAGE\":\"Stopping backup with {SECRET} on {HOST}\",\"__REALTIME_TIMESTAMP\":\"1797519600000000\"}}'\n\
+         echo '{oom}'\n"
+    );
+    // 4 MiB of entries of 1 KiB, newline and all, then one more.
+    let full = format!(
+        "#!/bin/sh\nyes '{{\"MESSAGE\":\"{}\"}}' | head -n 4096\necho '{oom}'\n",
+        "x".repeat(1009)
+    );
+    // (the case, the fake journalctl, what the report says of the journal)
+    let cases = [
+        (
+            "report",
+            journal.as_str(),
+            &[
+                "journal: 2 root and kernel entries of this boot read, newest first",
+                "entries about OOM kills: 1, the last at 2026-12-17T14:58:20Z",
+                STOPPING,
+            ][..],
+        ),
+        (
+            "refused",
+            "#!/bin/sh\necho 'No journal files were opened' >&2\nexit 1\n",
+            &["journal: not read (exit status: 1)"],
+        ),
+        (
+            "incomplete",
+            &format!("#!/bin/sh\necho '{oom}'\nexit 1\n"),
+            &[
+                "journal: 1 root and kernel entries of this boot read, newest first, \
+                 incomplete (exit status: 1)",
+                "entries about OOM kills: 1, the last at 2026-12-17T14:58:20Z",
+            ],
+        ),
+        (
+            "full",
+            full.as_str(),
+            &[
+                "journal: 4096 root and kernel entries of this boot read, newest first, \
+                 cut at 4 MiB",
+                "entries about OOM kills: 0",
+            ],
+        ),
+        ("hang", "#!/bin/sh\nexec sleep 60\n", &["journal: not read"]),
+    ];
+    for (case, journalctl, want) in cases {
+        let job = Job::new(case);
+        let (got, _) = stopped_by_sigterm(&job, true, journalctl, None);
+        let report: Vec<&str> = got
+            .stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("SIGTERM report: "))
+            .collect();
+        assert!(report.len() > 4, "{case}: {}", got.all());
+        // Unless these tests run outside any systemd unit.
+        let asked = std::fs::read_to_string(job.path(SYSTEMCTL_ASKED)).ok();
+        match outer_system_unit() {
+            Some(unit) => {
+                assert_eq!(asked, Some(format!("{unit}\n")), "{case}");
+                assert_eq!(
+                    report[0], "outer system unit: active/other, result success, exit status 0",
+                    "{case}: {report:?}"
+                );
+            }
+            None => {
+                assert_eq!(asked, None, "{case}");
+                assert_eq!(
+                    report[0], "outer system unit: none, not in a systemd unit",
+                    "{case}: {report:?}"
+                );
+            }
+        }
+        for want in want {
+            assert!(
+                report.iter().any(|line| line.starts_with(want)),
+                "{case}: {want} in {report:?}"
+            );
+        }
+        let status = got.stderr.find("stopped by SIGTERM").unwrap();
+        assert!(
+            status < got.stderr.find("SIGTERM report: ").unwrap(),
+            "{case}: {}",
+            got.all()
+        );
+        for secret in [SECRET, HOST, "backup", "xxxx"] {
+            assert!(!got.all().contains(secret), "{case}: {}", got.all());
+        }
+    }
+}
+
+/// The report is the last thing `run` writes, and it does not wait on a
+/// standard error nobody reads: the run says how it ended and exits as
+/// soon as it would without the report.
+#[test]
+fn a_sigterm_report_never_holds_up_the_run() {
+    let journal = r#"#!/bin/sh
+echo '{"MESSAGE":"Out of memory: Killed process 42","__REALTIME_TIMESTAMP":"1797519500000000"}'
+"#;
+    let without = stopped_by_sigterm(&Job::new("without"), false, journal, Some(PIPE_ROOM));
+    let with = stopped_by_sigterm(&Job::new("with"), true, journal, Some(PIPE_ROOM));
+    assert!(
+        !with.0.stderr.contains("SIGTERM report"),
+        "{}",
+        with.0.all()
+    );
+    assert!(
+        with.1 < without.1 + Duration::from_millis(1500),
+        "{:?} with the report, {:?} without",
+        with.1,
+        without.1
+    );
 }
 
 /// Where a deployed session server finds its files, inside its container.

@@ -194,6 +194,31 @@ them in the archived log of a lost runner has not been checked. A run that ends
 also has them in `resources.jsonl` in its transcript, packed from memory; a
 run that ends before minute 40 has no such file. This is off by default.
 
+A caller has to set `sample-resources = true` to get a report when SIGTERM
+stops `run`. The signal starts the reads in the background, and `run` cleans
+up and says how the run ended as it would without them. Only then, as the
+last thing before it exits, does it print `SIGTERM report:` lines to its
+standard error, at most 2 KiB, with what was read within two seconds of the
+signal; it waits a quarter of a second at most on a standard error nobody
+reads. The report is best effort: it is lost whole when that standard error
+is full, or when the runner is killed while `run` cleans up. The job log is
+public, so the lines hold only numbers and fixed words, never text from the
+system: the state, result, exit status and memory use of the outermost unit
+`run` is in as the system manager has it (the runner's service, or for a
+runner that is a user service, its user manager `user@UID.service`), without
+its name and with a state systemd does not document as `other`; the host's
+memory; the free space where the agent works (the runner home's `work`
+directory) and where the supervisor writes (`--out`); and how many root and
+kernel entries of this boot's journal match an OOM kill, a unit stopping, a
+SIGTERM or shutdown request, the host shutting down or rebooting, or a
+network link going down, and when the last of each did. These are entries
+whose message matches, not events: one OOM kill can have several entries,
+and they don't show who stopped the runner. The newest 5000 entries are
+read, up to 4 MiB, and the report says when the read was cut short or
+`journalctl` failed. `systemctl` and `journalctl` are taken from `/usr/bin`
+or `/bin`, not from `PATH`. A fact not read in time is reported as not read,
+and nothing in the report changes how the run ends.
+
 A lost runner leaves no job log to download. To keep evidence from such a
 run, also set `upload-evidence = true` in `[session]`, which is off by default.
 While the agent runs, `run` then uploads a numbered artifact,

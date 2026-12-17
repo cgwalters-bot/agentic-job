@@ -209,7 +209,7 @@ fn stat_group(stat: &str) -> Option<i32> {
 }
 
 /// A `KEY: N kB` line of `/proc/meminfo` or `/proc/PID/status`.
-fn kib_field(text: &str, key: &str) -> Option<u64> {
+pub(crate) fn kib_field(text: &str, key: &str) -> Option<u64> {
     text.lines()
         .find_map(|line| line.strip_prefix(key))?
         .split_whitespace()
@@ -237,7 +237,7 @@ fn cpu_pressure(text: &str) -> Option<(f64, f64)> {
     Some((avg("avg10")?, avg("avg60")?))
 }
 
-fn free_mib(path: &Path) -> Option<u64> {
+pub(crate) fn free_mib(path: &Path) -> Option<u64> {
     let fs = rustix::fs::statvfs(path).ok()?;
     Some(fs.f_bavail.saturating_mul(fs.f_frsize) / MIB)
 }
