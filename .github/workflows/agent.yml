@@ -174,6 +174,22 @@ jobs:
         with:
           binary-artifact-id: ${{ fromJSON(inputs.policy).binary-artifact-id }}
           policy-artifact-id: ${{ fromJSON(inputs.policy).policy-artifact-id }}
+      # Only stock GitHub-hosted runs get the hosted default. Share the join
+      # decision with the network step so a joined runner keeps the ordinary
+      # configuration, including any explicit proxy setting.
+      - id: config
+        name: Select the agent configuration
+        env:
+          JOIN_NETWORK: ${{ inputs.network && hashFiles('.github/agentic-job/network/action.yml') != '' }}
+          HOSTED_DEFAULT: ${{ runner.environment == 'github-hosted' && !inputs.runner-gate }}
+        run: |
+          echo "join-network=$JOIN_NETWORK" >> "$GITHUB_OUTPUT"
+          if [[ "$HOSTED_DEFAULT" == true && "$JOIN_NETWORK" == false ]]; then
+            mv .agentic-job/config-github-hosted.toml .agentic-job/config.toml
+            echo 'Agent configuration mode: GitHub-hosted default'
+          else
+            echo 'Agent configuration mode: ordinary'
+          fi
       # With `review-history`: the pull request's earlier reviews, from the
       # forge with this job's read-only token, which the agent gets anyway,
       # by the policy job's binary before anything of the agent's runs. It
@@ -202,7 +218,7 @@ jobs:
       # job's commit (review.yml's base, never a pull request's head);
       # absent, nothing runs.
       - name: The caller's network step
-        if: ${{ inputs.network && hashFiles('.github/agentic-job/network/action.yml') != '' }}
+        if: ${{ steps.config.outputs.join-network == 'true' }}
         uses: ./.github/agentic-job/network # zizmor: ignore[self-repository] The caller's own action at the policy-decided commit.
         with:
           secret: ${{ secrets.NETWORK_SECRET }}

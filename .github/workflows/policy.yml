@@ -1104,7 +1104,7 @@ jobs:
           fi
           model=(--string agent.model="$MODEL")
           if [ "$EXACT_REVIEW" = true ]; then model=(--pool-model="$MODEL"); fi
-          "$JOB_DIR/bin/agentic-job" config "${review[@]}" ${CONFIG:+--from "$CONFIG"} --repo "$REPO" \
+          set -- "${review[@]}" ${CONFIG:+--from "$CONFIG"} --repo "$REPO" \
             --string agent.name="$AGENT" "${model[@]}" --string agent.config-repo="$CONFIG_REPO" \
             --string agent.config-ref="$CONFIG_REF" --string agent.config-path="$CONFIG_PATH" \
             --boolean agent.require-model="${REQUIRE_MODEL:-}" \
@@ -1118,9 +1118,18 @@ jobs:
             --boolean session.listen="$SESSION" --integer session.idle-minutes="$IDLE_MINUTES" \
             --list setup.packages="$PACKAGES" --list setup.npm="$NPM" \
             --list setup.agents="$AGENTS" --string setup.script="$SETUP" \
-            --boolean egress.write-policy="$WRITE_POLICY" \
-            > "$JOB_DIR/config.toml"
+            --boolean egress.write-policy="$WRITE_POLICY"
+          "$JOB_DIR/bin/agentic-job" config "$@" > "$JOB_DIR/config.toml"
           cat "$JOB_DIR/config.toml"
+          # What agent.yml's job takes instead on a GitHub-hosted runner
+          # without the launch gate: the egress proxy off unless the file or
+          # the write-policy input asks for it. Where this binary cannot
+          # write it, a copy of the file above keeps the proxy; it is always
+          # uploaded, so that no file of the caller's checkout stands in.
+          if ! "$JOB_DIR/bin/agentic-job" config --github-hosted "$@" > "$JOB_DIR/config-github-hosted.toml"; then
+            echo '::notice::the GitHub-hosted agent job keeps the egress proxy'
+            cp "$JOB_DIR/config.toml" "$JOB_DIR/config-github-hosted.toml"
+          fi
       # Trusted evidence is captured before the producer, never from proposals.
       # The fetch is unauthenticated and does not check out or execute code.
       - name: Capture opted-in public base secret evidence
@@ -1193,6 +1202,7 @@ jobs:
             .agentic-job/event.json
             .agentic-job/task.md
             .agentic-job/config.toml
+            .agentic-job/config-github-hosted.toml
             .agentic-job/public-base.json
             .agentic-job/run.json
             .agentic-job/dispatch-review.json

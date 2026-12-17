@@ -224,6 +224,24 @@ run with the egress proxy on requires it: `agentic-job config` turns it on
 when unset and refuses an explicit `false`. The workflow's
 `egress-write-policy` input requests it too.
 
+On a GitHub-hosted runner, a reusable workflow's agent job that does not
+join a caller network leaves the egress proxy off by default: its file
+sets `egress.proxy = false` unless
+the configuration sets `egress.proxy`, `egress.write-policy` or
+`egress.policy`, the `egress-write-policy` input is on, or the
+`runner-gate` input (dispatch's `RUNNER_GATE`) asks for the launch gate.
+To keep the proxy there, set `egress.proxy = true` in the configuration
+or use one of those inputs. A backend setting (`egress.rust-proxy`) alone
+does not opt in. Without the proxy the agent, and every step after
+secure-host, can send what it reads to any host, the job's read token included where
+`github-reads` passes it. The runner's user is still refused the
+metadata service (`host.deny-runner-metadata`), but no longer Azure's
+WireServer (168.63.129.16), IPv6, private addresses or ports other than
+80 and 443, which only the proxy's write policy refused. A job that joins
+a caller network keeps the ordinary configuration, including an explicit
+`egress.proxy = false`. Self-hosted runners, composed agent jobs, GitLab
+or Forgejo jobs, and direct `run` also keep their existing defaults.
+
 The policy holds the agent, the setup script and every later step. Because
 the agent is the runner's uid, it also gets the runner's own write rules:
 the Actions service, and PUTs to the artifact storage accounts listed in

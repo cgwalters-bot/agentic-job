@@ -130,6 +130,11 @@ Set these GitHub repository variables on the caller, not in the dispatch:
 | `INFERENCE_URL`, `INFERENCE_AUDIENCE` | Reachable broker URL and its configured GitHub OIDC audience. No provider API key on the runner. |
 | `RUNNER_GATE` | `true` (in any case) to start the agent only through the [launch gate](secure-host.md#the-runner-only-launch-gate), without the job's read token. No hosted runner passes it yet. |
 
+On a GitHub-hosted `AGENT_RUNNER` the agent job runs without the egress
+proxy unless `RUNNER_GATE` or the runner TOML (`egress.proxy = true`)
+asks for it; every other runner keeps it by default
+([the egress write policy](secure-host.md#the-egress-write-policy-for-an-agent-job)).
+
 The register and agent runners both need network access to the inference
 endpoint. See [broker configuration](workflow.md#broker-configuration-for-custom-callers)
 for admission and limits.

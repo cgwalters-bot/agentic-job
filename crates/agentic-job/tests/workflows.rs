@@ -4096,10 +4096,6 @@ fn caller_network_credentials_are_spent_before_the_agent() {
     let join = named_step(&doc, "The caller's network step");
     assert_eq!(join["uses"].as_str(), Some(network));
     assert_eq!(
-        join["if"].as_str(),
-        Some("${{ inputs.network && hashFiles('.github/agentic-job/network/action.yml') != '' }}")
-    );
-    assert_eq!(
         join["with"]["secret"].as_str(),
         Some("${{ secrets.NETWORK_SECRET }}")
     );

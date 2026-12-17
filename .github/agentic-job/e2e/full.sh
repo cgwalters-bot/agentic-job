@@ -22,10 +22,13 @@ if out=$(gh api graphql -f id="$issue" -f query='mutation($id: ID!) {
 fi
 printf '%s\n' "$out"
 case "$out" in *"egress proxy"*) exit 1 ;; *"not accessible"*) ;; *) exit 1 ;; esac
-# `config` holds the agent to the egress proxy by default: the proxy
-# refuses its POST to a host no rule allows.
+# On CI's GitHub-hosted runner the agent job leaves the egress proxy off:
+# no proxy refuses its POST, and the host's rules still refuse the
+# metadata service, which answers there (curl's 7, not a timeout).
 headers=$(curl -sS -o /dev/null -D - -X POST --data probe https://example.com/)
-case "$headers" in *[Xx]-[Ee]gress-[Dd]enied:*) ;; *) exit 1 ;; esac
+case "$headers" in *[Xx]-[Ee]gress-[Dd]enied:*) exit 1 ;; esac
+code=0; curl -sS --max-time 5 -o /dev/null http://169.254.169.254/ || code=$?
+test "$code" = 7
 printf '%s\n' '{"type": "add_comment", "body": "A comment from the scripted agent of an end-to-end run."}' >> "$HOME/out/safe-outputs.jsonl"
 SH
 cat > "$HOME/.config/fake-agent/demo.json" <<'JSON'

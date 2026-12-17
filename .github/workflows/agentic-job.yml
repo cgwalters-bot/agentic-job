@@ -268,7 +268,9 @@ on:
           writes only where a rule allows and to the inference proxy. The agent keeps
           the runner's own Actions-service writes, so a private caller or target stays refused.
           False leaves it to the `config` file, where it is on unless the file sets it or turns
-          egress.proxy off, since the agent is the runner's user (agentic-job#2989)
+          egress.proxy off, since the agent is the runner's user (agentic-job#2989); on a GitHub-hosted
+          agent runner the proxy is off, and writes go anywhere, unless the file, this input or
+          `runner-gate` asks for it
         type: boolean
         default: false
       output-repo:

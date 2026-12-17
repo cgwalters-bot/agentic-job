@@ -84,6 +84,11 @@ pub struct Args {
     /// the name
     #[arg(long, value_name = "ADDRESS")]
     pub inference_address: Option<String>,
+    /// For an agent job on a GitHub-hosted runner: `egress.proxy = false`
+    /// unless the file or a setting sets egress.proxy, egress.write-policy
+    /// or egress.policy
+    #[arg(long)]
+    pub github_hosted: bool,
 }
 
 /// The key of `setup.repo-packages` for a repository that has none.
@@ -237,6 +242,23 @@ fn hold_the_agent(table: &mut Table) -> Result<()> {
     Ok(())
 }
 
+/// `--github-hosted`: the reusable workflows' agent job on a GitHub-hosted
+/// runner leaves the egress proxy off, as `egress.proxy = false`, unless
+/// TABLE asks for it: by the proxy itself, its write policy or its
+/// policy file. Everywhere else an unset proxy keeps its default.
+fn proxy_off_unless_asked(table: &mut Table) -> Result<()> {
+    const ASKS: [&str; 3] = ["proxy", "write-policy", "policy"];
+    let egress = table.get("egress").and_then(Value::as_table);
+    if egress.is_none_or(|egress| ASKS.iter().all(|key| !egress.contains_key(*key))) {
+        set(
+            table,
+            &["egress".into(), "proxy".into()],
+            Value::Boolean(false),
+        )?;
+    }
+    Ok(())
+}
+
 /// `--prepared`: `[host.prepared]` in TABLE, in place of any there,
 /// from its run tables ([`Config::prepared`]).
 fn prepared(table: &mut Table) -> Result<()> {
@@ -346,6 +368,9 @@ fn compose(args: &Args) -> Result<String> {
             )?;
         }
     }
+    if args.github_hosted {
+        proxy_off_unless_asked(&mut table)?;
+    }
     hold_the_agent(&mut table)?;
     if args.prepared {
         prepared(&mut table)?;
@@ -430,6 +455,7 @@ mod tests {
             prepared: false,
             repo: None,
             inference_address: None,
+            github_hosted: false,
         }
     }
 
@@ -1195,6 +1221,39 @@ mod tests {
                 (Err(err), Err(want)) => assert!(format!("{err:#}").contains(want), "{err:#}"),
                 (got, want) => panic!("{args:?}: got {got:?}, wanted {want:?}"),
             }
+        }
+    }
+
+    /// What the agent job on a GitHub-hosted runner gets of the shipped
+    /// hosted file: the proxy off unless the write-policy input or the
+    /// file asks for it, and as before without `--github-hosted`.
+    #[test]
+    fn a_github_hosted_run_leaves_the_proxy_off_unless_asked() {
+        let hosted = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../.github/agentic-job/hosted.toml"
+        );
+        let asks = tempfile::NamedTempFile::new().unwrap();
+        let text = std::fs::read_to_string(hosted).unwrap();
+        std::fs::write(asks.path(), format!("{text}\n[egress]\nproxy = true\n")).unwrap();
+        let asks = asks.path().to_str().unwrap();
+        for (from, github_hosted, boolean, proxy) in [
+            (hosted, true, &[][..], false),
+            (hosted, false, &[], true),
+            (hosted, true, &["egress.write-policy="], false),
+            (hosted, true, &["egress.write-policy=true"], true),
+            (hosted, true, &["egress.proxy=true"], true),
+            (asks, true, &[], true),
+        ] {
+            let args = Args {
+                github_hosted,
+                boolean: settings(boolean),
+                ..args(Some(from), RUN, LIMITS, &[])
+            };
+            let config = composed(&args);
+            assert_eq!(config.egress.proxy, proxy, "{args:?}");
+            assert_eq!(config.egress.write_policy, proxy, "{args:?}");
+            assert!(config.sandbox.deny_runner_metadata(), "{args:?}");
         }
     }
 
