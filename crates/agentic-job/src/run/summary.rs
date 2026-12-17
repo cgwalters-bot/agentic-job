@@ -28,6 +28,7 @@ pub const SCHEMA: &str = "agent-run-summary/v1";
 pub const SUMMARY_FILE: &str = "summary.json";
 pub const MARKDOWN_FILE: &str = "summary.md";
 pub(super) const MODEL_DEPRECATION: &str = "model_deprecation";
+pub(super) const ITEM_WATCH_FAILED: &str = "item_watch_failed";
 /// `tokens_source`: counted by the inference proxy, which saw every
 /// request, or reported by the agent itself, which is only its word.
 const TOKENS_PRAXIS: &str = "praxis";
@@ -762,6 +763,12 @@ pub fn markdown(s: &Value) -> String {
     if let Some(notice) = s[MODEL_DEPRECATION].as_str() {
         out.splice(2..2, [notice.to_owned(), String::new()]);
     }
+    if s[ITEM_WATCH_FAILED] == true {
+        out.splice(2..2, [
+            "**Item watch:** The item could not be watched for at least part of this run. See the run log for details.".to_owned(),
+            String::new(),
+        ]);
+    }
     if let Some(models) = s["cost"]["estimated_models"]
         .as_object()
         .filter(|m| !m.is_empty())
@@ -1113,6 +1120,7 @@ mod tests {
             handed_back,
             reminded: false,
             no_handback: false,
+            item_watch_failed: false,
             stalls: 0,
             stall_retries: 0,
             provider_error: None,
@@ -1331,6 +1339,14 @@ mod tests {
                 "{n}"
             );
         }
+    }
+
+    #[test]
+    fn item_watch_failure_is_visible_in_the_job_summary() {
+        assert!(!markdown(&json!({})).contains("**Item watch:**"));
+        let mut summary = json!({});
+        summary[ITEM_WATCH_FAILED] = json!(true);
+        assert!(markdown(&summary).contains("The item could not be watched"));
     }
 
     /// The old tree's text, for a summary as the old tree wrote one.

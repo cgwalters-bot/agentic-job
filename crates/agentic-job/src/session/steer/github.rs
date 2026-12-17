@@ -30,6 +30,19 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// is the token's other users'.
 const LOW_QUOTA: u64 = 100;
 
+fn unknown_issuer(err: &ureq::Error) -> bool {
+    use tokio_rustls::rustls::{CertificateError, Error};
+    let err = match err {
+        ureq::Error::Rustls(err) => Some(err),
+        ureq::Error::Io(err) => err.get_ref().and_then(|err| err.downcast_ref()),
+        _ => None,
+    };
+    matches!(
+        err,
+        Some(Error::InvalidCertificate(CertificateError::UnknownIssuer))
+    )
+}
+
 /// An issue or pull request, as `OWNER/NAME#NUMBER`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -71,6 +84,8 @@ pub struct Watch {
     pub api: String,
     pub token: String,
     pub interval: Duration,
+    /// The installed egress proxy CA, if there is one.
+    pub proxy_roots: Option<ureq::tls::RootCerts>,
 }
 
 /// A changed payload and its validator; the poll only takes the validator
@@ -83,7 +98,8 @@ struct Changed {
 /// The GitHub watch's state between polls.
 pub struct Poller {
     watch: Watch,
-    http: ureq::Agent,
+    public_http: ureq::Agent,
+    proxy_http: Option<ureq::Agent>,
     /// Comments written before it are not updates.
     start: DateTime<Utc>,
     state: State,
@@ -97,15 +113,19 @@ pub struct Poller {
 
 impl Poller {
     pub fn new(watch: Watch) -> Self {
-        let http = ureq::Agent::config_builder()
-            .timeout_global(Some(REQUEST_TIMEOUT))
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .build()
-            .into();
+        let client = |roots| {
+            ureq::Agent::config_builder()
+                .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
+                .timeout_global(Some(REQUEST_TIMEOUT))
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .build()
+                .new_agent()
+        };
         Self {
+            public_http: client(ureq::tls::RootCerts::WebPki),
+            proxy_http: watch.proxy_roots.clone().map(client),
             watch,
-            http,
             // GitHub's times are in whole seconds.
             start: Utc::now().trunc_subsecs(0),
             state: State::new(),
@@ -148,17 +168,26 @@ impl Poller {
         etag: Option<&str>,
         delay: &mut Option<Duration>,
     ) -> Result<Option<Changed>> {
-        let mut request = self
-            .http
-            .get(url)
-            .header("Authorization", &format!("Bearer {}", self.watch.token))
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", API_VERSION)
-            .header("User-Agent", env!("CARGO_PKG_NAME"));
-        if let Some(etag) = etag {
-            request = request.header("If-None-Match", etag);
-        }
-        let mut response = request.call()?;
+        let call = |http: &ureq::Agent| {
+            let mut request = http
+                .get(url)
+                .header("Authorization", &format!("Bearer {}", self.watch.token))
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", API_VERSION)
+                .header("User-Agent", env!("CARGO_PKG_NAME"));
+            if let Some(etag) = etag {
+                request = request.header("If-None-Match", etag);
+            }
+            request.call()
+        };
+        // ureq cannot append certificates to WebPki. If the proxy CA is
+        // installed, try it first; only an unknown issuer permits one
+        // handshake with the usual roots, before any HTTP is sent.
+        let mut response = match self.proxy_http.as_ref().map(call) {
+            Some(Err(ref err)) if unknown_issuer(err) => call(&self.public_http),
+            Some(answer) => answer,
+            None => call(&self.public_http),
+        }?;
         let header = |name: &str| {
             response
                 .headers()
@@ -347,15 +376,27 @@ mod tests {
     type Answer = (u16, Vec<(&'static str, String)>, String);
 
     fn stub(issue: Vec<Answer>, comments: Vec<Answer>) -> Stub {
+        stub_with("http", issue, comments, |stream| stream)
+    }
+
+    fn stub_with<S: std::io::Read + Write>(
+        scheme: &str,
+        issue: Vec<Answer>,
+        comments: Vec<Answer>,
+        wrap: impl Fn(std::net::TcpStream) -> S + Send + 'static,
+    ) -> Stub {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let api = format!("http://{}", listener.local_addr().unwrap());
+        let api = format!("{scheme}://{}", listener.local_addr().unwrap());
         let heads = Arc::new(Mutex::new(Vec::new()));
         let recorded = heads.clone();
         std::thread::spawn(move || {
             let (mut issue_n, mut comments_n) = (0, 0);
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let Ok(stream) = stream else { return };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(wrap(stream));
                 let mut head = String::new();
                 loop {
                     let mut line = String::new();
@@ -363,6 +404,9 @@ mod tests {
                         break;
                     }
                     head.push_str(&line);
+                }
+                if head.is_empty() {
+                    continue;
                 }
                 let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
                 recorded.lock().unwrap().push(head);
@@ -382,18 +426,23 @@ mod tests {
                 }
                 out.push_str("\r\n");
                 out.push_str(body);
-                let _ = stream.write_all(out.as_bytes());
+                let _ = reader.get_mut().write_all(out.as_bytes());
             }
         });
         Stub { api, heads }
     }
 
     fn poller(api: &str) -> Poller {
+        poller_with_roots(api, None)
+    }
+
+    fn poller_with_roots(api: &str, proxy_roots: Option<ureq::tls::RootCerts>) -> Poller {
         let mut poller = Poller::new(Watch {
             item: "o/r#1".parse().unwrap(),
             api: api.to_owned(),
             token: "t".into(),
             interval: Duration::from_secs(60),
+            proxy_roots,
         });
         poller.start = DateTime::parse_from_rfc3339("2026-10-16T10:00:00Z")
             .unwrap()
@@ -427,11 +476,53 @@ mod tests {
         (304, vec![], String::new())
     }
 
+    #[test]
+    fn item_watch_tls_requires_the_proxy_ca() {
+        use secure_host::proxy::tls::{Authority, CA_CERT};
+        use tokio_rustls::rustls::{ServerConnection, StreamOwned};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Authority::load_or_create(dir.path()).unwrap();
+        let config = ca.server_config("127.0.0.1").unwrap();
+        let stub = stub_with(
+            "https",
+            vec![issue("The brief", "\"issue\"")],
+            vec![comments(
+                &[(1, "2026-10-16T10:03:00Z", "New comment")],
+                "\"comments\"",
+            )],
+            move |stream| StreamOwned::new(ServerConnection::new(config.clone()).unwrap(), stream),
+        );
+
+        let missing = crate::tls::proxy_roots_at(&dir.path().join("not-installed.pem")).unwrap();
+        let (seen, _) = poller_with_roots(&stub.api, missing).poll();
+        assert!(
+            matches!(&seen[..], [Seen::ReadFailed(note)] if note.contains("UnknownIssuer")),
+            "{seen:?}"
+        );
+        assert!(stub.heads.lock().unwrap().is_empty());
+
+        let roots = crate::tls::proxy_roots_at(&dir.path().join(CA_CERT)).unwrap();
+        let mut trusted = poller_with_roots(&stub.api, roots);
+        // Simulate a direct origin: the first store doesn't know its CA,
+        // but the usual store does. Only the successful handshakes send HTTP.
+        let mut direct = poller_with_roots(&stub.api, Some(ureq::tls::RootCerts::WebPki));
+        direct.public_http = trusted.proxy_http.clone().unwrap();
+        for poller in [&mut trusted, &mut direct] {
+            let (seen, _) = poller.poll();
+            assert_eq!(
+                updates(&seen),
+                [(Kind::Comment, "user1".into(), "New comment".into())]
+            );
+        }
+        assert_eq!(stub.heads.lock().unwrap().len(), 4);
+    }
+
     fn updates(seen: &[Seen]) -> Vec<(Kind, String, String)> {
         seen.iter()
             .filter_map(|s| match s {
                 Seen::Update(u) => Some((u.kind.clone(), u.author.clone(), u.text.clone())),
-                Seen::Note(_) => None,
+                Seen::Note(_) | Seen::ReadFailed(_) => None,
             })
             .collect()
     }
@@ -526,7 +617,7 @@ mod tests {
         let notes = |seen: &[Seen]| -> Vec<String> {
             seen.iter()
                 .filter_map(|s| match s {
-                    Seen::Note(n) => Some(n.clone()),
+                    Seen::Note(n) | Seen::ReadFailed(n) => Some(n.clone()),
                     Seen::Update(_) => None,
                 })
                 .collect()
@@ -690,7 +781,7 @@ mod tests {
             assert_eq!(wait, Duration::from_secs(3600), "{seen:?}");
             assert!(
                 seen.iter()
-                    .any(|s| matches!(s, Seen::Note(n) if n.contains("could not be read"))),
+                    .any(|s| matches!(s, Seen::ReadFailed(n) if n.contains("could not be read"))),
                 "{seen:?}"
             );
             assert_eq!(s.heads.lock().unwrap().len(), if on_issue { 3 } else { 4 });

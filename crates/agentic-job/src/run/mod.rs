@@ -205,6 +205,7 @@ struct Plan {
     session: Option<Listen>,
     /// The run's item, as the session watches it for the agent.
     watch: Option<Watch>,
+    watch_unavailable: bool,
     /// Whether the session nudges the agent on the clock.
     nudges: bool,
     /// Where the session keeps the agent's resources, sampled late in the
@@ -513,6 +514,7 @@ fn watch_item(
         api: api.trim_end_matches('/').to_owned(),
         token,
         interval,
+        proxy_roots: None,
     })))
 }
 
@@ -743,13 +745,22 @@ impl Plan {
         } = config.check()?;
         config.check_held()?;
         let asks_watch = watch.is_some();
-        let watch = watch_item(
+        let mut watch = watch_item(
             watch,
             args.watch_item.as_deref(),
             github_token()?,
             std::env::var(steer::gitlab::SERVER_VAR).ok(),
             std::env::var(API_URL_VAR).ok(),
         )?;
+        if let Some(Watch::Github(github)) = &mut watch {
+            match crate::tls::proxy_roots() {
+                Ok(roots) => github.proxy_roots = roots,
+                Err(err) => {
+                    eprintln!("warning: the run's item is not watched: {err:#}");
+                    watch = None;
+                }
+            }
+        }
         if limits.max_requests.is_none() && limits.budget_aic.is_none() {
             eprintln!(
                 "warning: this run is UNCAPPED (limits.uncapped = true): only its timeout of \
@@ -911,6 +922,7 @@ impl Plan {
                 .containers
                 .then(|| config.sandbox.check.container_image.clone()),
             session: host.session,
+            watch_unavailable: asks_watch && watch.is_none(),
             watch,
             nudges,
             sample_resources: sample_resources.then(session::Samples::default),
@@ -1650,6 +1662,9 @@ impl Plan {
         });
         let shaped = staging.shape_warnings()?;
         summary["host_isolation"] = json!(isolation::mode(self.isolation_source));
+        if self.watch_unavailable || session.result.item_watch_failed {
+            summary[summary::ITEM_WATCH_FAILED] = json!(true);
+        }
         if let Some(source) = self.isolation_source {
             summary["host_isolation_source"] = json!(source);
         }

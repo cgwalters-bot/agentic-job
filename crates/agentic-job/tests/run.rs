@@ -594,6 +594,51 @@ fn job_model_deprecation_is_recorded_once() {
 }
 
 #[test]
+fn item_watch_failure_reaches_the_job_summary_without_failing_the_run() {
+    let proxy = Proxy::start();
+    proxy.admit_unproven();
+    let job = Job::new("item-watch-unavailable");
+    job.own_repository();
+    job.script(&json!([
+        canary(),
+        {"sleep": 1},
+        {"write": {"title": "Write", "path": "{home}/out/safe-outputs.jsonl",
+            "content": "{\"type\":\"noop\",\"message\":\"Done.\"}\n"}},
+    ]));
+    let config = format!(
+        "{}\n[session]\nwatch-item = true\n",
+        own_config(&plain(&proxy))
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = format!("https://{}", listener.local_addr().unwrap());
+    // Close the connection without an HTTP response, failing the first poll.
+    std::thread::spawn(move || drop(listener.accept()));
+    let mut command = job.own_command(&config);
+    for name in PROXY_VARS {
+        command.env_remove(name);
+    }
+    let got = Finished::of(
+        command
+            .args(["--watch-item", "example-org/example#1"])
+            .env(GITHUB_TOKEN_VAR, "read-only-fixture")
+            .env("GITHUB_API_URL", api)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
+    assert!(
+        got.all().contains("the run's item could not be read"),
+        "{}",
+        got.all()
+    );
+    assert_eq!(job.json("out/run/summary.json")["item_watch_failed"], true);
+    assert!(
+        job.text("out/run/summary.md")
+            .contains("The item could not be watched")
+    );
+}
+
+#[test]
 fn claude_legacy_instructions_ignore_native_settings() {
     let instructions = "Use the caller's instructions.\n";
     for (case, require_model) in [("default", false), ("required", true)] {

@@ -311,7 +311,9 @@ impl Poller {
         if oversized {
             self.state.note(
                 seen,
-                format!("a note on the item is over {MAX_RESPONSE} bytes: it is not read"),
+                Seen::Note(format!(
+                    "a note on the item is over {MAX_RESPONSE} bytes: it is not read"
+                )),
             );
         }
         match scanned? {
@@ -319,8 +321,10 @@ impl Poller {
             Scan::Capped => {
                 self.state.note(
                     seen,
-                    "the item has more notes than a poll reads: the older of them are not read"
-                        .to_owned(),
+                    Seen::Note(
+                        "the item has more notes than a poll reads: the older of them are not read"
+                            .to_owned(),
+                    ),
                 );
                 Ok(None)
             }
@@ -651,7 +655,7 @@ mod tests {
         seen.iter()
             .filter_map(|s| match s {
                 Seen::Update(u) => Some((u.author.clone(), u.text.clone())),
-                Seen::Note(_) => None,
+                Seen::Note(_) | Seen::ReadFailed(_) => None,
             })
             .collect()
     }
@@ -659,7 +663,7 @@ mod tests {
     fn notes(seen: &[Seen]) -> Vec<&String> {
         seen.iter()
             .filter_map(|s| match s {
-                Seen::Note(n) => Some(n),
+                Seen::Note(n) | Seen::ReadFailed(n) => Some(n),
                 Seen::Update(_) => None,
             })
             .collect()

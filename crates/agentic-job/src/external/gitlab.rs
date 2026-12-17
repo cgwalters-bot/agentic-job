@@ -36,8 +36,6 @@ pub(crate) const PIPELINE_ENV: &str = "CI_PIPELINE_ID";
 /// Optional regular PEM file of authorities. Not `SSL_CERT_FILE`: an
 /// image's ambient bundle must not change whom fetch trusts.
 const CA_FILE_ENV: &str = "AGENTIC_JOB_GITLAB_CA_FILE";
-/// Room for a system bundle of public roots.
-const MAX_CA_FILE: u64 = 1 << 20;
 /// The pipeline variables that pin the producer's agentic-job binary.
 const RELEASE_VARIABLE: &str = "AGENTIC_JOB_RELEASE";
 const SHA256_VARIABLE: &str = "AGENTIC_JOB_SHA256";
@@ -518,22 +516,10 @@ pub fn run(args: &Args) -> Result<Exit> {
 /// against, may have no publicly trusted certificate. Then these alone,
 /// for the API and storage alike; otherwise the roots built into ureq.
 fn roots() -> Result<ureq::tls::RootCerts> {
-    let Some(path) = std::env::var_os(CA_FILE_ENV) else {
-        return Ok(ureq::tls::RootCerts::WebPki);
-    };
-    let pem = crate::files::read_regular(Path::new(&path), MAX_CA_FILE)
-        .with_context(|| format!("reading {CA_FILE_ENV}"))?;
-    let certs = crate::tls::pem_certificates(&pem);
-    ensure!(!certs.is_empty(), "{CA_FILE_ENV} holds no certificate");
-    // ureq drops a certificate whose DER is no trust anchor, so a bundle
-    // of only those would fail every handshake as an unknown issuer.
-    let (usable, _) = tokio_rustls::rustls::RootCertStore::empty().add_parsable_certificates(
-        certs
-            .iter()
-            .map(|cert| tokio_rustls::rustls::pki_types::CertificateDer::from(cert.der())),
-    );
-    ensure!(usable > 0, "{CA_FILE_ENV} holds no usable certificate");
-    Ok(ureq::tls::RootCerts::new_with_certs(&certs))
+    match std::env::var_os(CA_FILE_ENV) {
+        Some(path) => crate::tls::roots_from_bundle(Path::new(&path), CA_FILE_ENV),
+        None => Ok(ureq::tls::RootCerts::WebPki),
+    }
 }
 
 fn api(server: &str, token: String, deadline: DateTime<Utc>, roots: ureq::tls::RootCerts) -> Api {

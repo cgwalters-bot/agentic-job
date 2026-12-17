@@ -279,6 +279,9 @@ pub struct RunResult {
     /// output the run requires (`no_handback` in the summary).
     #[serde(default)]
     pub no_handback: bool,
+    /// At least one poll failed to read the run's item.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub item_watch_failed: bool,
     /// How many times the task's turn stalled (`AgentSpec::stall_timeout`),
     /// and how many times it was sent again after one.
     #[serde(default)]
@@ -336,6 +339,7 @@ impl RunResult {
             handed_back: false,
             reminded: false,
             no_handback: false,
+            item_watch_failed: false,
             stalls: 0,
             stall_retries: 0,
             provider_error: None,
@@ -707,9 +711,14 @@ pub async fn run(opts: Options) -> Result<RunResult> {
     let stalls = Arc::new(Stalls::default());
     let resends = Arc::new(Resends::default());
     let (nudge_tx, nudge_rx) = mpsc::unbounded_channel();
+    let item_watch_failed = Arc::new(AtomicBool::new(false));
     let item_watcher = watch.map(|watch| {
         let nudges = nudge_tx.clone();
+        let failed = item_watch_failed.clone();
         tokio::spawn(steer::watch(watch, move |seen| {
+            if matches!(&seen, Seen::ReadFailed(_)) {
+                failed.store(true, Ordering::Relaxed);
+            }
             nudges.send(Nudge::Item(seen)).is_ok()
         }))
     });
@@ -797,6 +806,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
     watcher.abort();
     if let Some(item_watcher) = item_watcher {
         item_watcher.abort();
+        let _ = item_watcher.await;
     }
     let revoked = match hang_up {
         Some(hang_up) => hang_up.close().await,
@@ -856,6 +866,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         handed_back: handed_back && outcome != Outcome::Failure,
         reminded,
         no_handback: no_handback && outcome == Outcome::Failure,
+        item_watch_failed: item_watch_failed.load(Ordering::Relaxed),
         stalls: stalls.seen.load(Ordering::Relaxed),
         stall_retries: stalls.retried.load(Ordering::Relaxed),
         // A run that ended well got past the provider's failure.
@@ -1783,7 +1794,9 @@ struct Link<'a> {
 /// sent into the running turn (IN_TURN), if it can be (`into_turn`).
 fn from_item(link: &Link<'_>, seen: Seen, in_turn: bool) {
     let update = match seen {
-        Seen::Note(note) => return link.tap.log(&[digest::cut(&format!("⚠ {note}"))]),
+        Seen::Note(note) | Seen::ReadFailed(note) => {
+            return link.tap.log(&[digest::cut(&format!("⚠ {note}"))]);
+        }
         Seen::Update(update) => update,
     };
     let marks = meta(json!({"notice": steer::LABEL_UPDATE, "url": update.url}));

@@ -1725,6 +1725,7 @@ impl StubItem {
             api,
             token: "read-token".to_owned(),
             interval: Duration::from_millis(100),
+            proxy_roots: None,
         })
     }
 

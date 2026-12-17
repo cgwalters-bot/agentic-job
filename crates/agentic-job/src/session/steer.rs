@@ -164,8 +164,9 @@ impl Update {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Seen {
     Update(Update),
-    /// For the log: why the item could not be read, or is no longer
-    /// watched.
+    /// The item could not be read; surface this in the run summary too.
+    ReadFailed(String),
+    /// For the log: a rate limit or an exhausted update budget.
     Note(String),
 }
 
@@ -174,7 +175,7 @@ pub(crate) struct State {
     /// Updates taken so far.
     sent: usize,
     /// The last note, so that an error that persists is logged once.
-    last_note: Option<String>,
+    last_note: Option<Seen>,
 }
 
 impl State {
@@ -190,9 +191,9 @@ impl State {
         self.sent >= MAX_UPDATES
     }
 
-    fn note(&mut self, seen: &mut Vec<Seen>, note: String) {
+    fn note(&mut self, seen: &mut Vec<Seen>, note: Seen) {
         if self.last_note.as_ref() != Some(&note) {
-            seen.push(Seen::Note(note.clone()));
+            seen.push(note.clone());
             self.last_note = Some(note);
         }
     }
@@ -226,15 +227,18 @@ pub(crate) fn polled(
             let wait = limit.clamp(interval, MAX_WAIT);
             state.note(
                 seen,
-                format!(
+                Seen::Note(format!(
                     "{forge} rate-limits the item's watch: next poll in {}s",
                     wait.as_secs()
-                ),
+                )),
             );
             wait
         }
         Err(e) => {
-            state.note(seen, format!("the run's item could not be read: {e:#}"));
+            state.note(
+                seen,
+                Seen::ReadFailed(format!("the run's item could not be read: {e:#}")),
+            );
             interval
         }
     };
