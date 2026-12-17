@@ -559,6 +559,10 @@ pub fn summarize(inputs: &Inputs) -> Value {
         "fallback_model".into(),
         json!(inputs.result.and_then(|r| r.fallback_model.as_deref())),
     );
+    // A session with a bridge: why it ended, and its client connections.
+    if let Some(session) = inputs.result.and_then(|r| r.session.as_ref()) {
+        s.insert("session".into(), json!(session));
+    }
     s.insert("notices".into(), json!(digest.notices));
     // The links of the updates of the run's item the agent was sent.
     s.insert("updates".into(), json!(digest.updates));
@@ -833,6 +837,25 @@ pub fn markdown(s: &Value) -> String {
                 "The model provider stayed overloaded, so the agent was switched to the fallback \
                  model {}.",
                 code(&json!(named(&s["fallback_model"])))
+            ),
+        ]);
+    }
+    if !s["session"]["end"].is_null() {
+        let connections = &s["session"]["connections"];
+        let refused = |key: &str| text(&connections["refused"][key]);
+        out.extend([
+            String::new(),
+            format!(
+                "Session ended: {}. Clients: {} accepted, {} dropped, {} left; refused: {} not \
+                 let in, {} without a handshake, {} while another was connected, {} while ending.",
+                code(&s["session"]["end"]),
+                text(&connections["accepted"]),
+                text(&connections["dropped"]),
+                text(&connections["left"]),
+                refused("not_admitted"),
+                refused("handshake"),
+                refused("busy"),
+                refused("closing"),
             ),
         ]);
     }
@@ -1127,6 +1150,7 @@ mod tests {
             resends: 0,
             resend_wait_s: 0,
             fallback_model: None,
+            session: None,
         }
     }
 
@@ -1482,6 +1506,44 @@ Replaced 3 inference address or agent-facing token occurrence(s) in the hand-bac
         assert_eq!(s["turns"], Value::Null);
         assert_eq!(s["limits"], Value::Null);
         assert_eq!(s["handed_back"], false);
+    }
+
+    /// A session with a bridge has why it ended and its connections in
+    /// both summaries; one without has neither.
+    #[test]
+    fn a_sessions_connections_and_end_are_summed_up() {
+        let records = initialize();
+        let measured = measured();
+        let summary = |result: &RunResult| {
+            summarize(&Inputs {
+                records: &records,
+                result: Some(result),
+                measured: &measured,
+                outcome: &json!({}),
+                usage: None,
+            })
+        };
+        let task = result(Outcome::Success, None, false);
+        let s = summary(&task);
+        assert!(s.get("session").is_none(), "{s:#}");
+        assert!(!markdown(&s).contains("Session ended"));
+        let mut chat = task.clone();
+        chat.session = Some(serde_json::from_value(json!({
+            "end": "idle",
+            "connections": {"accepted": 2, "dropped": 1, "left": 0,
+                            "refused": {"not_admitted": 6, "handshake": 1, "busy": 3, "closing": 0}},
+        })).unwrap());
+        let s = summary(&chat);
+        assert_eq!(s["session"]["end"], "idle");
+        assert_eq!(s["session"]["connections"]["refused"]["not_admitted"], 6);
+        assert!(
+            markdown(&s).contains(
+                "Session ended: `idle`. Clients: 2 accepted, 1 dropped, 0 left; refused: 6 not \
+                 let in, 1 without a handshake, 3 while another was connected, 0 while ending."
+            ),
+            "{}",
+            markdown(&s)
+        );
     }
 
     /// A session that failed instead of returning a result is summed up

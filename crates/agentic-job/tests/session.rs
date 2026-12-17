@@ -919,6 +919,28 @@ fn first_request_deadline() {
     }
 }
 
+/// Why a session with a bridge ended, and the connections it accepted,
+/// that dropped and that left, as its result has them.
+fn ended(r: &Run) -> (&str, u64, u64, u64) {
+    let session = &r.result["session"];
+    let count = |key: &str| session["connections"][key].as_u64().unwrap();
+    (
+        session["end"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{:#}", r.result)),
+        count("accepted"),
+        count("dropped"),
+        count("left"),
+    )
+}
+
+/// The connections a session with a bridge refused for REASON.
+fn refused(r: &Run, reason: &str) -> u64 {
+    r.result["session"]["connections"]["refused"][reason]
+        .as_u64()
+        .unwrap()
+}
+
 /// The exit status a run with this session ends with, and its result.
 fn assert_result(r: &Run, status: u8, result: &str) {
     assert_eq!(
@@ -3423,6 +3445,7 @@ fn a_client_talks_to_the_session() {
     );
     assert_result(&r, 0, "success");
     assert_eq!(r.result["message"], "the client left", "{}", r.log);
+    assert_eq!(ended(&r), ("client_left", 1, 0, 1));
     let said: String = r
         .client
         .iter()
@@ -3588,6 +3611,8 @@ fn a_quiet_client_ends_the_session() {
     );
     assert_result(&r, 0, "success");
     assert_eq!(r.result["message"], "no prompt from the client for 1s");
+    // The client never left: the session hung up on it.
+    assert_eq!(ended(&r), ("idle", 1, 0, 0));
     assert!(r.elapsed < Duration::from_secs(30), "{:?}", r.elapsed);
     assert!(
         r.log.contains("waiting for the client's prompt"),
@@ -3619,6 +3644,12 @@ fn a_taskless_session_is_bounded_before_its_first_prompt() {
             },
         );
         assert_result(&r, code, outcome);
+        let end = if outcome == "success" {
+            "idle"
+        } else {
+            outcome
+        };
+        assert_eq!(ended(&r).0, end);
         assert!(
             !r.records.iter().any(
                 |record| record["dir"] == "send" && record["msg"]["method"] == "session/prompt"
@@ -3864,6 +3895,10 @@ fn only_the_operator_attaches() {
     );
     assert_result(&r, 0, "success");
     assert_eq!(r.result["message"], "the client left", "{}", r.log);
+    // Every refusal counted by its reason, the second client's among them.
+    assert_eq!(ended(&r), ("client_left", 1, 0, 1));
+    assert_eq!(refused(&r, "not_admitted"), 11, "{:#}", r.result);
+    assert!(refused(&r, "busy") >= 1, "{:#}", r.result);
 }
 
 /// `session connect`, as a tagged node the capability lets in with no
@@ -4244,6 +4279,7 @@ fn a_client_that_drops_comes_back_with_the_replay() {
     );
     assert_result(&r, 0, "success");
     assert_eq!(r.result["message"], "the client left", "{}", r.log);
+    assert_eq!(ended(&r), ("client_left", 2, 1, 1));
     // Every notification once, in order, over both connections.
     let cursors = Client::cursors(&r.client);
     assert!(cursors.len() > 4, "{cursors:?}");

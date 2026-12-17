@@ -2583,6 +2583,7 @@ mod tests {
             resends: 0,
             resend_wait_s: 0,
             fallback_model: None,
+            session: None,
         }
     }
 

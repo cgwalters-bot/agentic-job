@@ -2219,7 +2219,9 @@ fn a_session_run_talks_to_its_operator_and_hands_back() {
     let (answer, sent) = client.join().unwrap();
     assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
     assert!(
-        got.stderr.contains("session: a client is connected"),
+        got.stderr
+            .lines()
+            .any(|l| l.starts_with("session: [") && l.ends_with("Z] a client is connected")),
         "{}",
         got.all()
     );

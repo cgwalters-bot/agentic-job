@@ -108,5 +108,21 @@ answered.
 | Overall time and budget | The run's limits still apply from startup. For a taskless counted run, the first-inference watchdog starts with the first prompt, not while waiting for it. |
 | Client access | One client can be connected at a time. The agent shares the runner user and can take that slot, preventing the operator from attaching. Do not treat a session prompt as proof of operator consent. |
 
+## What the log and summary say
+
+The job log has a `session:` line, with a UTC time, for each client that
+connects, drops or leaves, and for each refused connection up to ten, then
+one saying that later refusals are only counted, since anyone who reaches the
+port can cause them.
+The line that says the session waits for a prompt has a UTC time too. One line
+at the end gives why the session ended (`idle`, `client_left`, `timeout`,
+`budget`, `no_requests`, `signal`, `failed` or `finished`) and the counts of
+connections accepted, dropped, left and refused by reason: not let in, no
+WebSocket handshake in time, another client connected, or the session ending.
+A session's `summary.json` has the same in its optional `session` field, and
+`summary.md` in one line; a run a signal stopped has no summary of its
+session, so `signal` is in the log only. These logs are public, so the lines
+hold only fixed words and numbers, never an address, login, header or message.
+
 For implementation details, see the [session bridge](../crates/agentic-job/src/session/bridge.rs)
 and [terminal client](../crates/agentic-job/src/session/connect.rs).

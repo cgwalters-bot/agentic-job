@@ -93,7 +93,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::agents::AgentSpec;
-use super::bridge::{Bridge, FromClient};
+use super::bridge::{Bridge, FromClient, SessionEnd, SessionReport};
 use super::budget::{
     self as budget, Budget, CountLoss, LABEL_COMPACTION, LABEL_HAND_BACK, LABEL_PROVIDER_ERROR,
     LABEL_RATE_LIMITED, LABEL_REMINDER, LABEL_STALLED, Limits, RequestCount, Signal, Stop, Timed,
@@ -304,6 +304,9 @@ pub struct RunResult {
     /// overloaded (`Options::fallback_model`), as the agent named it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_model: Option<String>,
+    /// With a bridge, why the session ended and its client connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionReport>,
 }
 
 impl RunResult {
@@ -346,6 +349,7 @@ impl RunResult {
             resends: 0,
             resend_wait_s: 0,
             fallback_model: None,
+            session: None,
         }
     }
 
@@ -808,9 +812,12 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         item_watcher.abort();
         let _ = item_watcher.await;
     }
-    let revoked = match hang_up {
-        Some(hang_up) => hang_up.close().await,
-        None => Ok(()),
+    let (revoked, ending) = match hang_up {
+        Some(hang_up) => {
+            let (revoked, ending) = hang_up.close().await;
+            (revoked, Some(ending))
+        }
+        None => (Ok(()), None),
     };
     let finished = chrono::Utc::now();
 
@@ -823,6 +830,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         reminded,
         mut no_handback,
         mut class,
+        end,
         ..
     } = ended;
     let transcript = tap.finish();
@@ -878,6 +886,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take(),
+        session: ending.map(|ending| ending.report(session_end(outcome, end))),
     };
     let path = out.join(RESULT_FILE);
     std::fs::write(&path, serde_json::to_string_pretty(&result)? + "\n")
@@ -1076,6 +1085,10 @@ struct Ended {
     /// The model provider's failure the turn ended on, by class; none
     /// when it ended on nothing of the kind.
     class: Option<Class>,
+    /// Why a session that succeeded ended, where its outcome does not
+    /// say: the bridge's client left or went quiet, or a limit came as
+    /// the turn ended.
+    end: Option<SessionEnd>,
 }
 
 impl Ended {
@@ -1090,6 +1103,7 @@ impl Ended {
             reminded: false,
             no_handback: false,
             class: None,
+            end: None,
         }
     }
 
@@ -1153,9 +1167,9 @@ impl Ended {
         }
     }
 
-    /// A conversation that ended as it may: the client left, or went
-    /// quiet.
-    fn done(message: String) -> Self {
+    /// A conversation that ended as it may, for END: the client left, or
+    /// went quiet.
+    fn done(end: SessionEnd, message: String) -> Self {
         Ended {
             outcome: Outcome::Success,
             stop_reason: None,
@@ -1166,6 +1180,7 @@ impl Ended {
             reminded: false,
             no_handback: false,
             class: None,
+            end: Some(end),
         }
     }
 
@@ -1190,6 +1205,7 @@ impl Ended {
             reminded: false,
             no_handback: false,
             class: None,
+            end: None,
         }
     }
 }
@@ -1266,6 +1282,18 @@ fn stopped(why: &Stop) -> (Outcome, String) {
             Outcome::Budget,
             "model request count is unavailable".to_owned(),
         ),
+    }
+}
+
+/// Why a session with a bridge ended, from its OUTCOME and the END it
+/// carried, which only a success needs.
+fn session_end(outcome: Outcome, end: Option<SessionEnd>) -> SessionEnd {
+    match outcome {
+        Outcome::Timeout => SessionEnd::Timeout,
+        Outcome::Budget => SessionEnd::Budget,
+        Outcome::NoRequests => SessionEnd::NoRequests,
+        Outcome::Failure | Outcome::Cancelled => SessionEnd::Failed,
+        Outcome::Success => end.unwrap_or(SessionEnd::Finished),
     }
 }
 
@@ -1765,7 +1793,10 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
                     None => false,
                 };
                 if !missing {
-                    return ended;
+                    return Ended {
+                        end: Some(session_end(stopped(&why).0, None)),
+                        ..ended
+                    };
                 }
             }
             ended if ended.outcome == Outcome::Cancelled => {}
@@ -2213,9 +2244,11 @@ async fn converse(
         }
         None => Ended::failure(LOST_STOP_SIGNAL.to_owned()),
     };
+    // With the time, which not every forge's log adds.
     tap.log(&[format!(
-        "⇄ waiting for the client's prompt (up to {}s)",
-        idle.as_secs()
+        "⇄ waiting for the client's prompt (up to {}s, from {})",
+        idle.as_secs(),
+        rfc3339(chrono::Utc::now())
     )]);
     let mut deadline = tokio::time::Instant::now() + idle;
     let mut last_failed = None;
@@ -2225,7 +2258,10 @@ async fn converse(
             why = wait_stop(stop) => return Talked::Ended(stopped_by(why)),
             _ = tokio::time::sleep_until(deadline) => {
                 return Talked::Ended(last_failed.unwrap_or_else(|| {
-                    Ended::done(format!("no prompt from the client for {}s", idle.as_secs()))
+                    Ended::done(
+                        SessionEnd::Idle,
+                        format!("no prompt from the client for {}s", idle.as_secs()),
+                    )
                 }));
             }
             Some(nudge) = nudges.recv() => match nudge {
@@ -2253,9 +2289,9 @@ async fn converse(
         };
         let (prompt, answer) = match next {
             None | Some(FromClient::Left) => {
-                return Talked::Ended(
-                    last_failed.unwrap_or_else(|| Ended::done(CLIENT_LEFT.to_owned())),
-                );
+                return Talked::Ended(last_failed.unwrap_or_else(|| {
+                    Ended::done(SessionEnd::ClientLeft, CLIENT_LEFT.to_owned())
+                }));
             }
             // No turn to cancel.
             Some(FromClient::Cancel) => continue,
@@ -2350,7 +2386,7 @@ async fn converse(
                             None => Ended::failure(format!("{CLIENT_LEFT}; {NO_CANCEL_ANSWER}")),
                         };
                         last_failed = (ended.outcome != Outcome::Success).then_some(ended);
-                        return Talked::Ended(last_failed.unwrap_or_else(|| Ended::done(CLIENT_LEFT.to_owned())));
+                        return Talked::Ended(last_failed.unwrap_or_else(|| Ended::done(SessionEnd::ClientLeft, CLIENT_LEFT.to_owned())));
                     }
                 },
             }
@@ -2399,6 +2435,7 @@ where
             tap.log(&[format!("⚠ {msg}")]);
             Ended {
                 message: Some(msg),
+                end: Some(session_end(stopped(&why).0, None)),
                 ..ended
             }
         }
@@ -2592,6 +2629,7 @@ fn prompt_result(r: Result<PromptResponse, agent_client_protocol::Error>, tap: &
                 reminded: false,
                 no_handback: false,
                 class: None,
+                end: None,
             };
             match tap.refusal().filter(|_| outcome == Outcome::Success) {
                 Some(said) => Ended {
