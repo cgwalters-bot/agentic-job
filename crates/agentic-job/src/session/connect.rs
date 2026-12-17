@@ -15,12 +15,18 @@
 //! detaches, and says which cursor a later `connect --since` resumes
 //! from.
 //!
-//! The endpoint is `wss://`, with serve's public certificate checked
-//! against Mozilla's roots; plain `ws://` only to loopback, where nothing
-//! on the path can read or change the conversation.
+//! The endpoint is `wss://`, with the server's certificate checked against
+//! Mozilla's roots, or plain `ws://` to loopback without an attach secret.
+//! For a bridge's `session.bind`, `--token-file` reads the attach secret
+//! from a private file instead of an argument another user's `ps` shows.
+//!
+//! With `--stdio` it is instead the agent command of a standard ACP
+//! client ([`stdio`]).
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::IpAddr;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -32,14 +38,27 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, header::AUTHORIZATION};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Message};
 
-use super::bridge::{MAX_MESSAGE_BYTES, MAX_QUEUED_BYTES, META_KEY, SILENCE};
+use super::bridge::{
+    ATTACH_TOKEN_SHAPE, AttachSecret, BEARER, MAX_MESSAGE_BYTES, MAX_QUEUED_BYTES, META_KEY,
+    SILENCE,
+};
 use super::digest::{Digest, Dir};
 use super::driver::TURN_RUNNING;
 use crate::exit::Exit;
+use crate::files;
+
+mod stdio;
+
+/// The largest token file read: an attach secret and a line end.
+const MAX_TOKEN_FILE_BYTES: u64 = 1025;
+/// The permission bits of a token file's group and others, which must be
+/// clear: another user who could read it could attach in its place.
+const SHARED_MODE: u32 = 0o077;
 
 /// How long a prompt refused while a turn runs, such as the task's, waits
 /// before it is sent again.
@@ -59,26 +78,83 @@ pub struct Args {
     pub endpoint: String,
     /// Print each JSON-RPC message from the bridge as one line, for
     /// another program to drive the session
-    #[arg(long)]
+    #[arg(long, conflicts_with = "stdio")]
     pub json: bool,
     /// Replay what the agent said after this cursor on attaching: 0 for
     /// everything the session kept, or the cursor printed when a client
     /// detached
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, conflicts_with = "stdio")]
     pub since: u64,
+    /// Send the attach secret in this file, which only its owner may
+    /// read, as `Authorization: Bearer`. Requires a `wss://` endpoint
+    #[arg(long, value_name = "PATH")]
+    pub token_file: Option<PathBuf>,
+    /// Be the agent command of an ACP client: pass its JSON-RPC lines on
+    /// standard input to the bridge, and print the answers to its
+    /// requests and the session's updates, nothing else, on standard
+    /// output
+    #[arg(long)]
+    pub stdio: bool,
 }
 
 pub fn run(args: &Args) -> Result<Exit> {
+    let token = args.token_file.as_deref().map(read_token).transpose()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("starting the client's runtime")?;
+    if args.stdio {
+        return runtime.block_on(stdio::relay(
+            &args.endpoint,
+            token.as_ref(),
+            read_stdin(),
+            std::io::stdout(),
+        ));
+    }
     runtime.block_on(session(
         args,
+        token.as_ref(),
         read_stdin(),
         std::io::stdout(),
         detach_signal(),
     ))
+}
+
+/// The `Authorization` header with the attach secret in the file at
+/// PATH, marked sensitive. No refusal quotes the file's content.
+fn read_token(path: &Path) -> Result<HeaderValue> {
+    let shown = path.display();
+    let mut file = files::open_regular(path, MAX_TOKEN_FILE_BYTES)
+        .map_err(|e| anyhow::anyhow!("the token file {shown} {e}"))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("reading the token file {shown}"))?;
+    // Another owner could read it whatever its mode.
+    ensure!(
+        meta.uid() == rustix::process::geteuid().as_raw(),
+        "the token file {shown} is not yours"
+    );
+    let mode = meta.mode();
+    ensure!(
+        mode & SHARED_MODE == 0,
+        "the token file {shown} may be read by others (mode {:o}): `chmod 600` it",
+        mode & 0o777
+    );
+    let mut content = Vec::new();
+    file.read_to_end(&mut content)
+        .with_context(|| format!("reading the token file {shown}"))?;
+    let content = content.strip_suffix(b"\n").unwrap_or(&content);
+    let secret = std::str::from_utf8(content)
+        .ok()
+        .filter(|s| AttachSecret::well_formed(s));
+    let Some(secret) = secret else {
+        bail!("the token file {shown} must hold {ATTACH_TOKEN_SHAPE}, and one line end at most");
+    };
+    let mut value = HeaderValue::from_str(&format!("{BEARER}{secret}"))
+        .ok()
+        .context("the token is not a header value")?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 /// A handshake the bridge refused: trying again would not help.
@@ -98,11 +174,13 @@ impl std::error::Error for Refused {}
 /// operator's Ctrl-C.
 async fn session(
     args: &Args,
+    token: Option<&HeaderValue>,
     mut lines: mpsc::Receiver<Result<String>>,
     mut out: impl Write,
     detach: impl Future<Output = ()>,
 ) -> Result<Exit> {
     let mut detach = std::pin::pin!(detach);
+    let diagnostics = Diagnostics::new(token);
     let mut state = State {
         json: args.json,
         since: args.since,
@@ -118,7 +196,7 @@ async fn session(
     loop {
         // Ctrl-C detaches while connecting and between tries too.
         let opened = tokio::select! {
-            opened = open(args) => opened,
+            opened = open(&args.endpoint, token) => opened,
             () = detach.as_mut() => {
                 state.detached();
                 return Ok(Exit::Success);
@@ -126,10 +204,26 @@ async fn session(
         };
         let ended = match opened {
             Ok(Converse::Plain(socket)) => {
-                converse(*socket, &mut state, &mut lines, &mut out, detach.as_mut()).await?
+                converse(
+                    *socket,
+                    &mut state,
+                    &mut lines,
+                    &mut out,
+                    detach.as_mut(),
+                    diagnostics,
+                )
+                .await?
             }
             Ok(Converse::Tls(socket)) => {
-                converse(*socket, &mut state, &mut lines, &mut out, detach.as_mut()).await?
+                converse(
+                    *socket,
+                    &mut state,
+                    &mut lines,
+                    &mut out,
+                    detach.as_mut(),
+                    diagnostics,
+                )
+                .await?
             }
             // The first connection fails for good, as does one the bridge
             // refused; a later one is tried again.
@@ -156,25 +250,26 @@ async fn session(
     }
 }
 
-/// Connects to the endpoint, through the handshake.
-async fn open(args: &Args) -> Result<Converse> {
-    let request = args
-        .endpoint
-        .as_str()
+/// Connects to ENDPOINT, through the handshake, with TOKEN's
+/// `Authorization` if there is one.
+async fn open(endpoint: &str, token: Option<&HeaderValue>) -> Result<Converse> {
+    let diagnostics = Diagnostics::new(token);
+    let request = endpoint
         .into_client_request()
-        .with_context(|| format!("{:?} is not a WebSocket URL", args.endpoint))?;
+        .with_context(|| format!("{endpoint:?} is not a WebSocket URL"))?;
     let uri = request.uri().clone();
     let host = uri.host().context("the endpoint names no host")?;
     let tls = match uri.scheme_str() {
         Some("wss") => true,
         Some("ws") => {
+            ensure!(token.is_none(), "--token-file requires a wss:// endpoint");
             ensure!(
                 is_loopback(host),
                 "ws:// is only for loopback: use the session's wss:// endpoint"
             );
             false
         }
-        _ => bail!("{:?} is not a ws:// or wss:// URL", args.endpoint),
+        _ => bail!("{endpoint:?} is not a ws:// or wss:// URL"),
     };
     let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
     let bare = host.trim_start_matches('[').trim_end_matches(']');
@@ -194,7 +289,7 @@ async fn open(args: &Args) -> Result<Converse> {
             let (socket, _) =
                 tokio_tungstenite::client_async_with_config(request, stream, Some(config))
                     .await
-                    .map_err(handshake_error)?;
+                    .map_err(|e| diagnostics.handshake(e))?;
             return Ok(Converse::Plain(Box::new(socket)));
         }
         use secure_host::proxy::tls;
@@ -203,37 +298,72 @@ async fn open(args: &Args) -> Result<Converse> {
             .connect(tls::server_name(host)?, stream)
             .await
             .with_context(|| format!("TLS with {host}"))?;
+        let mut request = request;
+        if let Some(token) = token {
+            request.headers_mut().insert(AUTHORIZATION, token.clone());
+        }
         let (socket, _) =
             tokio_tungstenite::client_async_with_config(request, stream, Some(config))
                 .await
-                .map_err(handshake_error)?;
+                .map_err(|e| diagnostics.handshake(e))?;
         Ok(Converse::Tls(Box::new(socket)))
     })
     .await
     .context("connecting to the session timed out")?
 }
 
-/// Why the handshake failed: the bridge's own words where it refused the
-/// client (403), which it does for good. A server error is serve's,
-/// while the bridge has not noticed the dropped connection yet, say: that
-/// passes.
-fn handshake_error(e: tungstenite::Error) -> anyhow::Error {
-    match e {
-        tungstenite::Error::Http(response) => {
-            let body = response
-                .body()
-                .as_deref()
-                .map(|b| String::from_utf8_lossy(b).trim().to_owned())
-                .unwrap_or_default();
-            let status = response.status();
-            let why = format!("the handshake was answered with HTTP {status}: {body}");
-            if status.is_client_error() {
-                anyhow::Error::new(Refused(why))
-            } else {
-                anyhow::anyhow!(why)
-            }
+/// Keep peer-provided detail out of diagnostics on authenticated connections.
+/// ACP messages on stdout are protocol data, not diagnostics.
+#[derive(Clone, Copy)]
+struct Diagnostics {
+    authenticated: bool,
+}
+
+impl Diagnostics {
+    fn new(token: Option<&HeaderValue>) -> Self {
+        Self {
+            authenticated: token.is_some(),
         }
-        e => anyhow::Error::new(e).context("the WebSocket handshake"),
+    }
+
+    fn message(self, summary: &str, detail: impl std::fmt::Display) -> String {
+        if self.authenticated {
+            summary.to_owned()
+        } else {
+            format!("{summary}: {detail}")
+        }
+    }
+
+    fn hung_up(self, frame: Option<CloseFrame>) -> String {
+        let summary = "the bridge hung up";
+        match frame {
+            Some(frame) => self.message(summary, printable(frame.reason.as_str())),
+            None => summary.to_owned(),
+        }
+    }
+
+    /// A client error is a refusal; a server error can pass and is retryable.
+    fn handshake(self, error: tungstenite::Error) -> anyhow::Error {
+        match error {
+            tungstenite::Error::Http(response) => {
+                let status = response.status();
+                let summary = format!("the handshake was answered with HTTP {status}");
+                let why = if self.authenticated {
+                    summary
+                } else {
+                    let body =
+                        String::from_utf8_lossy(response.body().as_deref().unwrap_or_default());
+                    self.message(&summary, body.trim())
+                };
+                if status.is_client_error() {
+                    anyhow::Error::new(Refused(why))
+                } else {
+                    anyhow::anyhow!(why)
+                }
+            }
+            _ if self.authenticated => anyhow::anyhow!("the WebSocket handshake failed"),
+            e => anyhow::Error::new(e).context("the WebSocket handshake"),
+        }
     }
 }
 
@@ -387,6 +517,7 @@ async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
     lines: &mut mpsc::Receiver<Result<String>>,
     out: &mut impl Write,
     mut detach: std::pin::Pin<&mut impl Future<Output = ()>>,
+    diagnostics: Diagnostics,
 ) -> Result<Ended> {
     let (mut write, mut read) = socket.split();
     // A prompt may have reached the agent even if its write failed. Never
@@ -438,14 +569,14 @@ async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
                         return Ok(Ended::Session);
                     }
                     Some(Ok(Message::Close(frame))) => {
-                        if let Some(frame) = frame {
-                            eprintln!("session: the bridge hung up: {}", printable(frame.reason.as_str()));
+                        if frame.is_some() {
+                            eprintln!("session: {}", diagnostics.hung_up(frame));
                         }
                         return Ok(Ended::Dropped);
                     }
                     Some(Ok(_)) => continue,
                     Some(Err(e)) => {
-                        eprintln!("session: reading from the session: {e}");
+                        eprintln!("session: {}", diagnostics.message("reading from the session", e));
                         return Ok(Ended::Dropped);
                     }
                     None => return Ok(Ended::Dropped),
@@ -487,14 +618,19 @@ async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                         } else if let Some(since) = msg["error"]["data"]["since"].as_u64() {
                             // Not what was asked for, but what there is.
-                            eprintln!("session: {}", printable(msg["error"]["message"].as_str().unwrap_or("?")));
+                            let why = printable(msg["error"]["message"].as_str().unwrap_or("?"));
+                            if diagnostics.authenticated {
+                                eprintln!("session: retrying attach at the available cursor");
+                            } else {
+                                eprintln!("session: {why}");
+                            }
                             state.since = since;
                             new_id = state.id();
                             if !send(&mut write, attach(new_id, since)).await? {
                                 return Ok(Ended::Dropped);
                             }
                         } else {
-                            bail!("the session refused to attach: {}", msg["error"]);
+                            bail!("{}", diagnostics.message("the session refused to attach", &msg["error"]));
                         }
                     }
                     Some(id) if Some(id) == status_id => {
@@ -502,7 +638,7 @@ async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
                         match msg["result"]["running"].as_bool() {
                             Some(true) => status_at = Some(tokio::time::Instant::now() + RETRY),
                             Some(false) => state.turn = None,
-                            None => bail!("cannot establish whether the unanswered turn ended: {msg}"),
+                            None => bail!("{}", diagnostics.message("cannot establish whether the unanswered turn ended", &msg)),
                         }
                     }
                     Some(id) if state.turn.as_ref().is_some_and(|(sent, _)| *sent == id) => {
@@ -514,6 +650,7 @@ async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
                             state.turn = None;
                             if !state.json {
                                 match msg["error"]["message"].as_str() {
+                                    Some(_) if diagnostics.authenticated => eprintln!("session: the prompt failed"),
                                     Some(why) => eprintln!("session: {}", printable(why)),
                                     None => {
                                         writeln!(out)?;
@@ -707,7 +844,64 @@ mod tests {
             endpoint: endpoint.to_owned(),
             json: false,
             since: 0,
+            token_file: None,
+            stdio: false,
         }
+    }
+
+    /// A secret the bridge takes, built at run time.
+    fn secret() -> String {
+        "0123456789abcdef".repeat(4)
+    }
+
+    /// A token is read only from a private regular file, and no refusal
+    /// shows what the file holds.
+    #[test]
+    fn a_token_comes_only_from_a_private_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let secret = secret();
+        let short = "s3cr3t-but-short";
+        for (name, content, mode, ok) in [
+            ("plain", secret.clone(), 0o600, true),
+            ("line", format!("{secret}\n"), 0o400, true),
+            ("group", secret.clone(), 0o640, false),
+            ("others", secret.clone(), 0o604, false),
+            ("short", short.to_owned(), 0o600, false),
+            ("two-lines", format!("{secret}\n\n"), 0o600, false),
+            ("crlf", format!("{secret}\r\n"), 0o600, false),
+            (
+                "space",
+                format!("{} {}", &secret[..20], &secret[20..]),
+                0o600,
+                false,
+            ),
+            ("long", "x".repeat(2000), 0o600, false),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &content).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            match read_token(&path) {
+                Ok(value) => {
+                    assert!(ok, "{name} was taken");
+                    assert!(value.is_sensitive());
+                    assert_eq!(value.to_str().unwrap(), format!("{BEARER}{secret}"));
+                    assert!(!format!("{value:?}").contains(&secret), "{name}");
+                }
+                Err(e) => {
+                    assert!(!ok, "{name}: {e:#}");
+                    let e = format!("{e:#}");
+                    assert!(
+                        !e.contains(&secret[..16]) && !e.contains(short),
+                        "{name}: {e}"
+                    );
+                }
+            }
+        }
+        let link = dir.path().join("link");
+        symlink(dir.path().join("plain"), &link).unwrap();
+        assert!(read_token(&link).is_err());
+        assert!(read_token(dir.path()).is_err());
     }
 
     #[test]
@@ -719,6 +913,24 @@ mod tests {
         assert!(err.contains("ws:// is only for loopback"), "{err}");
         for endpoint in ["http://127.0.0.1/", "runner.example.ts.net"] {
             assert!(run(&args(endpoint)).is_err(), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn handshake_diagnostics_report_status_without_authenticated_body() {
+        let body = secret();
+        let token = HeaderValue::from_str(&format!("{BEARER}{body}")).unwrap();
+        for token in [None, Some(&token)] {
+            let response = tungstenite::http::Response::builder()
+                .status(403)
+                .body(Some(body.as_bytes().to_vec()))
+                .unwrap();
+            let error =
+                Diagnostics::new(token).handshake(tungstenite::Error::Http(Box::new(response)));
+            assert!(error.is::<Refused>());
+            let message = error.to_string();
+            assert!(message.contains("HTTP 403"));
+            assert_eq!(message.contains(&body), token.is_none());
         }
     }
 
@@ -909,7 +1121,7 @@ mod tests {
         tx.send(Ok("second".to_owned())).await.unwrap();
         drop(tx);
         let mut out = Vec::new();
-        let exit = session(&args(&endpoint), rx, &mut out, std::future::pending())
+        let exit = session(&args(&endpoint), None, rx, &mut out, std::future::pending())
             .await
             .unwrap();
         assert_eq!(exit, Exit::Success);
@@ -977,7 +1189,7 @@ mod tests {
         let detach = async {
             let _ = detach_rx.await;
         };
-        let exit = session(&args(&endpoint), rx, &mut out, detach)
+        let exit = session(&args(&endpoint), None, rx, &mut out, detach)
             .await
             .unwrap();
         assert_eq!(exit, Exit::Success);
@@ -1008,7 +1220,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         tx.send(Ok("first".to_owned())).await.unwrap();
         let mut out = Vec::new();
-        let exit = session(&args(&endpoint), rx, &mut out, std::future::pending())
+        let exit = session(&args(&endpoint), None, rx, &mut out, std::future::pending())
             .await
             .unwrap();
         assert_eq!(exit, Exit::Failure);

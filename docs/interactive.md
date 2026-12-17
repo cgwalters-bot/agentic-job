@@ -81,8 +81,24 @@ services that can reach it.
 | Run environment | Set `AGENTIC_JOB_ATTACH_TOKEN` to a fresh secret for each run (32–1024 bytes of visible ASCII; `openssl rand -hex 32` is one way to generate it). The reusable workflow does not pass this variable. |
 | Gateway | Open the WebSocket with `Authorization: Bearer SECRET`, using the same secret. The bridge does not encrypt this connection, so do not expose it on a public or shared network without transport encryption. |
 
-The terminal client cannot connect directly to this bridge: it does not send
-the bearer header. For a gateway client, see the [ACP wire reference](../specs/session.md#wire).
+To attach with `session connect`, put the secret in a file only you can read
+(`chmod 600`) and pass `--token-file PATH`. Point the client at a `wss://`
+gateway for the bridge, with a publicly trusted certificate for the name in
+the URL. That requirement holds even through an SSH forward. The client
+does not take the secret as an argument or include it in its diagnostics.
+For a gateway client, see the
+[ACP wire reference](../specs/session.md#wire).
+
+## From an ACP client
+
+An editor or other standard ACP client can use the session as its agent:
+configure its agent command as
+`agentic-job session connect --stdio [--token-file PATH] ENDPOINT`. The client
+sends `initialize`, `session/new` and its prompts itself, and gets only the
+answers to its requests and the session's updates. There is no automatic
+reconnection: when the connection drops, the command fails, and the client
+starts it again. Closing its input ends the session once its requests are
+answered.
 
 ## Session limits
 

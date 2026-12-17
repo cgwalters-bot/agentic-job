@@ -249,6 +249,21 @@ which ends the session; Ctrl-C only detaches, printing the cursor a later
 `connect --since` resumes from. The client let in is the only one while it
 is connected: later connections are closed unanswered.
 
+With `--token-file PATH`, `connect` sends the file's attach secret as
+`Authorization: Bearer` for `[session] bind`. It reads the secret only from a
+regular file of its own, not through a link, whose group and others have no access,
+since another user who could read it could attach instead. It takes no secret
+as an argument, which other users' `ps` shows, and omits it from client
+diagnostics. It requires `wss://` with the endpoint's certificate verified,
+even through a tunnel. Plain `ws://` to loopback is unchanged without the flag.
+With `--stdio` it is a standard ACP client's agent command instead: it passes
+each JSON line of the client's input to the bridge and prints only the
+responses to the client's own requests and `session/update` notifications. A
+client answers its agent's requests for the operator, so no request from the
+bridge, which the agent can reach, is passed on. That mode has one connection,
+whose drop fails the command, and closes normally once its input has ended
+and its requests are answered.
+
 ## Trust boundaries
 
 **The operator's client** can send prompts to this one session and cancel its

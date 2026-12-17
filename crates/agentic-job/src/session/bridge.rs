@@ -117,7 +117,10 @@ pub const ATTACH_TOKEN_VAR: &str = "AGENTIC_JOB_ATTACH_TOKEN";
 /// How long an attach secret may be, in bytes: at least 128 bits written
 /// as hex, and within a header.
 const ATTACH_TOKEN_LEN: std::ops::RangeInclusive<usize> = 32..=1024;
-const BEARER: &str = "Bearer ";
+/// What an attach secret must be, for refusals: [`ATTACH_TOKEN_LEN`].
+pub const ATTACH_TOKEN_SHAPE: &str =
+    "32 to 1024 bytes of visible ASCII, such as `openssl rand -hex 32`";
+pub const BEARER: &str = "Bearer ";
 const NO_ATTACH_TOKEN: &str = "no Authorization: Bearer with the attach secret";
 const WRONG_ATTACH_TOKEN: &str = "the attach secret is not this run's";
 /// How long the session waits for a prompt unless `session.idle-minutes`
@@ -422,14 +425,16 @@ pub struct AttachSecret(ring::digest::Digest);
 impl AttachSecret {
     pub fn new(secret: &str) -> Result<Self> {
         ensure!(
-            ATTACH_TOKEN_LEN.contains(&secret.len())
-                && secret.bytes().all(|b| b.is_ascii_graphic()),
-            "{ATTACH_TOKEN_VAR} must be {} to {} bytes of visible ASCII, such as \
-             `openssl rand -hex 32`",
-            ATTACH_TOKEN_LEN.start(),
-            ATTACH_TOKEN_LEN.end()
+            Self::well_formed(secret),
+            "{ATTACH_TOKEN_VAR} must be {ATTACH_TOKEN_SHAPE}"
         );
         Ok(Self(digest(secret.as_bytes())))
+    }
+
+    /// Whether SECRET is one the bridge takes, as [`ATTACH_TOKEN_SHAPE`]
+    /// says.
+    pub fn well_formed(secret: &str) -> bool {
+        ATTACH_TOKEN_LEN.contains(&secret.len()) && secret.bytes().all(|b| b.is_ascii_graphic())
     }
 
     /// Why REQUEST is refused; `None` where its one `Authorization` is

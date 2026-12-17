@@ -58,6 +58,11 @@ impl Regular {
     pub fn size(&self) -> u64 {
         self.size
     }
+
+    /// The metadata of the file opened, not of whatever has its name now.
+    pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
 }
 
 impl Read for Regular {

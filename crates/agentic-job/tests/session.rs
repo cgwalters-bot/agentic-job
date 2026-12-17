@@ -137,6 +137,49 @@ fn connect_refuses_a_replacement_session() {
     }
 }
 
+#[test]
+fn connect_checks_transport_before_dialing() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
+    let token = "0123456789abcdef".repeat(4);
+    std::fs::File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap()
+        .write_all(token.as_bytes())
+        .unwrap();
+    for mode in ["--json", "--stdio"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_agentic-job"))
+            .args(["session", "connect", mode, "--token-file"])
+            .arg(&path)
+            .arg(endpoint)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{mode}");
+        assert!(result.stdout.is_empty(), "{mode}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("--token-file requires a wss:// endpoint"),
+            "{mode}"
+        );
+        assert!(
+            !stderr.contains(&token),
+            "unexpected diagnostic text for {mode}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
 /// Where the condensed log of a session under test goes.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);

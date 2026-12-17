@@ -13,7 +13,7 @@ flags. See [stable interfaces](stable-interfaces.md) for compatibility promises.
 | To… | Use | What to expect |
 | --- | --- | --- |
 | Inspect a finished run | `audit DIR [--json]` | Reads downloaded [artifacts](workflow.md#auditing-downloaded-artifacts) offline without executing or applying them. Findings alone do not cause a nonzero exit. |
-| Talk to a running agent | `session connect ENDPOINT [--json] [--since CURSOR]` | [Attach or reconnect](interactive.md#attaching-to-a-session), replaying retained messages after the cursor. Ctrl-C detaches; end of input ends the session. |
+| Talk to a running agent | `session connect ENDPOINT [--json] [--since CURSOR] [--token-file PATH] [--stdio]` | [Attach or reconnect](interactive.md#attaching-to-a-session), replaying retained messages after the cursor. Ctrl-C detaches; end of input ends the session. `--token-file` sends an [attach gateway](interactive.md#an-attach-gateway)'s secret; `--stdio` serves an ACP client. |
 | Validate a hand-back from inside a run | `handback check` | Check changes, requests and the outcome report. From a workstation, try the [credential-free example](contributing.md#check-a-local-hand-back) instead. |
 
 ### Compose a pipeline
