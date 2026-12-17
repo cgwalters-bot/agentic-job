@@ -2574,34 +2574,51 @@ fn runner_admission_precedes_setup_and_setup_is_isolated() {
             assert!(!home.exists());
         }
     }
-    for (text, script, code) in [
-        ("[setup]\npackages = []", "", 0),
+    let runner_temp = dir.path().join("runner-temp");
+    std::fs::create_dir(&runner_temp).unwrap();
+    for (text, script, token, code) in [
+        ("[setup]\npackages = []", "", None, 0),
         (
             "[setup]\nscript = 'setup.sh'\n[host.env]\nTOOLCHAIN_OPTION = 'configured'",
             "#!/bin/sh\npwd > \"$HOME/pwd\"\nenv > \"$HOME/env\"\n",
+            Some("setup-read-fixture"),
             0,
         ),
         // The table's deprecated name, which `config` no longer writes.
         (
-            "[setup]\nscript = 'setup.sh'\n[sandbox.env]\nTOOLCHAIN_OPTION = 'configured'\nPATH = '/opt/toolchain:/usr/local/bin:/usr/bin:/bin'",
+            "[setup]\nscript = 'setup.sh'\n[sandbox.env]\nTOOLCHAIN_OPTION = 'configured'\nPATH = '/opt/toolchain:/usr/local/bin:/usr/bin:/bin'\nGH_TOKEN = 'configured'\nGITHUB_WORKSPACE = '/not-the-caller'\nRUNNER_TEMP = '/not-the-runner-temp'",
             "#!/bin/sh\npwd > \"$HOME/pwd\"\nenv > \"$HOME/env\"\n",
+            Some(""),
             0,
         ),
-        ("[setup]\nscript = 'setup.sh'", "#!/bin/sh\nexit 3\n", 3),
+        (
+            "[setup]\nscript = 'setup.sh'\n[host.env]\nTOOLCHAIN_OPTION = 'configured'",
+            "#!/bin/sh\npwd > \"$HOME/pwd\"\nenv > \"$HOME/env\"\n",
+            None,
+            0,
+        ),
+        (
+            "[setup]\nscript = 'setup.sh'",
+            "#!/bin/sh\nexit 3\n",
+            None,
+            3,
+        ),
     ] {
         std::fs::write(&config, text).unwrap();
         std::fs::write(dir.path().join("setup.sh"), script).unwrap();
-        let result = run_step(
-            "agent.yml",
-            "The setup script",
-            dir.path(),
-            &[
-                ("RUNNER_TEMP", path(dir.path())),
-                ("AGENT_HOME", path(&home)),
-                ("JOB_CREDENTIAL", "must-not-reach-setup"),
-            ],
-        );
+        let mut step_env = vec![
+            ("GITHUB_WORKSPACE", path(dir.path())),
+            ("RUNNER_TEMP", path(&runner_temp)),
+            ("AGENT_HOME", path(&home)),
+            ("GITHUB_TOKEN", "must-not-reach-setup"),
+            ("INFERENCE_RUN_TOKEN", "must-not-reach-setup"),
+            ("INFERENCE_ADDRESS", "must-not-reach-setup"),
+        ];
+        step_env.extend(token.map(|token| ("GH_TOKEN", token)));
+        let result = run_step("agent.yml", "The setup script", dir.path(), &step_env);
         assert_eq!(result.status.code(), Some(code), "{result:?}");
+        assert!(result.stdout.is_empty() && result.stderr.is_empty());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
         if script.is_empty() {
             assert!(!home.exists());
         }
@@ -2628,7 +2645,19 @@ fn runner_admission_precedes_setup_and_setup_is_isolated() {
                 env.lines()
                     .any(|line| line == format!("PATH=/usr/local/libexec:{suffix}"))
             );
-            assert!(!env.contains("JOB_CREDENTIAL") && !env.contains("RUNNER_TEMP"));
+            for key in ["GITHUB_WORKSPACE", "RUNNER_TEMP", "GH_TOKEN"] {
+                let value = env.lines().find_map(|line| {
+                    let (name, value) = line.split_once('=')?;
+                    (name == key).then_some(value)
+                });
+                let expected = match key {
+                    "GITHUB_WORKSPACE" => Some(path(dir.path())),
+                    "RUNNER_TEMP" => Some(path(&runner_temp)),
+                    _ => token.filter(|token| !token.is_empty()),
+                };
+                assert_eq!(value, expected, "{key}");
+            }
+            assert!(!env.contains("must-not-reach-setup"));
         }
     }
 }

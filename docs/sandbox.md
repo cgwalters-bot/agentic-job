@@ -43,6 +43,14 @@ See [the agent job](secure-host.md#the-agent-job) for image compatibility.
 
 Keep setup inputs under caller control. The reusable workflow runs `setup.script`
 after hardening, as the runner user in the agent's home with `host.env`.
+The setup helper also passes `GITHUB_WORKSPACE` (the trusted caller's checkout,
+not the agent's target) and `RUNNER_TEMP`. A caller-owned agent job can set
+`GH_TOKEN: ${{ inputs.github-reads && github.token || '' }}` in the setup
+step's environment if the job token is read-only. The helper omits `GH_TOKEN`
+when the step leaves it unset or empty. These three values come from the step,
+not `host.env`. Don't print the token, save it, or pass any other credential to
+setup.
+
 `agentic-job config --host` omits the script; `sandbox setup` rejects a host
 configuration that includes it. Agent commands start in the directory passed
 to `run --runner-home` with a clean environment and caller overrides from
