@@ -164,20 +164,21 @@ incomplete even if the turn ends normally.
 
 Set `goal = true` in `[session]` to have the agent's own harness send it back to
 work when it stops before handing back, ahead of the reminder. This is off by
-default and applies only to task runs. The goal is met when the task is done
-and `agentic-job handback check` was shown to exit 0, or when the agent stopped
-early and recorded why. The reminder and the run's own check still decide
+default and applies only to task runs that don't listen for an operator. The
+goal is met when the task is done and `agentic-job handback check` was shown to
+exit 0, or when the agent stopped early and recorded why. The reminder and the run's own check still decide
 whether the run failed.
 
 - An agent whose ACP initialize response advertises a goal control (`_meta.goal`
   with a `controlMethod` and the `set` and `clear` actions) gets the goal set
-  once the task's turn runs. The pinned opencode and Vibe don't advertise one;
+  once it sends an update of the task's turn. The pinned opencode and Vibe don't advertise one;
   they pick it up from a pin that does.
 - Claude Code refuses `/goal` under the managed `allowManagedHooksOnly`, which
   stays, and the pinned adapter offers its goal control only to JetBrains AIR.
   Claude runs get a managed Stop hook instead, which runs
-  `agentic-job handback check --stop-hook` and sends the agent back with the
-  problems found, at most once a turn. A host set up by an older release, whose
+  `handback check --stop-hook` of root's copy of the full CLI,
+  `/usr/local/libexec/agentic-job`, and sends the agent back with the problems
+  found, at most once a turn. A host set up by an older release, whose
   managed settings lack the hook, still runs, without it.
 
 Goal rounds are part of the agent's turn, so the timeout, request cap and budget

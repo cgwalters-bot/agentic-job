@@ -101,12 +101,12 @@ impl Command {
                 }
             }
             Self::Check { stop_hook } => {
+                if *stop_hook {
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    return Ok(self::stop_hook(home.as_deref(), std::io::stdin().lock()));
+                }
                 let home = std::env::var_os("HOME").context("HOME is not set")?;
                 let home = Path::new(&home);
-                if *stop_hook {
-                    let exe = std::env::current_exe().context("finding this program's own path")?;
-                    return Ok(self::stop_hook(home, &exe, std::io::stdin().lock()));
-                }
                 let report = validate(home, &RunFile::read(home)?)?;
                 for note in &report.notes {
                     println!("note: {note}");
@@ -169,14 +169,11 @@ const STOP_HOOK_REASON: &str = "`agentic-job handback check` found the problems 
 /// run with `[session] goal`, its INPUT the hook's. It blocks a stop only
 /// where Claude Code says no Stop hook caused the turn it ends
 /// (`stop_hook_active`), so at most once a turn: the session's reminder,
-/// not the hook, decides whether the run failed. An input it cannot read,
-/// or a check that fails to run, lets the agent stop.
-///
-/// The check is EXE's `handback check` in HOME, with no environment but
-/// HOME and the host's fixed PATH: the hook runs outside the session's
-/// permission requests, in whatever environment Claude Code's settings
-/// give it, and the check is to depend on none of that.
-fn stop_hook(home: &Path, exe: &Path, input: impl std::io::Read) -> Exit {
+/// not the hook, decides whether the run failed. An input it cannot read
+/// lets the agent stop, and so does a check that fails to run: that
+/// exits 1, which Claude Code shows and does not block on, never the 2
+/// an error out of a command exits with.
+fn stop_hook(home: Option<&Path>, input: impl std::io::Read) -> Exit {
     use std::io::Read;
     let mut bytes = Vec::new();
     if input
@@ -187,42 +184,26 @@ fn stop_hook(home: &Path, exe: &Path, input: impl std::io::Read) -> Exit {
     {
         return Exit::Success;
     }
-    // As the session sets no goal for a run that requires no output.
-    if RunFile::read(home).is_ok_and(|run| !capture::requires_output(&run.policy)) {
-        return Exit::Success;
-    }
-    let checked = Process::new(exe)
-        .args(["handback", "check"])
-        .env_clear()
-        .env("HOME", home)
-        .env("PATH", crate::sandbox::host::PATH_DIRS.join(":"))
-        .current_dir(home)
-        .stdin(Stdio::null())
-        .output();
-    let output = match checked {
-        Ok(output) => output,
-        Err(err) => {
-            eprintln!(
-                "agentic-job handback check: running {}: {err}",
-                exe.display()
-            );
-            return Exit::Failure;
+    let checked = home.context("HOME is not set").and_then(|home| {
+        let run = RunFile::read(home)?;
+        // As the session sets no goal for a run that requires no output.
+        if !capture::requires_output(&run.policy) {
+            return Ok(None);
         }
-    };
-    let said = || {
-        eprint!("{}", String::from_utf8_lossy(&output.stdout));
-        eprint!("{}", String::from_utf8_lossy(&output.stderr));
-    };
-    match output.status.code() {
-        Some(0) => Exit::Success,
-        // Problems found: the agent is to fix them.
-        Some(code) if code == i32::from(Exit::Failure.code()) => {
-            said();
+        validate(home, &run).map(Some)
+    });
+    match checked {
+        Ok(None) => Exit::Success,
+        Ok(Some(report)) if report.problems.is_empty() => Exit::Success,
+        Ok(Some(report)) => {
+            for problem in &report.problems {
+                eprintln!("{problem}");
+            }
             eprintln!("{STOP_HOOK_REASON}");
             Exit::Command(STOP_HOOK_BLOCK)
         }
-        _ => {
-            said();
+        Err(err) => {
+            eprintln!("agentic-job handback check --stop-hook: {err:#}");
             Exit::Failure
         }
     }
@@ -1458,74 +1439,22 @@ mod tests {
         (dir, run)
     }
 
-    /// The Stop hook sends the agent back once a turn while the check
-    /// finds problems, never where it cannot tell, and runs the check in
-    /// an environment of its own.
+    /// The Stop hook blocks nothing it cannot read as a first stop, and
+    /// holds a run that allows no output to none.
     #[test]
-    fn the_stop_hook_blocks_only_a_first_stop_with_problems() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        // Stands in for `agentic-job`: exits with the status in `status`,
-        // having noted its arguments and environment.
-        let exe = home.join("check");
-        std::fs::write(
-            &exe,
-            "#!/bin/sh\necho \"$@\" > args\nenv > env\necho a problem\nexit \"$(cat status)\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let first = br#"{"hook_event_name": "Stop", "stop_hook_active": false}"#;
-        let again = br#"{"hook_event_name": "Stop", "stop_hook_active": true}"#;
-        for (input, status, exit) in [
-            (&first[..], "1", Exit::Command(STOP_HOOK_BLOCK)),
-            (&first[..], "0", Exit::Success),
-            // The check could not run: the agent may stop.
-            (&first[..], "2", Exit::Failure),
-            (&again[..], "1", Exit::Success),
-            (&br#"{"hook_event_name": "Stop"}"#[..], "1", Exit::Success),
-            (&b"not json"[..], "1", Exit::Success),
-            (&b""[..], "1", Exit::Success),
-        ] {
-            std::fs::write(home.join("status"), status).unwrap();
-            assert_eq!(
-                stop_hook(home, &exe, input),
-                exit,
-                "{} {status}",
-                String::from_utf8_lossy(input)
-            );
-        }
-        assert_eq!(
-            std::fs::read_to_string(home.join("args")).unwrap(),
-            "handback check\n"
-        );
-        let env = std::fs::read_to_string(home.join("env")).unwrap();
-        let names: BTreeSet<&str> = env
-            .lines()
-            .filter_map(|l| l.split_once('='))
-            .map(|(k, _)| k)
-            .collect();
-        assert!(names.contains("HOME") && names.contains("PATH"), "{env}");
-        // What sh adds of its own, and nothing else.
-        assert!(
-            names
-                .iter()
-                .all(|name| ["HOME", "PATH", "PWD", "SHLVL", "_", "OLDPWD"].contains(name)),
-            "{env}"
-        );
-        assert!(env.contains("PATH=/usr/local/bin:/usr/bin:/bin\n"), "{env}");
-        // No program to run the check with.
-        assert_eq!(
-            stop_hook(home, &home.join("missing"), &first[..]),
-            Exit::Failure
-        );
-        // A run that allows no output is not held to one.
-        let (_checkout, run) = self::home(json!({}));
-        let file = home.join(RUN_FILE);
+    fn the_stop_hook_lets_other_stops_end() {
+        let (dir, run) = home(json!({}));
+        let file = dir.path().join(RUN_FILE);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, serde_json::to_vec(&run).unwrap()).unwrap();
-        std::fs::write(home.join("status"), "1").unwrap();
-        assert_eq!(stop_hook(home, &exe, &first[..]), Exit::Success);
+        for input in [
+            &br#"{"hook_event_name": "Stop", "stop_hook_active": false}"#[..],
+            br#"{"hook_event_name": "Stop"}"#,
+            b"not json",
+            b"",
+        ] {
+            assert_eq!(stop_hook(Some(dir.path()), input), Exit::Success);
+        }
     }
 
     #[test]

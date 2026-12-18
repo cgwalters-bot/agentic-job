@@ -28,6 +28,17 @@ use super::provider::{self, Class};
 pub const ACP_LOG: &str = "acp.jsonl";
 pub const STDERR_LOG: &str = "agent-stderr.log";
 
+/// The `session/update` kinds an agent sends only while a turn runs: its
+/// words, its thoughts and its tool calls. Not, say, the commands
+/// claude-agent-acp lists on its own after `session/new`.
+const TURN_UPDATES: &[&str] = &[
+    "agent_message_chunk",
+    "agent_thought_chunk",
+    "tool_call",
+    "tool_call_update",
+    "plan",
+];
+
 /// One line of `acp.jsonl`: a JSON-RPC message as it crossed the stream,
 /// parsed (so re-serialized, with its keys in order), or the raw line if
 /// it wasn't JSON.
@@ -63,6 +74,8 @@ pub(super) struct Tap {
     compacted: watch::Sender<u64>,
     /// How many messages have come from the agent.
     heard: watch::Sender<u64>,
+    /// How many of them were updates of a running turn ([`TURN_UPDATES`]).
+    working: watch::Sender<u64>,
 }
 
 struct Inner {
@@ -145,6 +158,7 @@ impl Tap {
             provider_error,
             compacted: watch::Sender::new(0),
             heard: watch::Sender::new(0),
+            working: watch::Sender::new(0),
         })
     }
 
@@ -207,6 +221,12 @@ impl Tap {
                 {
                     self.compacted.send_modify(|n| *n += 1);
                 }
+                if update["sessionUpdate"]
+                    .as_str()
+                    .is_some_and(|kind| TURN_UPDATES.contains(&kind))
+                {
+                    self.working.send_modify(|n| *n = n.wrapping_add(1));
+                }
             }
             self.clients.relay(msg);
         }
@@ -221,6 +241,12 @@ impl Tap {
     /// The count of messages from the agent, which changes with each.
     pub fn heard(&self) -> watch::Receiver<u64> {
         self.heard.subscribe()
+    }
+
+    /// The count of the agent's updates of a running turn, which changes
+    /// with each: that a turn it was sent runs.
+    pub fn working(&self) -> watch::Receiver<u64> {
+        self.working.subscribe()
     }
 
     /// Whether a tool call other than a subagent's task has not finished.

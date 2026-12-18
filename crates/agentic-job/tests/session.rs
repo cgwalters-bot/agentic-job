@@ -3013,11 +3013,11 @@ fn subagents_that_outlast_the_turn() {
 }
 
 /// With `Options::goal`, an agent that advertises a goal control is set
-/// the task as its goal before its turn, and one that stops early goes
-/// back to work by itself, with no reminder. The reminder stays where the
-/// goal does not help, the run's limits end a goal's rounds as any turn,
-/// and an agent without the control, or a run without the option, is
-/// sent no goal.
+/// the task as its goal once its turn shows it runs, and one that stops
+/// early goes back to work by itself, with no reminder. The reminder stays
+/// where the goal does not help, the run's limits end a goal's rounds as
+/// any turn, and an agent without the control, a run without the option,
+/// or a listening session, is sent no goal.
 #[test]
 fn a_goal_holds_the_agent_to_its_task() {
     const OUTPUT: &str = "work/output.txt";
@@ -3135,16 +3135,14 @@ fn a_goal_holds_the_agent_to_its_task() {
             .find(|x| x["dir"] == "send" && x["msg"]["method"] == "_session/goal");
         assert_eq!(sent.is_some(), c.goal_sent, "{name}");
         if let Some(sent) = sent {
-            assert_eq!(
-                sent["msg"]["params"],
-                json!({"sessionId": "fake-session", "action": "set",
-                       "objective": session::goal::CONDITION}),
-                "{name}"
-            );
-            // Set in the task's turn, which the fake requires, and answered.
+            // Set once the agent showed its turn runs, not merely once the
+            // task was sent, and answered.
             let set = r.position(|x| x["msg"]["method"] == "_session/goal");
-            let task = r.position(|x| x["msg"]["method"] == "session/prompt");
-            assert!(task < set, "{name}");
+            let working = r.position(|x| {
+                x["dir"] == "recv"
+                    && x["msg"]["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+            });
+            assert!(working < set, "{name}");
             assert!(
                 r.records.iter().any(|x| x["dir"] == "recv"
                     && x["msg"]["id"] == sent["msg"]["id"]
@@ -3163,6 +3161,32 @@ fn a_goal_holds_the_agent_to_its_task() {
             r.elapsed
         );
     }
+    // A listening session, which an operator may go on with, sets none.
+    let r = run(
+        GOAL_MODE,
+        Setup {
+            files: &[("script.json", NOTHING), ("later.json", WRITE)],
+            timeout_s: 60,
+            output: Some(OUTPUT),
+            goal: true,
+            client: Some((
+                |client| {
+                    let sid =
+                        client.request(1, "session/new", json!({}))["result"]["sessionId"].clone();
+                    client.wait_for_the_task(&sid);
+                },
+                Duration::from_secs(1),
+            )),
+            ..Setup::default()
+        },
+    );
+    assert!(
+        !r.records
+            .iter()
+            .any(|x| x["msg"]["method"] == "_session/goal"),
+        "{}",
+        r.log
+    );
 }
 
 /// A task's turn in which the agent sends nothing for its stall timeout,

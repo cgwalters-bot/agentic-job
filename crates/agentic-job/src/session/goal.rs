@@ -129,17 +129,4 @@ mod tests {
         }
         assert_eq!(Control::advertised(None), None);
     }
-
-    #[test]
-    fn set_names_the_condition() {
-        let control = Control {
-            method: "_session/goal".to_owned(),
-        };
-        let request = control.set(&SessionId::new("s")).unwrap();
-        assert_eq!(request.method, "_session/goal");
-        assert_eq!(
-            request.params,
-            json!({"sessionId": "s", "action": "set", "objective": CONDITION})
-        );
-    }
 }

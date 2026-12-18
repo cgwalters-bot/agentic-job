@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentic_job::config::Config;
 use agentic_job::run::{agent, inference::Endpoint};
+use agentic_job::sandbox::setup::SELF_COPY;
 use agentic_job::session::digest::Digest;
 use agentic_job::session::{self, Record};
 use serde_json::{Value, json};
@@ -58,7 +59,18 @@ fn checked(command: &mut Command) -> Output {
     output
 }
 
-fn run_claude(root: &Path, package: &Path, home: &Path, url: &str, task: &str, listen: bool) {
+/// `agentic-job run` of Claude Code in a private mount namespace, against
+/// the stub at URL; with GOAL, `[session] goal` and a run that requires a
+/// hand-back, its managed Stop hook run by this build of the full CLI.
+fn run_claude(
+    root: &Path,
+    package: &Path,
+    home: &Path,
+    url: &str,
+    task: &str,
+    listen: bool,
+    goal: bool,
+) {
     let repo = root.join("repo");
     std::fs::create_dir_all(repo.join("native/.claude")).unwrap();
     std::fs::write(repo.join("native/CLAUDE.md"), "Keep the result short.\n").unwrap();
@@ -97,27 +109,38 @@ fn run_claude(root: &Path, package: &Path, home: &Path, url: &str, task: &str, l
     let mut config = format!(
         "[agent]\nname = 'claude'\nconfig-repo = {repo_url:?}\nconfig-path = 'native'\nrequire-model = true\n\
          [host]\nenv = {{ PATH = {path:?} }}\n[limits]\ntimeout-minutes = 2\nuncapped = true\n\
-         [egress]\nproxy = false\n[inference]\nurl = {url:?}\nanthropic-url = {url:?}\nregister = 'token-file'\ntoken-file = {token:?}\n"
+         [egress]\nproxy = false\n[inference]\nurl = {url:?}\nanthropic-url = {url:?}\nregister = 'token-file'\ntoken-file = {token:?}\n\
+         [session]\ngoal = {goal}\n"
     );
     let socket = listen.then(|| TcpListener::bind("127.0.0.1:0").unwrap());
     if let Some(socket) = &socket {
         config += &format!(
-            "[session]\nlisten = true\nbind = {:?}\nidle-minutes = 1\n",
+            "listen = true\nbind = {:?}\nidle-minutes = 1\n",
             socket.local_addr().unwrap().to_string()
         );
     }
     let endpoint = Endpoint::from_config(&Config::parse(&config).unwrap().inference)
         .unwrap()
         .unwrap();
-    let (managed, settings) =
-        agent::managed_settings(agent::Kind::Claude, Some(&endpoint), !listen, false).unwrap();
+    let (managed, settings) = agent::managed_settings(
+        agent::Kind::Claude,
+        Some(&endpoint),
+        !listen,
+        goal && !listen,
+    )
+    .unwrap();
+    let outputs = if goal {
+        json!({"noop": {"max": 1}})
+    } else {
+        json!({})
+    };
     for (name, contents) in [
         ("config.toml", config),
         ("meta.json", json!({"run_id": "1"}).to_string()),
         (
             "policy.json",
             json!({"repo": "example-org/repo", "clone_url": repo_url,
-            "base": "main", "kind": "analysis", "safe_outputs": {}, "max_outputs": 1})
+            "base": "main", "kind": "analysis", "safe_outputs": outputs, "max_outputs": 1})
             .to_string(),
         ),
         ("task.txt", task.into()),
@@ -163,6 +186,8 @@ fn run_claude(root: &Path, package: &Path, home: &Path, url: &str, task: &str, l
         ("/etc/passwd", "/etc/passwd"),
         (node, "/usr/bin/node"),
         (env!("CARGO_BIN_EXE_agentic-job"), "/agentic-job"),
+        // Where the managed Stop hook finds the full CLI.
+        (env!("CARGO_BIN_EXE_agentic-job"), SELF_COPY),
         (modules, modules),
         (
             root.join("managed-settings.json").to_str().unwrap(),
@@ -246,6 +271,8 @@ fn transcript(root: &Path, name: &str) -> std::io::Result<String> {
     Ok(text)
 }
 
+/// The pinned package's directory, which AGENTIC_JOB_TEST_CLAUDE_ACP
+/// names; none to skip the test.
 fn pinned_package() -> Option<PathBuf> {
     let Ok(package) = std::env::var("AGENTIC_JOB_TEST_CLAUDE_ACP") else {
         eprintln!(
@@ -303,6 +330,7 @@ fn pinned_claude_acp_offers_file_tools() {
         &server.url,
         "Write the requested file and stop.",
         false,
+        false,
     );
     let first = first.lock().unwrap().take().expect("request with tools");
     assert_eq!(first["model"], MODEL);
@@ -350,6 +378,122 @@ fn pinned_claude_acp_offers_file_tools() {
 #[test]
 fn pinned_claude_acp_waits_for_foreground_bash() {
     bash_transcript(false);
+}
+
+/// With `[session] goal`, Claude Code's managed Stop hook sends a model
+/// that stops before handing back back to work, once, with the problems
+/// `handback check` found; one that stops with a valid hand-back stops,
+/// and neither run needs the session's reminder.
+#[test]
+fn pinned_claude_acp_runs_the_stop_hook() {
+    let Some(package) = pinned_package() else {
+        return;
+    };
+    for stop_first in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let home = root.join("home");
+        let script = Script::new(
+            stop_first,
+            [
+                (
+                    home.join("out/outcome.json"),
+                    "{\"summary\": \"Nothing to do.\", \"tests\": [], \"stopped_early\": null}\n",
+                ),
+                (
+                    home.join("out/safe-outputs.jsonl"),
+                    "{\"type\": \"noop\", \"message\": \"Nothing to do.\"}\n",
+                ),
+            ],
+        );
+        let script = Arc::new(Mutex::new(script));
+        let server = Provider::start({
+            let script = script.clone();
+            move |body| {
+                tool(&body, "Write")?;
+                script.lock().unwrap().next(body)
+            }
+        });
+        run_claude(
+            root,
+            &package,
+            &home,
+            &server.url,
+            "Write the requested file and stop.\n",
+            false,
+            true,
+        );
+        let script = script.lock().unwrap();
+        let log = transcript(root, session::ACP_LOG).unwrap_or_default();
+        assert_eq!(
+            script.sent_back, stop_first,
+            "stop_first={stop_first}\n{log}"
+        );
+        assert!(script.writes.is_empty(), "stop_first={stop_first}");
+        // No reminder, nor any other turn, after the model's last stop.
+        assert_eq!(script.after_end, 0, "stop_first={stop_first}\n{log}");
+    }
+}
+
+/// What Claude Code tells the model when the Stop hook sends it back:
+/// words of the hook's own.
+const SENT_BACK: &str = "found the problems above";
+
+/// What the stub's model does, request by request.
+struct Script {
+    /// Whether it ends its first turn before writing anything.
+    stop_first: bool,
+    /// The files it writes, one a request, in order.
+    writes: std::collections::VecDeque<(PathBuf, String)>,
+    /// Whether a request has offered Write yet.
+    started: bool,
+    /// Whether a request carried the Stop hook's problems.
+    sent_back: bool,
+    /// Whether it ended its turn with nothing left to write.
+    ended: bool,
+    /// The requests with tools after that.
+    after_end: usize,
+}
+
+impl Script {
+    fn new<'a>(stop_first: bool, writes: impl IntoIterator<Item = (PathBuf, &'a str)>) -> Self {
+        Self {
+            stop_first,
+            writes: writes
+                .into_iter()
+                .map(|(path, content)| (path, content.to_owned()))
+                .collect(),
+            started: false,
+            sent_back: false,
+            ended: false,
+            after_end: 0,
+        }
+    }
+
+    /// Answer a request offering Write with the next write or end the turn.
+    fn next(&mut self, body: Value) -> Option<ToolUse> {
+        if !self.started {
+            self.started = true;
+            if self.stop_first {
+                return None;
+            }
+        }
+        self.sent_back |= body["messages"].to_string().contains(SENT_BACK);
+        if let Some((path, content)) = self.writes.pop_front() {
+            return Some(ToolUse {
+                name: "Write",
+                id: if self.writes.is_empty() {
+                    "toolu_stub2"
+                } else {
+                    "toolu_stub1"
+                },
+                input: json!({"file_path": path, "content": content}),
+            });
+        }
+        self.after_end += usize::from(self.ended);
+        self.ended = true;
+        None
+    }
 }
 
 #[test]
@@ -442,7 +586,8 @@ fn bash_transcript(listen: bool) {
         }
     });
     std::thread::scope(|scope| {
-        let run = scope.spawn(|| run_claude(root, &package, &home, &server.url, BASH_TASK, listen));
+        let run = scope
+            .spawn(|| run_claude(root, &package, &home, &server.url, BASH_TASK, listen, false));
         let (first, mut answer, _) = next_request(&requests);
         let background =
             &tool(&first, "Bash").unwrap()["input_schema"]["properties"]["run_in_background"];

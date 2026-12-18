@@ -157,6 +157,104 @@ fn a_review_is_held_to_the_verdict_rule_in_the_session() {
     assert!(!line.contains("`temporary_id`"), "{line}");
 }
 
+/// `handback check --stop-hook`, as Claude Code's managed Stop hook runs
+/// it: exit 2, which keeps the agent working, only for a first stop whose
+/// hand-back has problems; a check that cannot run exits 1, which Claude
+/// Code does not block on.
+#[test]
+fn the_stop_hook_sends_back_only_a_first_stop_without_a_hand_back() {
+    use agentic_job::handback::{RUN_FILE, run_file};
+    use agentic_job::run::clone::Checkout;
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("repo");
+    std::fs::create_dir_all(home.path().join("out")).unwrap();
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.org"]);
+    git(&repo, &["commit", "--allow-empty", "-qm", "Base"]);
+    let policy = serde_json::from_value(serde_json::json!({
+        "repo": "example-org/example", "clone_url": "", "base": "main",
+        "kind": "analysis", "max_outputs": 1,
+        "safe_outputs": {"noop": {"max": 1}},
+        "private": false, "allowed_domains": []
+    }))
+    .unwrap();
+    let checkout = Checkout {
+        dir: repo.clone(),
+        base_commit: git(&repo, &["rev-parse", "HEAD"]).trim().to_owned(),
+        secondary: None,
+    };
+    let path = home.path().join(RUN_FILE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        run_file(&policy, &checkout, "1", &Default::default()).unwrap(),
+    )
+    .unwrap();
+    let hook_with = |home: Option<&Path>, input: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agentic-job"));
+        command
+            .env_clear()
+            .args(["handback", "check", "--stop-hook"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(home) = home {
+            command.env("HOME", home).current_dir(home);
+        }
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let hook = |home: Option<&Path>, active: bool| {
+        let input = serde_json::json!({"hook_event_name": "Stop", "stop_hook_active": active});
+        hook_with(home, &input.to_string())
+    };
+
+    // Nothing handed back yet: sent back once, with the check's problems.
+    let (code, said) = hook(Some(home.path()), false);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(said.contains("handback check"), "{said}");
+    assert_eq!(hook(Some(home.path()), true).0, Some(0));
+    // Nor where it cannot tell whether a Stop hook caused the stop.
+    for input in [r#"{"hook_event_name": "Stop"}"#, "not json", ""] {
+        assert_eq!(hook_with(Some(home.path()), input).0, Some(0), "{input}");
+    }
+
+    std::fs::write(
+        home.path().join("out/outcome.json"),
+        "{\"summary\":\"Done.\",\"tests\":[],\"stopped_early\":null}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("out/safe-outputs.jsonl"),
+        "{\"type\":\"noop\",\"message\":\"Nothing to do.\"}\n",
+    )
+    .unwrap();
+    for active in [false, true] {
+        let (code, said) = hook(Some(home.path()), active);
+        assert_eq!(code, Some(0), "{said}");
+    }
+
+    // No run to check: never a block.
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(hook(Some(empty.path()), false).0, Some(1));
+    assert_eq!(hook(None, false).0, Some(1));
+}
+
 /// A token of GitHub's shape, put together here so that this file holds
 /// none itself: the way the brief tells an agent to write one.
 fn fake_token() -> String {

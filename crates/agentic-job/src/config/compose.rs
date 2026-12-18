@@ -979,10 +979,9 @@ mod tests {
             };
             assert_eq!(value["permissions"]["deny"], deny);
             // A task run's goal is a managed Stop hook; a conversation has none.
-            let hook = &value["hooks"]["Stop"][0]["hooks"][0]["command"];
             assert_eq!(
-                hook.as_str(),
-                (goal && !listen).then_some(crate::run::agent::STOP_HOOK_COMMAND),
+                value.get("hooks").is_some(),
+                goal && !listen,
                 "listen={listen}, goal={goal}"
             );
         }

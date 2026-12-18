@@ -743,8 +743,10 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         stall: spec.stall_timeout.map(Duration::from_secs),
         rate_limit_code: spec.rate_limit_code,
         // The goal's condition is the hand-back, which a conversation's
-        // client judges for itself.
-        goal: goal && output.is_some() && !wait_for_client,
+        // client judges for itself: a listening session, which an
+        // operator may go on with after the task, sets none, as Claude's
+        // managed Stop hook is only a non-listening run's.
+        goal: goal && output.is_some() && conversation.is_none(),
         output,
         restate: restate.filter(|_| spec.notices),
         mcp_servers: &mcp_servers,
@@ -1534,19 +1536,26 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
             }
         };
     }
+    // Before the task is sent: its turn's updates are what is waited for.
+    let mut working = tap.working();
     let request = PromptRequest::new(
         sid.clone(),
         vec![ContentBlock::Text(TextContent::new(task.prompt.to_owned()))],
     );
     let mut response = std::pin::pin!(cx.send_request(request).block_task());
-    // The goal is set once the task's turn runs, as the loop below first
-    // polls this: an adapter then puts it into that turn (claude-agent-acp
-    // steers it in), where on an idle session it would start a turn of
-    // its own, with no task in it yet.
+    // The goal is set once the agent shows that the task's turn runs, by
+    // an update only a running turn sends: an adapter then puts it into
+    // that turn (claude-agent-acp steers it in), where on an idle session
+    // it would start a turn of its own, with no task in it. Having sent
+    // the task shows nothing of the kind. Only the loop below polls this,
+    // so a turn over before that update sets no goal.
     let goal = goal_control.filter(|_| task.goal);
     let mut goal_pending = goal.is_some();
+    let goal_sent = std::cell::Cell::new(false);
     let mut goal_answer = std::pin::pin!(async {
         let control = goal.as_ref()?;
+        working.changed().await.ok()?;
+        goal_sent.set(true);
         let answer = match control.set(&sid) {
             Ok(request) => tokio::time::timeout(GOAL_ANSWER, cx.send_request(request).block_task())
                 .await
@@ -1787,7 +1796,9 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
         }
     };
     // An answer that came with the turn's end, which the loop takes first.
-    if goal_pending {
+    // Only a request sent already is polled: after the turn, a first poll
+    // would send it.
+    if goal_pending && goal_sent.get() {
         match tokio::time::timeout(Duration::ZERO, &mut goal_answer).await {
             Ok(Some((method, answer))) => goal_set(tap, &method, answer),
             Ok(None) => {}

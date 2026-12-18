@@ -22,7 +22,7 @@
 //!   limited to managed ones, which keeps every command and edit a
 //!   permission request the session answers and records. The one
 //!   exception, with `[session] goal`, is the managed Stop hook
-//!   ([`STOP_HOOK_COMMAND`]): the agent's own `handback check`, which
+//!   ([`stop_hook_command`]): the agent's own `handback check`, which
 //!   runs git on its checkout with the checkout's configuration as the
 //!   run's capture does after the session;
 //! - [`CLAUDE_SETTINGS_FILE`], its user settings, which turn off its own
@@ -126,10 +126,9 @@ const CONFIG_CHECKOUT: &str = ".cache/agentic-job/agent-config";
 /// Root's: Claude Code reads its managed settings only from here.
 pub const MANAGED_SETTINGS_FILE: &str = "/etc/claude-code/managed-settings.json";
 /// The managed Stop hook of a run with `[session] goal`, run by the agent's
-/// user: the CLI where hosts install it (as `sandbox::timed` runs it), not
-/// one the PATH Claude Code's settings give would find. A host without it
-/// runs without the hook, the reminder still there.
-pub const STOP_HOOK_COMMAND: &str = "/usr/local/bin/agentic-job handback check --stop-hook";
+/// user, as arguments of root's copy of the full CLI ([`stop_hook_command`]).
+/// A host without the hook runs without it, the reminder still there.
+const STOP_HOOK_ARGS: &str = "handback check --stop-hook";
 /// How long Claude Code waits for it: the check runs git on the checkout.
 const STOP_HOOK_TIMEOUT_S: u64 = 120;
 /// The names the files have in a configuration repository.
@@ -774,7 +773,7 @@ pub fn claude_env(endpoint: &Endpoint, token: &Token) -> BTreeMap<&'static str, 
 /// belong in [`claude_user_settings`].
 ///
 /// With STOP_HOOK, a Stop hook runs the hand-back check
-/// ([`STOP_HOOK_COMMAND`]). It stands in for Claude Code's `/goal`,
+/// ([`stop_hook_command`]). It stands in for Claude Code's `/goal`,
 /// which refuses to run under `allowManagedHooksOnly`: a managed hook is
 /// the only kind that setting lets run, so it stays.
 fn claude_managed_settings(endpoint: &Endpoint, foreground_only: bool, stop_hook: bool) -> Value {
@@ -811,11 +810,20 @@ fn claude_managed_settings(endpoint: &Endpoint, foreground_only: bool, stop_hook
     if stop_hook {
         settings["hooks"] = json!({"Stop": [{"hooks": [{
             "type": "command",
-            "command": STOP_HOOK_COMMAND,
+            "command": stop_hook_command(),
             "timeout": STOP_HOOK_TIMEOUT_S,
         }]}]});
     }
     settings
+}
+
+/// The managed Stop hook's command: root's copy of the full CLI, which
+/// `sandbox setup` and `sandbox prepare` install as they write the managed
+/// settings that name it. Not `/usr/local/bin/agentic-job`, which the
+/// secure-host image replaces with its host-only CLI, and not a program
+/// the PATH Claude Code's settings give would find.
+fn stop_hook_command() -> String {
+    format!("{} {STOP_HOOK_ARGS}", crate::sandbox::setup::SELF_COPY)
 }
 
 /// Claude Code's user settings, which `run` writes in the agent's home.
@@ -2107,13 +2115,17 @@ mod tests {
         let got = claude(&configured, &token(), &Source::default(), true, true);
         let (path, content) = got.managed.as_ref().unwrap();
         let mut hooked: Value = serde_json::from_str(content).unwrap();
-        assert_eq!(
-            hooked["hooks"],
-            json!({"Stop": [{"hooks": [{"type": "command", "command": STOP_HOOK_COMMAND,
-                                        "timeout": STOP_HOOK_TIMEOUT_S}]}]})
-        );
-        hooked.as_object_mut().unwrap().remove("hooks");
+        assert!(hooked.as_object_mut().unwrap().remove("hooks").is_some());
         assert_eq!(hooked, plain);
+        // This CLI takes the hook's command: one it refused would exit 2,
+        // which keeps Claude Code from ever stopping.
+        let command = stop_hook_command();
+        let mut words = command.split(' ');
+        assert_eq!(words.next(), Some(crate::sandbox::setup::SELF_COPY));
+        <crate::cli::Cli as clap::Parser>::try_parse_from(
+            std::iter::once("agentic-job").chain(words),
+        )
+        .unwrap();
         // A conversation is not held to a hand-back.
         let listening = claude(&configured, &token(), &Source::default(), false, true);
         let listening: Value =
