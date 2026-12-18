@@ -265,6 +265,8 @@ struct Setup<'a> {
     stall_s: Option<u64>,
     /// The registry's `rate-limit-code` for the agent.
     rate_limit_code: Option<i32>,
+    /// The runtime's blocking threads, where not tokio's default.
+    blocking_threads: Option<usize>,
 }
 
 /// What a test's client does on its end of the connection.
@@ -805,6 +807,9 @@ fn try_run(
     } else {
         tokio::runtime::Builder::new_multi_thread()
     };
+    if let Some(threads) = setup.blocking_threads {
+        builder.max_blocking_threads(threads);
+    }
     let runtime = builder.enable_all().build().unwrap();
     let start = Instant::now();
     let returned = runtime.block_on(async {
@@ -3345,6 +3350,9 @@ const START_COMMAND: &str = r#"[
          "command": "echo $$ > worker; read -r line < release && touch finished"}}
     ]"#;
 
+/// What the result says of a command still running after the session.
+const STILL_RUNNING: &str = "still running when the session ended";
+
 /// A task's turn that left its output, or needs none, gets no further
 /// turn, and a command it left running is only recorded; one that left
 /// none is reminded once, and of a running command too.
@@ -3478,17 +3486,78 @@ fn a_turn_that_ends_with_a_command_running() {
             );
         }
         assert_eq!(r.path("work/finished").exists(), finished, "{}", r.log);
-        let message = r.result["message"].as_str();
-        assert_eq!(
-            message.is_some_and(|m| m.contains("command still running")),
-            still_running,
-            "{}",
-            r.result
-        );
-        if success && !still_running && client.is_none() {
-            assert_eq!(message, None, "{}", r.log);
+        assert_still_running(&r, still_running);
+        if success && client.is_none() {
+            assert_eq!(r.result["message"], Value::Null, "{}", r.log);
         }
     }
+}
+
+/// Whether R's result and log say a command was still running.
+fn assert_still_running(r: &Run, still_running: bool) {
+    assert_eq!(
+        r.result["still_running"].as_bool().unwrap_or_default(),
+        still_running,
+        "{}\n{}",
+        r.result,
+        r.log
+    );
+    assert_eq!(r.log.contains(STILL_RUNNING), still_running, "{}", r.log);
+}
+
+/// The scan for commands still running comes after the session's result:
+/// a slow one cannot fail an agent that exits once it has handed back, and
+/// one after a failed turn records what it finds without changing why the
+/// run failed.
+#[test]
+fn the_final_scan_does_not_change_the_result() {
+    // The output check passes late in the agent's exit grace, and queues
+    // blocking work that delays any scan after it past that grace.
+    let slow_check = |options: &mut Options| {
+        let file = options.cwd.join("output.txt");
+        options.output = Some(Arc::new(move |_: &std::sync::atomic::AtomicBool| {
+            std::thread::sleep(Duration::from_millis(600));
+            tokio::runtime::Handle::current()
+                .spawn_blocking(|| std::thread::sleep(Duration::from_millis(800)));
+            (!file.exists()).then(|| "No output was left.".to_owned())
+        }));
+    };
+    let finish = r#"[{"write": {"title": "Write", "path": "{cwd}/output.txt", "content": "noop\n"}},
+        {"finish": 0}]"#;
+    let r = try_run(
+        SCRIPT_AND_LATER,
+        Setup {
+            files: &[("script.json", finish), ("later.json", "[]")],
+            timeout_s: 60,
+            blocking_threads: Some(1),
+            ..Setup::default()
+        },
+        slow_check,
+    )
+    .unwrap();
+    assert_result(&r, 0, "success");
+    assert_eq!(r.result["message"], Value::Null, "{}", r.log);
+    assert!(r.notices().is_empty(), "{}", r.log);
+
+    // What an agent that exits leaves behind may be hidden from `/proc`,
+    // so this turn fails with the agent alive.
+    let mut steps: Vec<Value> = serde_json::from_str(START_COMMAND).unwrap();
+    steps.push(json!({"stop": "refusal"}));
+    let script = json!(steps).to_string();
+    let r = run(
+        SCRIPT_AND_LATER,
+        Setup {
+            files: &[("script.json", &script), ("later.json", "[]")],
+            timeout_s: 60,
+            output: Some("work/output.txt"),
+            ..Setup::default()
+        },
+    );
+    assert_result(&r, 1, "failure");
+    assert_eq!(r.result["reminded"], false, "{}", r.result);
+    let message = r.result["message"].as_str().unwrap_or_default();
+    assert!(message.contains("the agent stopped: refusal"), "{message}");
+    assert_still_running(&r, true);
 }
 
 /// fake-agent reaps a background command that has exited, so a long

@@ -21,11 +21,12 @@
 //!
 //! A task run whose turn ends well without the output the run requires
 //! (`Options::output`) is not done either: the agent gets one reminder
-//! turn, which also names a command still running in its process group,
-//! and the run fails if it still left none (`remind`). A turn that left
-//! its output gets no further turn. Commands still running when the
-//! session is done with the agent are recorded in its result before the
-//! usual process group cleanup.
+//! turn, which also mentions a command still running in its process
+//! group, and the run fails if it still left none (`remind`). A turn that
+//! left its output gets no further turn. However a task run ends,
+//! commands still running once the session is done with the agent are
+//! recorded in its result before the usual process group cleanup, after
+//! its outcome is settled.
 //!
 //! An agent whose context is compacted during the task's turn may lose
 //! what it was doing and where it hands back: agents have ended their
@@ -152,7 +153,8 @@ const NO_OUTPUT: &str = "the agent ended its turn without the output the run req
 const WAIT_IN_FOREGROUND: &str = "A command in your process group is still running. Before you \
                                   hand back, finish it in the foreground if your work still needs \
                                   it, or stop it if not.";
-const COMMAND_STILL_RUNNING: &str = "the agent ended its turn with a command still running";
+const COMMAND_STILL_RUNNING: &str =
+    "a process started in the agent's group was still running when the session ended";
 /// What a run that failed on a stalled turn says first, which tells it
 /// from a run whose agent failed by itself.
 pub const STALLED: &str = "the agent stalled";
@@ -298,6 +300,11 @@ pub struct RunResult {
     /// What the agent was reminded of, if it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reminder: Option<Reminder>,
+    /// A process started in the agent's group during a task run was still
+    /// running when the session was done with the agent. Only recorded:
+    /// it never changes the result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub still_running: bool,
     /// The run failed because the agent, reminded, still left none of the
     /// output the run requires (`no_handback` in the summary).
     #[serde(default)]
@@ -365,6 +372,7 @@ impl RunResult {
             handed_back: false,
             reminded: false,
             reminder: None,
+            still_running: false,
             no_handback: false,
             item_watch_failed: false,
             stalls: 0,
@@ -725,6 +733,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
     if !wait_for_client {
         let _ = first_request_deadline.set(tokio::time::Instant::now() + FIRST_REQUEST_DEADLINE);
     }
+    let group_check = OnceLock::new();
     let task = Task {
         cwd: &cwd,
         model: model.as_deref(),
@@ -740,6 +749,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         stall: spec.stall_timeout.map(Duration::from_secs),
         rate_limit_code: spec.rate_limit_code,
         output,
+        group_check: &group_check,
         restate: restate.filter(|_| spec.notices),
         mcp_servers: &mcp_servers,
         rate_limit: rate_limit.as_ref(),
@@ -777,7 +787,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
     let sampled_from = tokio::time::Instant::now();
     // Whatever the agent left in its group goes before anything reads its
     // files.
-    let ended = match process::spawn(&argv, &env) {
+    let (ended, still_running) = match process::spawn(&argv, &env) {
         Ok((mut agent, streams)) => {
             let process::Streams {
                 stdin,
@@ -809,10 +819,10 @@ pub async fn run(opts: Options) -> Result<RunResult> {
             // No inference ever started: unlike a spent budget, this cannot
             // become success when an agent answers cancellation with end_turn.
             // Latch the stop before diagnostics, and log before killing it.
-            let (mut ended, mut exited) = tokio::select! {
+            let (mut ended, mut exited, still_running) = tokio::select! {
                 biased;
                 Ok(_) = deadline.wait_for(|why| *why == Some(Stop::NoRequests)) => {
-                    (Ended::stopped(&Stop::NoRequests, false), None)
+                    (Ended::stopped(&Stop::NoRequests, false), None, false)
                 }
                 result = drive(&mut agent, (stdin, stdout), &tap, task, permissions, signals) => result,
             };
@@ -831,14 +841,18 @@ pub async fn run(opts: Options) -> Result<RunResult> {
             // With its writers gone the agent's standard error closes;
             // what was written until then belongs in the log.
             let _ = tokio::time::timeout(EXIT_GRACE, stderr).await;
-            match exited {
+            let ended = match exited {
                 Some(status) => {
                     ended.agent_exited(status, tap.last_stderr(), tap.provider_failure())
                 }
                 None => ended,
-            }
+            };
+            (ended, still_running)
         }
-        Err(e) => Ended::failure(format!("the agent could not be started: {e:#}")),
+        Err(e) => (
+            Ended::failure(format!("the agent could not be started: {e:#}")),
+            false,
+        ),
     };
     watcher.abort();
     if let Some(item_watcher) = item_watcher {
@@ -909,6 +923,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         handed_back: handed_back && outcome != Outcome::Failure,
         reminded: reminder.is_some(),
         reminder,
+        still_running,
         no_handback: no_handback && outcome == Outcome::Failure,
         item_watch_failed: item_watch_failed.load(Ordering::Relaxed),
         stalls: stalls.seen.load(Ordering::Relaxed),
@@ -955,6 +970,9 @@ struct Task<'a> {
     /// `AgentSpec::rate_limit_code`.
     rate_limit_code: Option<i32>,
     output: Option<OutputCheck>,
+    /// The agent's process group as the task's turn started, in a task
+    /// run: set by the session, scanned again after it.
+    group_check: &'a OnceLock<process::GroupCheck>,
     /// `Options::restate`, for an agent that takes notices.
     restate: Option<Restate>,
     mcp_servers: &'a [HttpMcp],
@@ -962,8 +980,10 @@ struct Task<'a> {
 }
 
 /// Speaks ACP with a started agent, over its standard input and output,
-/// until the session ends: how it ended, and the agent's exit status if
-/// it failed by exiting. Returning closes the agent's standard input.
+/// until the session ends: how it ended, the agent's exit status if it
+/// failed by exiting, and whether a process started in its group during
+/// a task run was still running (`RunResult::still_running`). Returning
+/// closes the agent's standard input.
 async fn drive(
     agent: &mut process::Agent,
     (stdin, stdout): (UnixStream, UnixStream),
@@ -971,7 +991,12 @@ async fn drive(
     task: Task<'_>,
     permissions: Policy,
     signals: Signals,
-) -> (Ended, Option<ExitStatus>) {
+) -> (Ended, Option<ExitStatus>, bool) {
+    // Many agents exit once their standard input closes, which the
+    // session's end does, and what they leave in their group may then be
+    // hidden from `/proc`: this keeps it open for the final scan.
+    let held_stdin = rustix::io::fcntl_dupfd_cloexec(&stdin, 0).ok();
+    let group_check = task.group_check;
     let transport = Lines::new(
         Box::pin(outgoing(stdin, tap.clone())),
         Box::pin(incoming(stdout, tap.clone())),
@@ -1050,6 +1075,16 @@ async fn drive(
             },
         },
     };
+    // With the result settled and the agent no longer timed: bounded and
+    // diagnostic only, so it never changes the outcome.
+    let still_running = match group_check.get() {
+        Some(check) => check.has_work().await,
+        None => false,
+    };
+    if still_running {
+        tap.log(&[format!("⚠ {COMMAND_STILL_RUNNING}")]);
+    }
+    drop(held_stdin);
     // A failure is usually the agent having died, and its exit status and
     // last words say more than the request that happened to be waiting.
     // Not so for an agent that answered its reminder: the session failed
@@ -1069,7 +1104,7 @@ async fn drive(
         }
         _ => None,
     };
-    (ended, exited)
+    (ended, exited, still_running)
 }
 
 /// Answers a permission request from the policy; once the session has
@@ -1544,15 +1579,17 @@ async fn session(
             }
         };
     }
-    let group_check = match group {
-        Some(group) if conversation.is_none() => {
-            match before_stop(&mut stop, process::GroupCheck::start(group)).await {
-                Ok(check) => check,
-                Err(stopped) => return stopped,
+    if let Some(group) = group
+        && conversation.is_none()
+    {
+        match before_stop(&mut stop, process::GroupCheck::start(group)).await {
+            Ok(Some(check)) => {
+                let _ = task.group_check.set(check);
             }
+            Ok(None) => {}
+            Err(stopped) => return stopped,
         }
-        _ => None,
-    };
+    }
     let request = PromptRequest::new(
         sid.clone(),
         vec![ContentBlock::Text(TextContent::new(task.prompt.to_owned()))],
@@ -1824,18 +1861,12 @@ async fn session(
             let Some(talk) = conversation.take().filter(|_| goes_on) else {
                 // A conversation's client sees for itself what the
                 // agent left; a task run's turn is the run.
-                return if ended.outcome == Outcome::Success {
-                    remind(
-                        &link,
-                        &mut stop,
-                        &mut nudges,
-                        task.output.as_ref(),
-                        group_check.as_ref(),
-                        ended,
-                    )
-                    .await
-                } else {
-                    ended
+                return match &task.output {
+                    Some(check) if ended.outcome == Outcome::Success => {
+                        let group = task.group_check.get();
+                        remind(&link, &mut stop, &mut nudges, check, group, ended).await
+                    }
+                    _ => ended,
                 };
             };
             return match converse(&link, &mut stop, &mut nudges, talk, None).await {
@@ -2173,64 +2204,29 @@ async fn found_by_stop(check: &OutputCheck) -> bool {
 /// run requires (CHECK), one more turn in which it is reminded, under the
 /// same limits, and told of a command still running in its process group
 /// (GROUP). A run whose agent still left none fails, rather than end well
-/// with nothing to show for it. Commands still running when the session
-/// is done with the agent are recorded in its result; the process group is
-/// killed after the session.
+/// with nothing to show for it.
 async fn remind(
     link: &Link<'_>,
     stop: &mut watch::Receiver<Option<Stop>>,
     nudges: &mut mpsc::UnboundedReceiver<Nudge>,
-    check: Option<&OutputCheck>,
+    check: &OutputCheck,
     group: Option<&process::GroupCheck>,
     ended: Ended,
 ) -> Ended {
-    let running = async || match group {
+    let reason = match has_output(check, stop).await {
+        Ok(None) => return ended,
+        Ok(Some(reason)) => reason,
+        Err(stopped) => return stopped,
+    };
+    let running = match group {
         Some(group) => group.has_work().await,
         None => false,
     };
-    let missing = match check {
-        Some(check) => match has_output(check, stop).await {
-            Ok(missing) => missing.map(|reason| (check, reason)),
-            Err(stopped) => return stopped,
-        },
-        None => None,
+    let reminder = if running {
+        Reminder::OutputAndCommand
+    } else {
+        Reminder::Output
     };
-    let ended = match missing {
-        Some((check, reason)) => {
-            let reminder = if running().await {
-                Reminder::OutputAndCommand
-            } else {
-                Reminder::Output
-            };
-            remind_output(link, stop, nudges, check, reason, reminder).await
-        }
-        None => ended,
-    };
-    // The scan is bounded and diagnostic only: it never changes the outcome.
-    if !running().await {
-        return ended;
-    }
-    link.tap.log(&[format!("⚠ {COMMAND_STILL_RUNNING}")]);
-    Ended {
-        message: Some(match ended.message {
-            Some(message) => format!("{message}; {COMMAND_STILL_RUNNING}"),
-            None => COMMAND_STILL_RUNNING.to_owned(),
-        }),
-        ..ended
-    }
-}
-
-/// The reminder's turn for an agent that left none of the output the run
-/// requires (CHECK), for REASON, and told of a running command if that is
-/// part of the REMINDER.
-async fn remind_output(
-    link: &Link<'_>,
-    stop: &mut watch::Receiver<Option<Stop>>,
-    nudges: &mut mpsc::UnboundedReceiver<Nudge>,
-    check: &OutputCheck,
-    reason: String,
-    reminder: Reminder,
-) -> Ended {
     let Link {
         cx,
         tap,
