@@ -158,10 +158,9 @@ incomplete even if the turn ends normally.
 
 After a non-listening task turn, that reminder also asks the agent to finish or
 stop new members of its process group that are still running. A turn that left
-its output, or needs none, gets no further turn. However a non-listening task
-run ends, new members still running are logged and recorded in the result before
-the process group is killed, without changing the run's outcome. The scan only
-sees members visible in `/proc`; host policy may hide orphaned commands.
+its output, or needs none, gets no further turn, and whatever it left running is
+killed with the process group. The scan before the reminder only sees members
+visible in `/proc`; host policy may hide orphaned commands.
 
 ## Updates of the run's item
 
