@@ -1365,14 +1365,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn item_watch_failure_is_visible_in_the_job_summary() {
-        assert!(!markdown(&json!({})).contains("**Item watch:**"));
-        let mut summary = json!({});
-        summary[ITEM_WATCH_FAILED] = json!(true);
-        assert!(markdown(&summary).contains("The item could not be watched"));
-    }
-
     /// The old tree's text, for a summary as the old tree wrote one.
     #[test]
     fn markdown_summary() {

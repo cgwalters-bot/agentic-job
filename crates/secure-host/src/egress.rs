@@ -397,7 +397,8 @@ fn trust_for_runner(ca: &str) -> Result<()> {
     write(RUNNER_ENV, &runner_env())
 }
 
-fn runner_env() -> String {
+/// The CA environment handoff written by standalone setup and read by the action.
+pub fn runner_env() -> String {
     runner_ca_vars()
         .iter()
         .map(|(name, value)| format!("{name}={value}\n"))
@@ -740,6 +741,17 @@ fn fetch_denylist_with_command(
 fn listening(port: u16) -> bool {
     let addr = SocketAddr::from((PROXY_HOST, port));
     TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).is_ok()
+}
+
+/// Whether the system service and its transparent listener are up. Do not
+/// let the caller's PATH or bus environment select another service manager.
+pub fn write_policy_proxy_active() -> bool {
+    host::succeeds(Command::new("/usr/bin/systemctl").env_clear().args([
+        "--system",
+        "is-active",
+        "--quiet",
+        UNIT,
+    ])) && listening(TRANSPARENT_PORT)
 }
 
 /// Waits until the proxy listens, on its TRANSPARENT port too, and has

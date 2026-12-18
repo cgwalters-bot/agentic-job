@@ -173,6 +173,13 @@ task. Updates are untrusted input, not authorization. Delivery is best effort
 and limited to ten updates per run, each at most 8,000 characters. See `updates`
 in `summary.json` for links to the updates actually sent.
 
+With `egress.write-policy`, the GitHub watch reads the fixed proxy CA path
+when secure-host's export is present or when standalone setup left its root-owned
+handoff and the managed proxy is active. GitHub Actions scopes the action's
+export to the job; the fixed path doesn't tell you when setup ran. Outside the
+action, use a fresh handoff. To export its assignments for other tools, run
+`set -a; . /etc/egress-proxy/runner.env; set +a` in the launch shell after setup.
+
 ### Nudges on the clock
 
 Set `nudges = true` in `[session]` to ask a running agent to checkpoint halfway

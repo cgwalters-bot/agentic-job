@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, SubsecRound, Utc};
@@ -98,6 +98,7 @@ struct Changed {
 /// The GitHub watch's state between polls.
 pub struct Poller {
     watch: Watch,
+    request_timeout: Duration,
     public_http: ureq::Agent,
     proxy_http: Option<ureq::Agent>,
     /// Comments written before it are not updates.
@@ -116,7 +117,6 @@ impl Poller {
         let client = |roots| {
             ureq::Agent::config_builder()
                 .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
-                .timeout_global(Some(REQUEST_TIMEOUT))
                 .http_status_as_error(false)
                 .max_redirects(0)
                 .build()
@@ -126,6 +126,7 @@ impl Poller {
             public_http: client(ureq::tls::RootCerts::WebPki),
             proxy_http: watch.proxy_roots.clone().map(client),
             watch,
+            request_timeout: REQUEST_TIMEOUT,
             // GitHub's times are in whole seconds.
             start: Utc::now().trunc_subsecs(0),
             state: State::new(),
@@ -168,6 +169,9 @@ impl Poller {
         etag: Option<&str>,
         delay: &mut Option<Duration>,
     ) -> Result<Option<Changed>> {
+        // A fallback gets only what is left of this GET's budget, including
+        // the response body read under ureq's global timeout.
+        let deadline = Instant::now() + self.request_timeout;
         let call = |http: &ureq::Agent| {
             let mut request = http
                 .get(url)
@@ -178,7 +182,15 @@ impl Poller {
             if let Some(etag) = etag {
                 request = request.header("If-None-Match", etag);
             }
-            request.call()
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ureq::Error::Timeout(ureq::Timeout::Global));
+            }
+            request
+                .config()
+                .timeout_global(Some(remaining))
+                .build()
+                .call()
         };
         // ureq cannot append certificates to WebPki. If the proxy CA is
         // installed, try it first; only an unknown issuer permits one
@@ -476,46 +488,110 @@ mod tests {
         (304, vec![], String::new())
     }
 
-    #[test]
-    fn item_watch_tls_requires_the_proxy_ca() {
-        use secure_host::proxy::tls::{Authority, CA_CERT};
+    fn tls_stub(dir: &std::path::Path, before_handshake: impl Fn() + Send + 'static) -> Stub {
+        use secure_host::proxy::tls::Authority;
         use tokio_rustls::rustls::{ServerConnection, StreamOwned};
 
-        let dir = tempfile::tempdir().unwrap();
-        let ca = Authority::load_or_create(dir.path()).unwrap();
+        let ca = Authority::load_or_create(dir).unwrap();
         let config = ca.server_config("127.0.0.1").unwrap();
-        let stub = stub_with(
+        stub_with(
             "https",
             vec![issue("The brief", "\"issue\"")],
             vec![comments(
                 &[(1, "2026-10-16T10:03:00Z", "New comment")],
                 "\"comments\"",
             )],
-            move |stream| StreamOwned::new(ServerConnection::new(config.clone()).unwrap(), stream),
-        );
+            move |stream| {
+                before_handshake();
+                StreamOwned::new(ServerConnection::new(config.clone()).unwrap(), stream)
+            },
+        )
+    }
 
-        let missing = crate::tls::proxy_roots_at(&dir.path().join("not-installed.pem")).unwrap();
-        let (seen, _) = poller_with_roots(&stub.api, missing).poll();
-        assert!(
-            matches!(&seen[..], [Seen::ReadFailed(note)] if note.contains("UnknownIssuer")),
-            "{seen:?}"
-        );
+    #[test]
+    fn item_watch_tls_requires_the_proxy_ca() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = tls_stub(dir.path(), || {});
+        let roots =
+            |exported, active| crate::tls::fixture_proxy_roots(exported, dir.path(), active);
+        let rejects = |roots| {
+            let (seen, _) = poller_with_roots(&stub.api, roots).poll();
+            assert!(
+                matches!(&seen[..], [Seen::ReadFailed(note)] if note.contains("UnknownIssuer")),
+                "{seen:?}"
+            );
+        };
+        rejects(roots(None, true).unwrap()); // A CA by itself isn't a handoff.
+        let handoff = dir.path().join("runner.env");
+        std::fs::write(&handoff, "NODE_EXTRA_CA_CERTS=/tmp/other.pem\n").unwrap();
+        rejects(roots(None, true).unwrap());
+        // The same handoff as standalone setup writes, without the action or
+        // an export in the launch environment.
+        std::fs::write(&handoff, secure_host::egress::runner_env()).unwrap();
+        rejects(roots(None, false).unwrap()); // A stale handoff.
+        std::fs::set_permissions(&handoff, std::fs::Permissions::from_mode(0o666)).unwrap();
+        rejects(roots(None, true).unwrap());
+        std::fs::set_permissions(&handoff, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(stub.heads.lock().unwrap().is_empty());
 
-        let roots = crate::tls::proxy_roots_at(&dir.path().join(CA_CERT)).unwrap();
-        let mut trusted = poller_with_roots(&stub.api, roots);
+        let mut standalone = poller_with_roots(&stub.api, roots(None, true).unwrap());
+        std::fs::remove_file(handoff).unwrap();
+        let exported = Some(OsStr::new(secure_host::egress::CA_CERT));
+        let mut action = poller_with_roots(&stub.api, roots(exported, false).unwrap());
+        let received = |seen: Vec<Seen>| {
+            assert_eq!(
+                updates(&seen),
+                [(Kind::Comment, "user1".into(), "New comment".into())],
+                "{seen:?}"
+            );
+        };
+        received(standalone.poll().0);
+        received(action.poll().0);
         // Simulate a direct origin: the first store doesn't know its CA,
         // but the usual store does. Only the successful handshakes send HTTP.
         let mut direct = poller_with_roots(&stub.api, Some(ureq::tls::RootCerts::WebPki));
-        direct.public_http = trusted.proxy_http.clone().unwrap();
-        for poller in [&mut trusted, &mut direct] {
-            let (seen, _) = poller.poll();
-            assert_eq!(
-                updates(&seen),
-                [(Kind::Comment, "user1".into(), "New comment".into())]
-            );
-        }
-        assert_eq!(stub.heads.lock().unwrap().len(), 4);
+        direct.public_http = standalone.proxy_http.clone().unwrap();
+        received(direct.poll().0);
+        assert_eq!(stub.heads.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn item_watch_tls_fallback_shares_the_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let handshakes = Arc::new(AtomicUsize::new(0));
+        let accepted = handshakes.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let stub = tls_stub(dir.path(), move || {
+            let n = accepted.fetch_add(1, Ordering::Relaxed);
+            // Each handshake alone fits the budget, but not both together.
+            std::thread::sleep(Duration::from_millis(if n == 0 { 600 } else { 750 }));
+        });
+        let roots = crate::tls::fixture_proxy_roots(
+            Some(secure_host::egress::CA_CERT.as_ref()),
+            dir.path(),
+            false,
+        )
+        .unwrap();
+        let mut poller = poller_with_roots(&stub.api, Some(ureq::tls::RootCerts::WebPki));
+        poller.public_http = poller_with_roots(&stub.api, roots).proxy_http.unwrap();
+        poller.request_timeout = Duration::from_secs(1);
+        let start = Instant::now();
+        let (seen, _) = poller.poll();
+        let elapsed = start.elapsed();
+        assert_eq!(handshakes.load(Ordering::Relaxed), 2);
+        assert!(
+            matches!(&seen[..], [Seen::ReadFailed(note)] if note.contains("timeout: global")),
+            "{seen:?}"
+        );
+        assert!(
+            elapsed < poller.request_timeout + Duration::from_millis(250),
+            "{elapsed:?}"
+        );
+        assert!(stub.heads.lock().unwrap().is_empty());
     }
 
     fn updates(seen: &[Seen]) -> Vec<(Kind, String, String)> {

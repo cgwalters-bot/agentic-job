@@ -759,7 +759,10 @@ impl Plan {
             std::env::var(steer::gitlab::SERVER_VAR).ok(),
             std::env::var(API_URL_VAR).ok(),
         )?;
-        if let Some(Watch::Github(github)) = &mut watch {
+        if config.egress.write_policy
+            && isolation_source.is_none()
+            && let Some(Watch::Github(github)) = &mut watch
+        {
             match crate::tls::proxy_roots() {
                 Ok(roots) => github.proxy_roots = roots,
                 Err(err) => {
