@@ -12,6 +12,9 @@ inputs:
   job-dir:
     description: Runner-private working directory, outside the sandbox user's home
     default: ${{ github.workspace }}/.agentic-job
+  review-history:
+    description: Pull request number for a review run's earlier reviews; fix runs use the policy upload instead
+    default: ""
   inference-address:
     description: >-
       For a `github-oidc` broker the policy call named by a name only the tailnet resolves: the
@@ -22,6 +25,9 @@ outputs:
   job-dir:
     description: Prepared runner-private working directory
     value: ${{ inputs.job-dir }}
+  review-history-file:
+    description: Path to the collected review history, empty if skipped or unavailable
+    value: ${{ steps.history.outputs.file }}
 runs:
   using: composite
   steps:
@@ -70,6 +76,32 @@ runs:
         sudo install -m 0644 "$JOB_DIR/world_write.bpf.o" /usr/local/bin/world_write.bpf.o
         [ "$agent" != fake ] || sudo install -m 0755 "$JOB_DIR/fake-agent" /usr/local/bin/fake-agent
         agentic-job --version
+    # Before the agent runs, collect with this job's read-only token and
+    # the policy job's binary. The collector sanitizes the forge's text;
+    # a failure leaves the run without this optional context.
+    - name: The pull request's earlier reviews
+      id: history
+      shell: bash
+      env:
+        JOB_DIR: ${{ inputs.job-dir }}
+        GH_TOKEN: ${{ github.token }}
+        PULL: ${{ inputs.review-history }}
+      run: |
+        repo=$GITHUB_REPOSITORY
+        if [ -n "$PULL" ]; then
+          head=$(jq -r '.review_head // empty' "$JOB_DIR/run.json")
+        else
+          PULL=$(jq -r '.fix_review_history // empty' "$JOB_DIR/run.json")
+          [ -n "$PULL" ] || exit 0
+          head=$(jq -r '.fix_review_head' "$JOB_DIR/run.json")
+          repo=$(jq -r '.repo' "$JOB_DIR/run.json")
+        fi
+        if stage=$(mktemp -d -- "$RUNNER_TEMP/review-context.XXXXXXXX") &&
+          GITHUB_REPOSITORY="$repo" PULL="$PULL" HEAD_SHA="$head" agentic-job review history --output "$stage/review-history.json"; then
+          printf 'file=%s\n' "$stage/review-history.json" >> "$GITHUB_OUTPUT"
+        else
+          echo '::warning::the run continues without earlier reviews'
+        fi
     # The task is the policy job's, and what the run is called is this
     # job's: its machine's cores, and the run it belongs to.
     - name: Write what the run is called

@@ -998,6 +998,148 @@ fn bin_dir() -> &'static str {
 }
 
 #[test]
+fn policy_review_history_reaches_only_the_fix_of_that_pull_request() {
+    let policy = definition("policy.yml");
+    let default = policy["on"]["workflow_call"]["inputs"]["review-history"]["default"]
+        .as_str()
+        .unwrap();
+    let head = "a".repeat(40);
+    let digest = Command::new("bash")
+        .arg(root().join("secure-host/binary.sh"))
+        .arg("digest")
+        .output()
+        .unwrap();
+    assert!(digest.status.success(), "{digest:?}");
+    let digest = std::str::from_utf8(&digest.stdout).unwrap().trim();
+    let old_digest = "b".repeat(64);
+    for (input, binary, fix, collector_fails, attempted, ignored) in [
+        (default, digest, true, false, false, false),
+        ("42", digest, true, false, true, false),
+        ("42", digest, false, false, false, true),
+        ("42", digest, true, true, true, false),
+        ("43", digest, true, false, false, true),
+        ("42", &old_digest, true, false, false, true),
+    ] {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut policy =
+            json!({"kind": if fix { "branch" } else { "analysis" }, "safe_outputs": {}});
+        if fix {
+            policy["safe_outputs"]["push_to_pull_request_branch"] =
+                json!({"target": "42", "head": head});
+        }
+        std::fs::write(dir.join("policy.json"), policy.to_string()).unwrap();
+        let settings = run_step(
+            "policy.yml",
+            "Write the task and the run's settings",
+            dir,
+            &[
+                ("JOB_DIR", path(dir)),
+                ("TASK", "Fix only the current verdict"),
+                ("REPO", "example-org/target"),
+                ("REVIEW_HISTORY", input),
+                ("SOURCE_DIR", path(&root())),
+                ("BINARY_SOURCE", binary),
+            ],
+        );
+        assert!(settings.status.success(), "{settings:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&settings.stdout).contains("::warning::"),
+            ignored
+        );
+        executable(
+            &dir.join("agentic-job"),
+            r#"#!/bin/bash
+set -eu
+if [ "$1" = review ]; then
+    test "$2 $3" = 'history --output'
+    printf '%s\n' "$GITHUB_REPOSITORY $PULL $HEAD_SHA" > collected
+    printf '{}\n' > "$4"
+    exit "$COLLECTOR_EXIT"
+fi
+printf '%s\n' "$@" > args
+"#,
+        );
+        let old_history = dir.join("review-history.json");
+        std::fs::create_dir(&old_history).unwrap();
+        let prepare_output = dir.join("prepare-output");
+        std::fs::File::create(&prepare_output).unwrap();
+        let collected = run_step(
+            "prepare/action.yml",
+            "The pull request's earlier reviews",
+            dir,
+            &[
+                ("JOB_DIR", path(dir)),
+                ("PATH", &format!("{}:/usr/bin:/bin", dir.display())),
+                ("RUNNER_TEMP", path(dir)),
+                ("GITHUB_OUTPUT", path(&prepare_output)),
+                ("GITHUB_REPOSITORY", "example-org/caller"),
+                ("COLLECTOR_EXIT", if collector_fails { "1" } else { "0" }),
+            ],
+        );
+        assert!(collected.status.success(), "{collected:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&collected.stdout).contains("::warning::"),
+            collector_fails
+        );
+        let record = dir.join("collected");
+        assert_eq!(record.exists(), attempted);
+        if attempted {
+            assert_eq!(
+                std::fs::read_to_string(record).unwrap(),
+                format!("example-org/target 42 {head}\n")
+            );
+        }
+        assert!(old_history.is_dir());
+        let output = std::fs::read_to_string(prepare_output).unwrap();
+        let history = output.trim_end().strip_prefix("file=");
+        assert_eq!(history.is_some(), attempted && !collector_fails);
+        if let Some(history) = history {
+            assert_eq!(std::fs::read_to_string(history).unwrap(), "{}\n");
+        }
+
+        let run = run_step(
+            "run/action.yml",
+            "Run the agent",
+            dir,
+            &[
+                ("JOB_DIR", path(dir)),
+                ("RUNNER_GATE", "false"),
+                ("GITHUB_OUTPUT", path(&dir.join("output"))),
+                ("REVIEW_HISTORY_FILE", history.unwrap_or_default()),
+            ],
+        );
+        assert!(run.status.success(), "{run:?}");
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert!(!args.lines().any(|arg| arg == "--review-head"));
+        assert_eq!(
+            args.lines()
+                .skip_while(|arg| *arg != "--review-history")
+                .nth(1),
+            history
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let proposals = run_step(
+        "policy.yml",
+        "Check the proposals mode",
+        dir.path(),
+        &[
+            ("PROPOSALS", "proposals"),
+            ("EVENT", "false"),
+            ("REVIEW", "false"),
+            ("PARTIAL", "false"),
+            ("REVIEW_HISTORY", "42"),
+        ],
+    );
+    assert!(proposals.status.success(), "{proposals:?}");
+    assert!(String::from_utf8_lossy(&proposals.stdout).contains("::warning::"));
+}
+
+#[test]
 fn push_resolve_step_accepts_a_legacy_binary_only_without_an_expected_head() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
@@ -3669,10 +3811,10 @@ fn agent_credentials_stay_in_their_deterministic_jobs_and_steps() {
     assert_eq!(
         found,
         [
-            "agent.yml: The pull request's earlier reviews: ${{ github.token }}",
             "agent.yml: The caller's network step: ${{ secrets.NETWORK_SECRET }}",
             "agent.yml: run: ${{ inputs.github-reads && github.token || '' }}",
             "agent.yml: run: ${{ secrets.INFERENCE_RUN_TOKEN }}",
+            "prepare/action.yml: The pull request's earlier reviews: ${{ github.token }}",
             // `gh attestation verify`, before the image is pulled.
             "secure-host/action.yml: Verify the image attestation: ${{ github.token }}",
             "run/action.yml: Refuse a GitHub token that can write: ${{ inputs.github-token }}",
@@ -3777,7 +3919,10 @@ fn wrapper_forwards_policy_settings_without_reinterpretation() {
             .filter(|key| {
                 !matches!(
                     key.as_str(),
-                    "external-receipt" | "review-draft-classifier" | "review-carry-policy"
+                    "external-receipt"
+                        | "review-draft-classifier"
+                        | "review-carry-policy"
+                        | "review-history"
                 )
             })
             .collect::<Vec<_>>()

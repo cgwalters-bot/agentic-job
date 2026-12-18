@@ -6,8 +6,11 @@ inputs:
   job-dir:
     description: >-
       The directory prepare wrote, holding policy.json, task.md, meta.json and the policy job's
-      run.json, and for a review agent.yml's review-history.json where it wrote one
+      run.json
     default: ${{ github.workspace }}/.agentic-job
+  review-history-file:
+    description: Optional review-history-file output from prepare in this job
+    default: ""
   agent-user:
     description: >-
       Only `runner`: the agent is the runner's user, in `runner-home`. `sandbox` is refused: the
@@ -262,6 +265,7 @@ runs:
       env:
         JOB_DIR: ${{ inputs.job-dir }}
         REVIEW_HEAD: ${{ steps.settings.outputs.review_head }}
+        REVIEW_HISTORY_FILE: ${{ inputs.review-history-file }}
         REVIEW_TARGET: ${{ steps.settings.outputs.review_target }}
         # The run's item, which `run` polls with GH_TOKEN for the agent
         # only where the installed configuration says (`[session] watch-item`).
@@ -292,8 +296,8 @@ runs:
         state=0
         [ -z "$REVIEW_HEAD" ] || set -- --review-head "$REVIEW_HEAD"
         [ -z "$WATCH_ITEM" ] || set -- "$@" --watch-item "$WATCH_ITEM"
-        # What agent.yml's `review-history` wrote, for a review.
-        [ -z "$REVIEW_HEAD" ] || [ ! -e "$JOB_DIR/review-history.json" ] || set -- "$@" --review-history "$JOB_DIR/review-history.json"
+        # Optional context from prepare, without turning a fix into a review.
+        [ -z "$REVIEW_HISTORY_FILE" ] || set -- "$@" --review-history "$REVIEW_HISTORY_FILE"
         [ -z "$REVIEW_HEAD" ] || [ -z "$REVIEW_TARGET" ] || set -- "$@" --review-target "$REVIEW_TARGET"
         # The policy job's binary, which prepare downloaded: the secure-host
         # image installs its own in /usr/local/bin over the one prepare put

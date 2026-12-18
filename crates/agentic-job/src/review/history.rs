@@ -3,8 +3,8 @@
 //! edge case instead of checking the last ones, and each cost a fix run.
 //!
 //! The agent job writes this before secure-host, with its read-only job
-//! token and the policy job's binary (agent.yml `review-history`), and
-//! `run --review-history` puts it in the agent's home. Everything in it is
+//! token and the policy job's binary (`prepare`, for an opted-in review or fix).
+//! `run --review-history` copies it to the run's work directory. Everything in it is
 //! the forge's text, so it is sanitized as an event's text is
 //! (`event::context::sanitize`), cut, and named untrusted in the file and
 //! the brief. Only the review job's own verdicts count as reviews. Replies
@@ -36,7 +36,7 @@ use serde_json::{Map, Value, json};
 use super::submit::{Api, BOT, Run, WRITERS, annotate};
 use super::verdict::{self, Verdict};
 
-/// The file in the agent's home.
+/// The name of the copy advertised to the agent.
 pub const FILE: &str = "review-history.json";
 /// Its most bytes, which `run` holds it to as well.
 pub const MAX_BYTES: u64 = 512 << 10;

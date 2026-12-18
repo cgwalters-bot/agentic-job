@@ -39,7 +39,7 @@ on:
       review-history:
         description: >-
           For review.yml: the pull request whose earlier reviews by the review job `run` puts in
-          the agent's home as review-history.json. Empty for none
+          the agent as review-history.json. Empty for none
         type: string
         default: ""
       agent-user:
@@ -176,10 +176,12 @@ jobs:
           ref: ${{ fromJSON(inputs.policy).source-sha }}
           path: .agentic-job-source
           persist-credentials: false
-      - uses: ./.agentic-job-source/prepare # zizmor: ignore[self-repository] Execute the policy-selected source checkout, not the caller repository.
+      - id: prepare
+        uses: ./.agentic-job-source/prepare # zizmor: ignore[self-repository] Execute the policy-selected source checkout, not the caller repository.
         with:
           binary-artifact-id: ${{ fromJSON(inputs.policy).binary-artifact-id }}
           policy-artifact-id: ${{ fromJSON(inputs.policy).policy-artifact-id }}
+          review-history: ${{ inputs.review-history }}
       # Only stock GitHub-hosted runs get the hosted default. Share the join
       # decision with the network step so a joined runner keeps the ordinary
       # configuration, including any explicit proxy setting. A larger runner
@@ -205,20 +207,6 @@ jobs:
           else
             echo 'Agent configuration mode: ordinary'
           fi
-      # With `review-history`: the pull request's earlier reviews, from the
-      # forge with this job's read-only token, which the agent gets anyway,
-      # by the policy job's binary before anything of the agent's runs. It
-      # is sanitized and named untrusted (docs/review.md#review-history);
-      # a failure leaves the review without it rather than without a review.
-      - name: The pull request's earlier reviews
-        if: ${{ inputs.review-history != '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PULL: ${{ inputs.review-history }}
-          HEAD_SHA: ${{ fromJSON(inputs.policy).review-head }}
-        run: |
-          agentic-job review history --output .agentic-job/review-history.json ||
-            { rm -f .agentic-job/review-history.json; echo '::warning::the review runs without its earlier reviews'; }
       # No caller code may run with open egress while private source is in
       # this checkout, including when the requested target is public.
       # Only the runner's user is refused what needs a second user.
@@ -298,6 +286,7 @@ jobs:
         uses: ./.agentic-job-source/run # zizmor: ignore[self-repository] Execute the policy-selected source checkout, not the caller repository.
         with:
           runner-home: ${{ format('{0}/agent-home', runner.temp) }}
+          review-history-file: ${{ steps.prepare.outputs.review-history-file }}
           github-token: ${{ inputs.github-reads && github.token || '' }}
           runner-gate: ${{ inputs.runner-gate }}
           security-openpgp-cert: ${{ inputs.security-openpgp-cert }}

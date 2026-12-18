@@ -448,7 +448,7 @@ agent. The pieces are:
 | [`check.yml`](../.github/workflows/check.yml) | the outputs held to the policy, then optional threat detection | `contents: read`, `actions: read` for the proposals' digest, `id-token: write` for detect only, no secrets |
 | [`apply.yml`](../.github/workflows/apply.yml) | the `apply` and `conclude` jobs | `SAFE_OUTPUTS_PAT` or the call's job token, which also needs `actions: read`; both jobs keep the call's grant, `id-token` included |
 
-Every setting is an input of `policy.yml` (the same inputs as
+Most settings are inputs of `policy.yml` (the same shared inputs as
 `agentic-job.yml`, without `agent-runner`, `github-reads`, `agent-user`
 and `runner-gate`, which are the agent job's, and
 `secure-host-image-artifact-id`, which selects its test image), and check and apply take the policy call's
@@ -464,6 +464,18 @@ a policy call whose `source-repository` and `source-sha` are not their
 own workflow's. `prepare` and `run` refuse, before they use the policy
 upload, one whose commit is not their own: their ref when it is pinned
 by a full commit, otherwise the HEAD of the checkout they run from.
+
+For a fix run that calls `policy.yml` directly, set `review-history` to the same pull request
+number as `push-item`. Empty (the default) leaves it off. Policy ignores it
+with a warning unless the push target matches and the binary matches the policy
+workflow's source. An alternate main build may not support fix history.
+`prepare` uses the agent job's read-only GitHub token to collect the same sanitized,
+bounded [review history](review.md#review-history) as a review run. Collection
+failure warns and the fix proceeds without it. If you compose the `prepare`
+and `run` actions yourself, pass `prepare`'s `review-history-file` output as
+the `run` input of the same name. The run tells the agent where its copy of
+`review-history.json` is. The current verdict and failing checks still bound
+the fix.
 
 The jobs of a caller, with a privileged step before the agent and a step
 after it, inside a workflow declaring string inputs `item`, `task` and

@@ -86,6 +86,10 @@ on:
         description: Upload a separate copy of policy.json for a carried approval
         type: boolean
         default: false
+      review-history:
+        description: Pull request number matching a fix run's resolved push-item, to give the agent sanitized earlier reviews as context; empty for none
+        type: string
+        default: ""
       push-item:
         description: >-
           Positive pull request number in `repo` whose branch a branch run starts from and pushes one
@@ -630,6 +634,7 @@ jobs:
           TASK_ARTIFACT: ${{ inputs.task-artifact }}
           ADVISORY: ${{ inputs.advisory }}
           REVIEW_ITEM: ${{ inputs.review-item }}
+          REVIEW_HISTORY: ${{ inputs.review-history }}
         run: |
           if [ "$ADVISORY" = true ]; then
             [ "$EVENT/$REVIEW/$PARTIAL" = true/true/false ] && [ -z "$REVIEW_ITEM$PROPOSALS" ] ||
@@ -643,6 +648,7 @@ jobs:
           fi
           if [ -n "$PROPOSALS" ]; then
             [ "$EVENT/$REVIEW/$PARTIAL" = false/false/false ] || { echo '::error::proposals mode cannot use event, review or apply-partial'; exit 1; }
+            [ -z "$REVIEW_HISTORY" ] || echo '::warning::ignoring review-history: proposals mode has no fix agent'
           elif [ "$EVENT/$REVIEW" = false/false ] && [ -z "$TASK_ARTIFACT" ]; then
             [ -n "$TASK" ] || { echo '::error::an agent run needs a task; an empty one is usually a job output the runner dropped because the secret masker changed it: pass the task as task-artifact'; exit 1; }
           fi
@@ -718,6 +724,7 @@ jobs:
       # A review ignores the caller-wide main-artifact selection: a caller pins a
       # review's source, which a newer main binary would otherwise replace.
       - name: Get the binary
+        id: get-binary
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD: ${{ inputs.build-binary }}
@@ -1176,6 +1183,8 @@ jobs:
           # to hold it to as check.yml's `review verdict` does; none for a
           # draft classifier's review, whose budget only check has.
           REVIEW_TARGET: ${{ inputs.review && !inputs.advisory && !inputs.review-draft-classifier && steps.request.outputs.comment-target || '' }}
+          REVIEW_HISTORY: ${{ inputs.review-history }}
+          BINARY_SOURCE: ${{ steps.get-binary.outputs.source }}
           SOURCE_SHA: ${{ job.workflow_sha }}
         run: |
           if [ -n "$PROFILE" ]; then
@@ -1196,8 +1205,25 @@ jobs:
           elif [ -n "$ISSUE" ]; then
             watch_item="$ITEM_REPO#$ISSUE"
           fi
+          # The fix profile is a branch run with a resolved push target.
+          # Do not let the history input select an unrelated pull request.
+          fix_review_history= fix_review_head=
+          if [ -n "$REVIEW_HISTORY" ] && [ -n "$BINARY_SOURCE" ] &&
+            [ "$BINARY_SOURCE" = "$(bash "$SOURCE_DIR/secure-host/binary.sh" digest)" ]; then
+            fix_review_head=$(jq -r --arg pull "$REVIEW_HISTORY" \
+              '.safe_outputs.push_to_pull_request_branch | select(.target == $pull) | .head // empty' "$JOB_DIR/policy.json")
+            if [ -n "$fix_review_head" ]; then
+              fix_review_history=$REVIEW_HISTORY
+            else
+              echo '::warning::ignoring review-history: it must match push-item for a fix run on a resolved pull request'
+            fi
+          elif [ -n "$REVIEW_HISTORY" ]; then
+            # A different main build can collect history but refuse it on a fix run.
+            echo '::warning::ignoring review-history: fix history needs a binary matching this policy source'
+          fi
           jq -n --arg id "$ID" --arg repo "$REPO" --arg agent "$AGENT" --arg fake_profile "$PROFILE" \
             --arg agent_config_repo "$CONFIG_REPO" --arg review_head "$REVIEW_HEAD" --arg review_target "$REVIEW_TARGET" --arg artifact_prefix "$ARTIFACT_PREFIX" \
+            --arg fix_review_history "$fix_review_history" --arg fix_review_head "$fix_review_head" \
             --arg apply_partial "$APPLY_PARTIAL" --arg watch_item "$watch_item" --arg source_sha "$SOURCE_SHA" '$ARGS.named' | tee "$JOB_DIR/run.json"
       # With the event's decision and the task, when there was one; a
       # refused event leaves its decision and nothing else.
