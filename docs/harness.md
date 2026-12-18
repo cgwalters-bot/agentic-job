@@ -160,6 +160,31 @@ without one, the harness normally sends one reminder; if nothing is handed back,
 the run fails. An incomplete [checkpoint](safe-outputs.md#ready-or-draft) stays
 incomplete even if the turn ends normally.
 
+### The task as a goal
+
+Set `goal = true` in `[session]` to have the agent's own harness send it back to
+work when it stops before handing back, ahead of the reminder. This is off by
+default and applies only to task runs. The goal is met when the task is done
+and `agentic-job handback check` was shown to exit 0, or when the agent stopped
+early and recorded why. The reminder and the run's own check still decide
+whether the run failed.
+
+- An agent whose ACP initialize response advertises a goal control (`_meta.goal`
+  with a `controlMethod` and the `set` and `clear` actions) gets the goal set
+  once the task's turn runs. The pinned opencode and Vibe don't advertise one;
+  they pick it up from a pin that does.
+- Claude Code refuses `/goal` under the managed `allowManagedHooksOnly`, which
+  stays, and the pinned adapter offers its goal control only to JetBrains AIR.
+  Claude runs get a managed Stop hook instead, which runs
+  `agentic-job handback check --stop-hook` and sends the agent back with the
+  problems found, at most once a turn. A host set up by an older release, whose
+  managed settings lack the hook, still runs, without it.
+
+Goal rounds are part of the agent's turn, so the timeout, request cap and budget
+end them as any other. Model requests a goal's evaluation makes go through the
+run's inference proxy and count against `max-requests`; the budget sees only
+what the agent reports it spent.
+
 ## Updates of the run's item
 
 To send new issue or pull request activity into a running turn, opt in with

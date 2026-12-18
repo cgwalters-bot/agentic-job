@@ -5249,6 +5249,7 @@ impl Deployment {
             agentic_job::run::agent::Kind::Claude,
             Some(&endpoint),
             !parsed.session.listen,
+            parsed.session.goal,
         )
         .unwrap();
         let deployment = Self {

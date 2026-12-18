@@ -110,7 +110,7 @@ fn run_claude(root: &Path, package: &Path, home: &Path, url: &str, task: &str, l
         .unwrap()
         .unwrap();
     let (managed, settings) =
-        agent::managed_settings(agent::Kind::Claude, Some(&endpoint), !listen).unwrap();
+        agent::managed_settings(agent::Kind::Claude, Some(&endpoint), !listen, false).unwrap();
     for (name, contents) in [
         ("config.toml", config),
         ("meta.json", json!({"run_id": "1"}).to_string()),

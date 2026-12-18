@@ -71,6 +71,7 @@ fn worker_profiles_select_their_model() {
         let mut config = agent::generate(
             kind,
             true,
+            false,
             Some(&endpoint()),
             Some(&agentic_job::run::inference::Token::new("unused-test-token").unwrap()),
             Some("example/lead"),

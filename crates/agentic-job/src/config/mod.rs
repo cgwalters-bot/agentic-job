@@ -460,6 +460,12 @@ pub struct Session {
     /// run's timeout and before its end, as an update of the item is
     /// sent (`session::budget::timed`). Off by default.
     pub nudges: bool,
+    /// Whether a task run's agent is held to finishing its task by its
+    /// own harness, besides the session's reminder: an ACP goal where
+    /// the agent advertises one (`session::driver`), and for Claude Code
+    /// a managed Stop hook that runs `agentic-job handback check`
+    /// (`run::agent`). Off by default.
+    pub goal: bool,
     /// Whether the session logs each budget notice and, late in the run,
     /// snapshots the agent's resources (`session::sampler`). Off by default.
     pub sample_resources: bool,

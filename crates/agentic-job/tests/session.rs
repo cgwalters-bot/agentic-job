@@ -258,6 +258,8 @@ struct Setup<'a> {
     /// The file, under the test's directory, whose existence is the
     /// output the run requires; none for a run that requires none.
     output: Option<&'a str>,
+    /// Whether the run sets the task as the agent's goal (`Options::goal`).
+    goal: bool,
     /// What the session tells the agent after a compaction; none for
     /// nothing.
     restate: Option<&'a str>,
@@ -787,6 +789,7 @@ fn try_run(
                 (!file.exists()).then(|| "No output was left.".to_owned())
             }) as session::OutputCheck
         }),
+        goal: setup.goal,
         restate: setup.restate.map(|text| {
             let text = text.to_owned();
             Arc::new(move |_: &std::sync::atomic::AtomicBool| Some(text.clone()))
@@ -1488,6 +1491,7 @@ fn a_cap_nothing_counts_is_refused() {
         bridge: None,
         log: Box::new(std::io::sink()),
         output: None,
+        goal: false,
         restate: None,
         mcp_servers: Vec::new(),
         watch: None,
@@ -2999,6 +3003,159 @@ fn subagents_that_outlast_the_turn() {
                 x["msg"]["params"]["_meta"]["botHarness"]["notice"] == "subagents done"
             });
             assert!(ended < sent, "{name}");
+        }
+        assert!(
+            r.elapsed < Duration::from_secs(30),
+            "{name}: took {:?}",
+            r.elapsed
+        );
+    }
+}
+
+/// With `Options::goal`, an agent that advertises a goal control is set
+/// the task as its goal before its turn, and one that stops early goes
+/// back to work by itself, with no reminder. The reminder stays where the
+/// goal does not help, the run's limits end a goal's rounds as any turn,
+/// and an agent without the control, or a run without the option, is
+/// sent no goal.
+#[test]
+fn a_goal_holds_the_agent_to_its_task() {
+    const OUTPUT: &str = "work/output.txt";
+    const GOAL_MODE: &[&str] = &[
+        "goal",
+        "{dir}/script.json",
+        "{dir}/later.json",
+        "{dir}/work/output.txt",
+    ];
+    const WRITE: &str = r#"[
+      {"write": {"title": "Write", "path": "{cwd}/output.txt", "content": "noop\n"}},
+      {"say": "Handed back."}
+    ]"#;
+    const NOTHING: &str = r#"[{"say": "Done, I think."}]"#;
+    let at_the_limit = format!(r#"[{}, {{"sleep": 60}}]"#, use_requests(100));
+    struct Case<'a> {
+        name: &'a str,
+        mode: &'a [&'a str],
+        goal: bool,
+        later: &'a str,
+        count_requests: bool,
+        status: u8,
+        result: &'a str,
+        message: Option<&'a str>,
+        /// Whether the session sent the goal.
+        goal_sent: bool,
+        notices: &'a [&'a str],
+    }
+    let cases = [
+        Case {
+            name: "stopping early, the agent goes back to work and finishes",
+            mode: GOAL_MODE,
+            goal: true,
+            later: WRITE,
+            count_requests: false,
+            status: 0,
+            result: "success",
+            message: None,
+            goal_sent: true,
+            notices: &[],
+        },
+        Case {
+            name: "never finishing, the reminder still fails the run",
+            mode: GOAL_MODE,
+            goal: true,
+            later: NOTHING,
+            count_requests: false,
+            status: 1,
+            result: "failure",
+            message: Some("without the output the run requires, even after a reminder"),
+            goal_sent: true,
+            notices: &["reminder"],
+        },
+        Case {
+            name: "a limit reached in a goal's round stops the run",
+            mode: GOAL_MODE,
+            goal: true,
+            later: &at_the_limit,
+            count_requests: true,
+            status: 3,
+            result: "budget",
+            message: Some("used 100 of 100 model requests; cancelled"),
+            goal_sent: true,
+            notices: &[],
+        },
+        Case {
+            name: "an agent without a goal control has the reminder alone",
+            mode: SCRIPT_AND_LATER,
+            goal: true,
+            later: WRITE,
+            count_requests: false,
+            status: 0,
+            result: "success",
+            message: None,
+            goal_sent: false,
+            notices: &["reminder"],
+        },
+        Case {
+            name: "a run that does not ask for it sets no goal",
+            mode: GOAL_MODE,
+            goal: false,
+            later: WRITE,
+            count_requests: false,
+            status: 0,
+            result: "success",
+            message: None,
+            goal_sent: false,
+            notices: &["reminder"],
+        },
+    ];
+    for c in cases {
+        let name = c.name;
+        let r = run(
+            c.mode,
+            Setup {
+                files: &[("script.json", NOTHING), ("later.json", c.later)],
+                timeout_s: 60,
+                output: Some(OUTPUT),
+                goal: c.goal,
+                count_requests: c.count_requests,
+                ..Setup::default()
+            },
+        );
+        assert_result(&r, c.status, c.result);
+        let message = r.result["message"].as_str();
+        assert_eq!(
+            message.map(|m| c.message.is_some_and(|part| m.contains(part))),
+            c.message.map(|_| true),
+            "{name}: {message:?}"
+        );
+        assert_eq!(r.notices(), c.notices, "{name}");
+        let sent = r
+            .records
+            .iter()
+            .find(|x| x["dir"] == "send" && x["msg"]["method"] == "_session/goal");
+        assert_eq!(sent.is_some(), c.goal_sent, "{name}");
+        if let Some(sent) = sent {
+            assert_eq!(
+                sent["msg"]["params"],
+                json!({"sessionId": "fake-session", "action": "set",
+                       "objective": session::goal::CONDITION}),
+                "{name}"
+            );
+            // Set in the task's turn, which the fake requires, and answered.
+            let set = r.position(|x| x["msg"]["method"] == "_session/goal");
+            let task = r.position(|x| x["msg"]["method"] == "session/prompt");
+            assert!(task < set, "{name}");
+            assert!(
+                r.records.iter().any(|x| x["dir"] == "recv"
+                    && x["msg"]["id"] == sent["msg"]["id"]
+                    && x["msg"]["result"].is_object()),
+                "{name}"
+            );
+            assert!(
+                r.log.contains("the task is set as its goal"),
+                "{name}: {}",
+                r.log
+            );
         }
         assert!(
             r.elapsed < Duration::from_secs(30),

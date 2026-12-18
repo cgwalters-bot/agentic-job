@@ -24,7 +24,10 @@
 //!
 //! A task run whose turn ends well without the output the run requires
 //! (`Options::output`) is not done either: the agent gets one reminder
-//! turn, and the run fails if it still left none (`remind`).
+//! turn, and the run fails if it still left none (`remind`). Where the
+//! run asks for it (`Options::goal`) and the agent advertises a goal
+//! control, the task is set as its goal once its turn runs (`goal`), so
+//! that its harness sends it back to work first; the reminder stays.
 //!
 //! An agent whose context is compacted during the task's turn may lose
 //! what it was doing and where it hands back: agents have ended their
@@ -105,6 +108,7 @@ use super::budget::{
 };
 use super::clients::Clients;
 use super::digest::{self, Dir};
+use super::goal;
 use super::permission::{self, Policy, Request, pick_option};
 use super::process::{self, Launch};
 use super::provider::{self, Class};
@@ -118,6 +122,8 @@ pub const RESULT_FILE: &str = "harness.json";
 pub const RESULT_SCHEMA: &str = "bot-harness-result/v1";
 /// How long the agent gets to wind down after `session/cancel`.
 const CANCEL_GRACE: Duration = Duration::from_secs(30);
+/// How long the agent gets to answer the request that sets its goal.
+const GOAL_ANSWER: Duration = Duration::from_secs(30);
 /// How often the budget is checked.
 const BUDGET_TICK: Duration = Duration::from_millis(250);
 /// An agent stuck before inference must not hold a runner for the full run timeout.
@@ -488,6 +494,9 @@ pub struct Options {
     /// an agent that answers `end_turn` having forgotten its output (as
     /// after a compaction of its context) would otherwise pass for done.
     pub output: Option<OutputCheck>,
+    /// Whether a task run with an `output` check sets the task as the
+    /// agent's goal, where the agent advertises a goal control (`goal`).
+    pub goal: bool,
     /// What the agent is told after each compaction of its context during
     /// the task's turn, if it takes notices; none to tell it nothing.
     pub restate: Option<Restate>,
@@ -659,6 +668,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         bridge,
         log,
         output,
+        goal,
         restate,
         mcp_servers,
         watch,
@@ -732,6 +742,9 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         hand_back_window: Budget::new(limits.clone()).hand_back_window(),
         stall: spec.stall_timeout.map(Duration::from_secs),
         rate_limit_code: spec.rate_limit_code,
+        // The goal's condition is the hand-back, which a conversation's
+        // client judges for itself.
+        goal: goal && output.is_some() && !wait_for_client,
         output,
         restate: restate.filter(|_| spec.notices),
         mcp_servers: &mcp_servers,
@@ -951,6 +964,8 @@ struct Task<'a> {
     /// `AgentSpec::rate_limit_code`.
     rate_limit_code: Option<i32>,
     output: Option<OutputCheck>,
+    /// `Options::goal`, for a task run with an output check.
+    goal: bool,
     /// `Options::restate`, for an agent that takes notices.
     restate: Option<Restate>,
     mcp_servers: &'a [HttpMcp],
@@ -1483,7 +1498,7 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
         stalls,
         resends,
     } = signals;
-    let (sid, model_option, steering) = tokio::select! {
+    let (sid, model_option, steering, goal_control) = tokio::select! {
         r = setup(&cx, task) => match r {
             Ok(started) => started,
             Err(ended) => return ended,
@@ -1524,6 +1539,23 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
         vec![ContentBlock::Text(TextContent::new(task.prompt.to_owned()))],
     );
     let mut response = std::pin::pin!(cx.send_request(request).block_task());
+    // The goal is set once the task's turn runs, as the loop below first
+    // polls this: an adapter then puts it into that turn (claude-agent-acp
+    // steers it in), where on an idle session it would start a turn of
+    // its own, with no task in it yet.
+    let goal = goal_control.filter(|_| task.goal);
+    let mut goal_pending = goal.is_some();
+    let mut goal_answer = std::pin::pin!(async {
+        let control = goal.as_ref()?;
+        let answer = match control.set(&sid) {
+            Ok(request) => tokio::time::timeout(GOAL_ANSWER, cx.send_request(request).block_task())
+                .await
+                .map_err(|_| format!("no answer in {}s", GOAL_ANSWER.as_secs()))
+                .and_then(|answer| answer.map_err(|e| e.to_string())),
+            Err(e) => Err(e.to_string()),
+        };
+        Some((control.method().to_owned(), answer.map(drop)))
+    });
     // Whether the client cancelled the task's turn: the session is then
     // the client's to go on with.
     let mut client_cancelled = false;
@@ -1653,6 +1685,12 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
                     });
                 }
             }
+            said = &mut goal_answer, if goal_pending => {
+                goal_pending = false;
+                if let Some((method, answer)) = said {
+                    goal_set(tap, &method, answer);
+                }
+            }
             // Sent as a notice is.
             Some(text) = restated.recv() => {
                 tap.log(&["⚠ the agent's context was compacted: restating its task".to_owned()]);
@@ -1748,6 +1786,16 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
             }
         }
     };
+    // An answer that came with the turn's end, which the loop takes first.
+    if goal_pending {
+        match tokio::time::timeout(Duration::ZERO, &mut goal_answer).await {
+            Ok(Some((method, answer))) => goal_set(tap, &method, answer),
+            Ok(None) => {}
+            Err(_) => tap.log(&[
+                "⚠ the task's turn ended before the agent answered the goal request".to_owned(),
+            ]),
+        }
+    }
     let (why, text, window) = match next {
         Next::HandBack(why, text, window) => (why, text, window),
         // A task run ends with its turn; with a bridge, a turn that
@@ -2552,12 +2600,12 @@ where
 }
 
 /// initialize, session/new and the model: the session's id, its model
-/// option and whether the agent says it takes `_session/steering`, or how
-/// it failed.
+/// option, whether it takes `_session/steering`, and its advertised goal
+/// control, or how it failed.
 async fn setup(
     cx: &ConnectionTo<Agent>,
     task: &Task<'_>,
-) -> Result<(SessionId, Option<ModelOption>, bool), Ended> {
+) -> Result<(SessionId, Option<ModelOption>, bool, Option<goal::Control>), Ended> {
     let fail =
         |what: &str, e: agent_client_protocol::Error| Ended::failure(format!("{what} failed: {e}"));
     // fs and terminal are left unadvertised (the defaults), so agents use
@@ -2673,7 +2721,21 @@ async fn setup(
             .await
             .map_err(|e| fail(&format!("setting {id} to {value}"), e))?;
     }
-    Ok((sid, model_option, steering))
+    let goal = goal::Control::advertised(initialized.meta.as_ref());
+    Ok((sid, model_option, steering, goal))
+}
+
+/// Logs the agent's ANSWER to the request of METHOD that set the task as
+/// its goal during the task's turn. The agent is to answer at once, as
+/// for a steering message: one that does not within `GOAL_ANSWER`, or
+/// refuses, goes without, the reminder still there.
+fn goal_set(tap: &Tap, method: &str, answer: Result<(), String>) {
+    tap.log(&[digest::cut(&match answer {
+        Ok(()) => format!("the agent advertises {method}: the task is set as its goal"),
+        Err(why) => format!(
+            "⚠ the task was not set as the agent's goal ({method}: {why}): the reminder alone holds it to its hand-back"
+        ),
+    })]);
 }
 
 /// The agent's model session config option, and the model it says the

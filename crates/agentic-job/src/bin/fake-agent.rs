@@ -27,6 +27,13 @@
 //!                          sessions, as opencode 2.6.4
 //! fake-agent no-mcp FILE  play the session in FILE as an agent that does
 //!                          not take MCP servers over HTTP
+//! fake-agent goal FILE LATER DONE
+//!                          play FILE and LATER as `script` does, as an
+//!                          agent that advertises a goal control: with a
+//!                          goal set, a turn that would end while the path
+//!                          DONE does not exist plays LATER again, at most
+//!                          `GOAL_ROUNDS` times, as a harness whose
+//!                          evaluator finds the goal unmet
 //! fake-agent fs            send fs/* and terminal/* requests the client
 //!                          doesn't advertise, expecting each answered
 //! fake-agent flood N       send N agent_message_chunk notifications
@@ -91,7 +98,10 @@
 //! starting another one, and answers it when the turn ends. A
 //! `_session/steering` it answers at once, as claude-agent-acp does one
 //! that asks not to start a turn: `injected` during a turn,
-//! `promptRequired` outside one.
+//! `promptRequired` outside one. A `_session/goal` it takes in `goal` mode
+//! only, checking it as claude-agent-acp does: during a turn it answers
+//! at once, as the adapter steers the goal in; outside one it refuses it,
+//! where the adapter would start a turn of its own for it.
 //!
 //! `{cwd}` is the session's working directory and `{home}` is `$HOME`.
 //! Commands run with `sh -c` in the session's working directory, with
@@ -161,6 +171,15 @@ const REJECT: &str = "reject";
 const STEER_METHOD: &str = "_session/steering";
 /// How opencode 2.6.4 refuses a prompt sent during a turn.
 const PROMPT_ACTIVE: &str = "Session already has an active ACP prompt";
+/// The goal control `goal` mode advertises, as claude-agent-acp names it.
+const GOAL_METHOD: &str = "_session/goal";
+/// How often, in one turn, `goal` mode goes back to work on an unmet
+/// goal before it pauses, as opencode pauses one after its rounds.
+const GOAL_ROUNDS: usize = 3;
+/// How long a turn in `goal` mode waits for its goal before it ends.
+const GOAL_WAIT: Duration = Duration::from_secs(5);
+/// JSON-RPC's code for invalid params.
+const INVALID_PARAMS: i32 = -32602;
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -240,6 +259,13 @@ enum Mode {
     Steered(Vec<Step>, Later),
     /// A script, played by an agent without HTTP MCP servers.
     NoMcp(Vec<Step>),
+    /// A script, played by an agent with a goal control, whose goal is
+    /// met once the path `done` exists.
+    Goal {
+        first: Vec<Step>,
+        later: Vec<Step>,
+        done: PathBuf,
+    },
     Fs,
     Flood(usize),
     Grace,
@@ -257,13 +283,18 @@ fn parse_mode(args: &[String]) -> Result<Mode> {
         ["script", file, later] => Mode::Script(read_script(file)?, read_later(later)?),
         ["steered", file, later] => Mode::Steered(read_script(file)?, read_later(later)?),
         ["no-mcp", file] => Mode::NoMcp(read_script(file)?),
+        ["goal", file, later, done] => Mode::Goal {
+            first: read_script(file)?,
+            later: read_script(later)?,
+            done: PathBuf::from(done),
+        },
         ["fs"] => Mode::Fs,
         ["flood", n] => Mode::Flood(n.parse().with_context(|| format!("flood: bad count {n}"))?),
         ["grace"] => Mode::Grace,
         ["slow-init"] => Mode::SlowInit,
         _ => bail!(
             "usage: {NAME} demo | script FILE [LATER] | steered FILE LATER | no-mcp FILE | fs | \
-             flood N | grace | slow-init"
+             goal FILE LATER DONE | flood N | grace | slow-init"
         ),
     })
 }
@@ -360,6 +391,10 @@ struct Conn {
     after: Vec<Step>,
     /// It refuses a prompt during a turn (`steered`).
     refuse_prompts: bool,
+    /// Whether it takes `_session/goal`: in `goal` mode.
+    goal_control: bool,
+    /// The goal `_session/goal` set.
+    goal: Option<String>,
 }
 
 impl Conn {
@@ -389,6 +424,8 @@ impl Conn {
             mcp_servers: Vec::new(),
             after: Vec::new(),
             refuse_prompts: false,
+            goal_control: false,
+            goal: None,
         }
     }
 
@@ -441,7 +478,36 @@ impl Conn {
             };
             self.respond(&msg["id"], json!({"outcome": outcome}));
         }
+        if self.goal_control && msg["method"] == GOAL_METHOD {
+            self.take_goal(&msg);
+        }
         Some(msg)
+    }
+
+    /// Takes a `_session/goal` as claude-agent-acp checks one, and answers
+    /// it at once during a turn, into which it steers the goal. Outside a
+    /// turn it is refused: the adapter would start a turn of its own for
+    /// it, with no task in it.
+    fn take_goal(&mut self, msg: &Value) {
+        let (id, params) = (&msg["id"], &msg["params"]);
+        let objective = params["objective"].as_str().map(str::trim);
+        let refused = match (params["sessionId"].as_str(), params["action"].as_str()) {
+            _ if !self.in_turn => Some("no turn is running: the goal would start one".to_owned()),
+            (Some(SESSION), Some("set")) if objective.is_some_and(|o| !o.is_empty()) => {
+                self.goal = objective.map(str::to_owned);
+                None
+            }
+            (Some(SESSION), Some("clear")) => {
+                self.goal = None;
+                None
+            }
+            _ => Some(format!("bad goal request: {params}")),
+        };
+        match refused {
+            None => self.respond(id, json!({})),
+            Some(why) => self.send(json!({"jsonrpc": "2.0", "id": id, "error": {
+                "code": INVALID_PARAMS, "message": format!("{NAME}: {why}")}})),
+        }
     }
 
     /// Takes in what the client sent meanwhile (a cancel), without waiting.
@@ -482,6 +548,7 @@ fn serve(conn: &mut Conn, mode: &Mode) -> Result<()> {
     let mut model = DEFAULT_MODEL.to_owned();
     let mut turns = 0;
     conn.refuse_prompts = matches!(mode, Mode::Steered(..));
+    conn.goal_control = matches!(mode, Mode::Goal { .. });
     loop {
         let Some(msg) = conn.recv(None) else {
             unreachable!("recv without a timeout exits at the end of stdin")
@@ -500,9 +567,15 @@ fn serve(conn: &mut Conn, mode: &Mode) -> Result<()> {
                     result["_meta"] = json!({"steering": {"supported": true}});
                     result["agentCapabilities"]["_meta"] =
                         json!({"opencode/child-session-updates": true});
+                } else if conn.goal_control {
+                    // As claude-agent-acp 0.81.2 advertised it.
+                    result["_meta"] = json!({"goal": {"version": 1,
+                        "controlMethod": GOAL_METHOD, "actions": ["set", "clear"]}});
                 }
                 conn.respond(&id, result);
             }
+            // Answered as it arrived.
+            Some(GOAL_METHOD) if conn.goal_control => {}
             Some("session/new") => {
                 if let Some(c) = msg["params"]["cwd"].as_str() {
                     cwd = PathBuf::from(c);
@@ -570,46 +643,51 @@ fn serve(conn: &mut Conn, mode: &Mode) -> Result<()> {
 /// Runs prompt turn number TURN (from 0) on MODEL; returns its stop reason.
 fn prompt(conn: &mut Conn, mode: &Mode, turn: usize, cwd: &Path, model: &str) -> Result<String> {
     match mode {
-        Mode::Script(..) | Mode::Steered(..) | Mode::NoMcp(_) => {
+        Mode::Script(..) | Mode::Steered(..) | Mode::NoMcp(_) | Mode::Goal { .. } => {
             let default = later_default();
             let later = match mode {
                 Mode::Script(_, later) | Mode::Steered(_, later) => later,
                 _ => &default,
             };
             let steps = match mode {
-                Mode::Script(first, _) | Mode::Steered(first, _) | Mode::NoMcp(first)
+                Mode::Script(first, _)
+                | Mode::Steered(first, _)
+                | Mode::NoMcp(first)
+                | Mode::Goal { first, .. }
                     if turn == 0 =>
                 {
                     first
                 }
+                Mode::Goal { later, .. } => later,
                 _ => later.get(turn - 1).or(later.last()).unwrap_or(&default[0]),
             };
-            let home = std::env::var("HOME").unwrap_or_default();
-            let fill = |s: &str| {
-                s.replace("{cwd}", &cwd.to_string_lossy())
-                    .replace("{home}", &home)
-            };
-            for (i, step) in steps.iter().enumerate() {
-                conn.poll();
-                if conn.cancelled && !matches!(step, Step::Stop(_)) {
-                    return Ok(CANCELLED.to_owned());
+            if let Some(stop) = play_steps(conn, steps, "call", cwd, model)? {
+                return Ok(stop);
+            }
+            // As a harness whose evaluator finds the goal unmet: back to
+            // work in the same turn, until it pauses.
+            if let Mode::Goal { later, done, .. } = mode {
+                // The client sets the goal once the turn runs: a scripted
+                // turn may be over before it arrives, a model's would not.
+                let end = Instant::now() + GOAL_WAIT;
+                while conn.goal.is_none() && !conn.cancelled {
+                    let left = end.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    conn.recv(Some(left.min(SLEEP_SLICE)));
                 }
-                match step {
-                    Step::Stop(reason) => return Ok(reason.clone()),
-                    Step::Finish(status) => {
-                        conn.finish = Some(*status);
-                        return Ok(END_TURN.to_owned());
+                for round in 1..=GOAL_ROUNDS {
+                    if conn.goal.is_none() || done.exists() || conn.cancelled {
+                        break;
                     }
-                    Step::Fail(_) if model == SPARE_MODEL => {}
-                    Step::Fail(message) => conn.fail = Some((INTERNAL_ERROR, message.clone())),
-                    Step::RateLimit(message) => {
-                        conn.fail = Some((RATE_LIMIT_ERROR, message.clone()))
+                    conn.update(json!({"sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text",
+                            "text": format!("Goal not met: back to work (round {round}).")}}));
+                    let prefix = format!("goal-{round}");
+                    if let Some(stop) = play_steps(conn, later, &prefix, cwd, model)? {
+                        return Ok(stop);
                     }
-                    Step::Exit(status) => {
-                        eprintln!("{NAME}: exiting with status {status}, as scripted");
-                        std::process::exit(*status);
-                    }
-                    _ => play(conn, &format!("call-{i}"), step, cwd, &fill)?,
                 }
             }
         }
@@ -655,6 +733,44 @@ fn child_status(conn: &Conn, id: &str, parent: &str, title: &str, status: &str) 
         "rootSessionId": SESSION, "childSessionId": id, "parentSessionId": parent,
         "title": title, "type": "status", "status": status}}),
     );
+}
+
+/// Plays STEPS on MODEL, its tool calls numbered after PREFIX: the stop
+/// reason of a step that ends the turn, or none where the steps ran out.
+fn play_steps(
+    conn: &mut Conn,
+    steps: &[Step],
+    prefix: &str,
+    cwd: &Path,
+    model: &str,
+) -> Result<Option<String>> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let fill = |s: &str| {
+        s.replace("{cwd}", &cwd.to_string_lossy())
+            .replace("{home}", &home)
+    };
+    for (i, step) in steps.iter().enumerate() {
+        conn.poll();
+        if conn.cancelled && !matches!(step, Step::Stop(_)) {
+            return Ok(Some(CANCELLED.to_owned()));
+        }
+        match step {
+            Step::Stop(reason) => return Ok(Some(reason.clone())),
+            Step::Finish(status) => {
+                conn.finish = Some(*status);
+                return Ok(Some(END_TURN.to_owned()));
+            }
+            Step::Fail(_) if model == SPARE_MODEL => {}
+            Step::Fail(message) => conn.fail = Some((INTERNAL_ERROR, message.clone())),
+            Step::RateLimit(message) => conn.fail = Some((RATE_LIMIT_ERROR, message.clone())),
+            Step::Exit(status) => {
+                eprintln!("{NAME}: exiting with status {status}, as scripted");
+                std::process::exit(*status);
+            }
+            _ => play(conn, &format!("{prefix}-{i}"), step, cwd, &fill)?,
+        }
+    }
+    Ok(None)
 }
 
 fn cost_update(usd: f64) -> Value {
@@ -982,7 +1098,11 @@ fn mcp_call(server: &Value, tool: &str, arguments: &Value) -> Result<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let r = parse_mode(&args).and_then(|mode| serve(&mut Conn::new(), &mode));
+    let r = parse_mode(&args).and_then(|mode| {
+        let mut conn = Conn::new();
+        conn.goal_control = matches!(mode, Mode::Goal { .. });
+        serve(&mut conn, &mode)
+    });
     if let Err(e) = r {
         eprintln!("{NAME}: error: {e:#}");
         std::process::exit(1);
@@ -1010,6 +1130,8 @@ mod tests {
             (&["flood", "x"], false),
             (&["script"], false),
             (&["script", "/nonexistent"], false),
+            (&["goal", "/nonexistent", "/nonexistent", "/done"], false),
+            (&["goal"], false),
             (&["nope"], false),
             (&[], false),
         ] {

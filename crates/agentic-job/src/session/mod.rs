@@ -13,6 +13,8 @@
 //! - opens a session in the work directory and sends the task as a
 //!   prompt, advertising no filesystem or terminal capability, so the
 //!   agent uses its own tools inside the sandbox;
+//! - where the run asks for it and the agent advertises a goal control,
+//!   sets the task as its goal ([`goal`]);
 //! - answers the agent's permission requests from a policy
 //!   ([`permission`]);
 //! - warns the agent as the run nears a limit, has it hand back near
@@ -47,6 +49,7 @@ pub mod compaction;
 pub mod connect;
 pub mod digest;
 mod driver;
+pub mod goal;
 pub mod permission;
 pub mod process;
 pub mod provider;

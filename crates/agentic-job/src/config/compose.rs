@@ -908,15 +908,20 @@ mod tests {
             "inference.register=github-oidc",
             "inference.audience=broker",
         ];
-        for listen in [true, false] {
+        for (listen, goal) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut run = args(Some(hosted), &review, LIMITS, &[]);
+            let mut boolean = Vec::new();
             if listen {
-                run.boolean = settings(&["session.listen=true"]);
+                boolean.push("session.listen=true");
                 run.list = settings(&[
                     "session.operators=op@github",
                     "session.origins=https://review.example.ts.net",
                 ]);
             }
+            if goal {
+                boolean.push("session.goal=true");
+            }
+            run.boolean = settings(&boolean);
             let full = compose(&run).unwrap();
             let mut file = tempfile::NamedTempFile::new().unwrap();
             file.write_all(full.as_bytes()).unwrap();
@@ -932,6 +937,7 @@ mod tests {
             let expected = crate::run::agent::generate(
                 checked.kind,
                 checked.host.session.is_none(),
+                checked.goal,
                 checked.endpoint.as_ref(),
                 Some(&token),
                 None,
@@ -941,6 +947,7 @@ mod tests {
             .unwrap()
             .managed;
             assert_eq!(written, expected);
+            assert_eq!(checked.goal, goal);
 
             let (path, content) = written.unwrap();
             assert_eq!(path, "/etc/claude-code/managed-settings.json");
@@ -971,6 +978,13 @@ mod tests {
                 serde_json::json!(["ScheduleWakeup", "Monitor"])
             };
             assert_eq!(value["permissions"]["deny"], deny);
+            // A task run's goal is a managed Stop hook; a conversation has none.
+            let hook = &value["hooks"]["Stop"][0]["hooks"][0]["command"];
+            assert_eq!(
+                hook.as_str(),
+                (goal && !listen).then_some(crate::run::agent::STOP_HOOK_COMMAND),
+                "listen={listen}, goal={goal}"
+            );
         }
     }
 

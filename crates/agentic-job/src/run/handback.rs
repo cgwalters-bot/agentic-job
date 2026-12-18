@@ -113,7 +113,7 @@ const QUOTE: &str = "    ";
 /// the commit or the mail made of it is overridden where they are made:
 /// the identity by [`AUTHOR_VARS`] and [`COMMITTER_VARS`], the mail by
 /// [`FORMAT_PATCH`].
-const GIT_SETTINGS: &[&str] = &[
+pub(crate) const GIT_SETTINGS: &[&str] = &[
     "core.fsmonitor=false",
     "core.hooksPath=/dev/null",
     "commit.gpgsign=false",

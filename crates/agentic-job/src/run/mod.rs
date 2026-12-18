@@ -214,6 +214,8 @@ struct Plan {
     watch_unavailable: bool,
     /// Whether the session nudges the agent on the clock.
     nudges: bool,
+    /// Whether the agent's harness holds it to its task (`[session] goal`).
+    goal: bool,
     /// Where the session keeps the agent's resources, sampled late in the
     /// run, for the transcript; none for a run that samples none.
     sample_resources: Option<session::Samples>,
@@ -790,6 +792,7 @@ impl Plan {
             mcp,
             watch,
             nudges,
+            goal,
             sample_resources,
             upload_evidence,
         } = config.check()?;
@@ -991,6 +994,7 @@ impl Plan {
             watch_unavailable: asks_watch && watch.is_none(),
             watch,
             nudges,
+            goal,
             sample_resources: sample_resources.then(session::Samples::default),
             evidence,
             identity: Identity {
@@ -1189,6 +1193,7 @@ impl Plan {
         let mut configuration = agent::generate(
             self.kind,
             self.session.is_none(),
+            self.goal,
             endpoint.as_ref(),
             run.as_deref().map(Run::agent_token),
             self.agent.model.as_deref(),
@@ -1444,6 +1449,7 @@ impl Plan {
             mcp_servers: prepared.mcp.into_iter().collect(),
             watch: self.watch.clone(),
             nudges: self.nudges,
+            goal: self.goal,
             sample_resources: self.sample_resources.clone(),
             on_notice: self.evidence.as_ref().map(|_| Arc::new(Notify::new())),
         };

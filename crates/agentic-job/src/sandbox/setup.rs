@@ -270,6 +270,7 @@ pub(crate) fn managed_settings(config: &Config) -> Result<Option<(&'static str, 
         kind,
         endpoint.as_ref(),
         !config.session.listen,
+        config.session.goal,
     ))
 }
 

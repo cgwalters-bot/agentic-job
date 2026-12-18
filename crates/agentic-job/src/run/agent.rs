@@ -19,9 +19,12 @@
 //!   target repository's `.claude/settings.json` included, and managed
 //!   settings over those: so the endpoint and the switches to other
 //!   providers are pinned there, and hooks and permission rules are
-//!   limited to managed ones, of which there are none, which keeps every
-//!   command and edit a permission request the session answers and
-//!   records;
+//!   limited to managed ones, which keeps every command and edit a
+//!   permission request the session answers and records. The one
+//!   exception, with `[session] goal`, is the managed Stop hook
+//!   ([`STOP_HOOK_COMMAND`]): the agent's own `handback check`, which
+//!   runs git on its checkout with the checkout's configuration as the
+//!   run's capture does after the session;
 //! - [`CLAUDE_SETTINGS_FILE`], its user settings, which turn off its own
 //!   attribution ([`claude_user_settings`]);
 //! - [`CLAUDE_INSTRUCTIONS_FILE`], its instructions for an unattended
@@ -122,6 +125,13 @@ const MAX_OPENPGP_CERT_BYTES: usize = 64 << 10;
 const CONFIG_CHECKOUT: &str = ".cache/agentic-job/agent-config";
 /// Root's: Claude Code reads its managed settings only from here.
 pub const MANAGED_SETTINGS_FILE: &str = "/etc/claude-code/managed-settings.json";
+/// The managed Stop hook of a run with `[session] goal`, run by the agent's
+/// user: the CLI where hosts install it (as `sandbox::timed` runs it), not
+/// one the PATH Claude Code's settings give would find. A host without it
+/// runs without the hook, the reminder still there.
+pub const STOP_HOOK_COMMAND: &str = "/usr/local/bin/agentic-job handback check --stop-hook";
+/// How long Claude Code waits for it: the check runs git on the checkout.
+const STOP_HOOK_TIMEOUT_S: u64 = 120;
 /// The names the files have in a configuration repository.
 const SOURCE_CLAUDE_INSTRUCTIONS: &str = "CLAUDE.md";
 const SOURCE_OPENCODE_CONFIG: &str = "opencode.json";
@@ -406,6 +416,10 @@ pub struct Configuration {
     pub files: Vec<HomeFile>,
     /// The root-owned settings: a path and its content.
     pub managed: Option<(&'static str, String)>,
+    /// What a host set up by a release without `[session] goal` holds in
+    /// `managed`'s place: the same settings without their Stop hook,
+    /// which `install` takes, the run doing without the hook.
+    pub managed_without_goal: Option<String>,
     /// The model the session asks for, where the configuration decides
     /// its full name.
     pub model: Option<String>,
@@ -718,9 +732,9 @@ pub fn vibe(
             path: VIBE_CONFIG_FILE,
             content: Some(toml::to_string(&value)?),
         }],
-        managed: None,
         model: Some(active),
         options: vec![(VIBE_MAX_TOKENS_OPTION, cap.to_string())],
+        ..Configuration::default()
     })
 }
 
@@ -758,7 +772,12 @@ pub fn claude_env(endpoint: &Endpoint, token: &Token) -> BTreeMap<&'static str, 
 /// binary, as `run` is; a host set up by an older release lacks a key
 /// added here, which stops its runs (#2194). Preferences such as attribution
 /// belong in [`claude_user_settings`].
-fn claude_managed_settings(endpoint: &Endpoint, foreground_only: bool) -> Value {
+///
+/// With STOP_HOOK, a Stop hook runs the hand-back check
+/// ([`STOP_HOOK_COMMAND`]). It stands in for Claude Code's `/goal`,
+/// which refuses to run under `allowManagedHooksOnly`: a managed hook is
+/// the only kind that setting lets run, so it stays.
+fn claude_managed_settings(endpoint: &Endpoint, foreground_only: bool, stop_hook: bool) -> Value {
     let base = if endpoint.front {
         format!("{}{}", api_key::front_url(), api_key::FRONT_ANTHROPIC)
     } else {
@@ -789,6 +808,13 @@ fn claude_managed_settings(endpoint: &Endpoint, foreground_only: bool) -> Value 
         // a Monitor can deliver a notification after the run ends.
         settings["permissions"]["deny"] = json!(["ScheduleWakeup", "Monitor"]);
     }
+    if stop_hook {
+        settings["hooks"] = json!({"Stop": [{"hooks": [{
+            "type": "command",
+            "command": STOP_HOOK_COMMAND,
+            "timeout": STOP_HOOK_TIMEOUT_S,
+        }]}]});
+    }
     settings
 }
 
@@ -814,6 +840,7 @@ fn claude(
     token: &Token,
     source: &Source,
     foreground_only: bool,
+    goal: bool,
 ) -> Configuration {
     let instructions = source
         .instructions
@@ -834,7 +861,11 @@ fn claude(
                 content: Some(instructions.to_owned()),
             },
         ],
-        managed: managed_settings(Kind::Claude, Some(endpoint), foreground_only),
+        managed: managed_settings(Kind::Claude, Some(endpoint), foreground_only, goal),
+        managed_without_goal: goal
+            .then(|| managed_settings(Kind::Claude, Some(endpoint), foreground_only, false))
+            .flatten()
+            .map(|(_, content)| content),
         model: None,
         options: Vec::new(),
     }
@@ -1028,9 +1059,8 @@ pub fn opencode(
             file(OPENCODE_INSTRUCTIONS_FILE, source.instructions.as_ref()),
             file(OPENCODE_PROFILE_FILE, source.profile.as_ref()),
         ],
-        managed: None,
         model,
-        options: Vec::new(),
+        ..Configuration::default()
     })
 }
 
@@ -1402,10 +1432,12 @@ fn source_skills(
 }
 
 /// The run's configuration of KIND, Vibe's with the context WINDOWS of
-/// `[agent] context-windows`.
+/// `[agent] context-windows`; with GOAL, `[session] goal`.
+#[allow(clippy::too_many_arguments)]
 pub fn generate(
     kind: Kind,
     foreground_only: bool,
+    goal: bool,
     endpoint: Option<&Endpoint>,
     token: Option<&Token>,
     model: Option<&str>,
@@ -1441,7 +1473,7 @@ pub fn generate(
             };
             Configuration {
                 model,
-                ..claude(endpoint, token, source, foreground_only)
+                ..claude(endpoint, token, source, foreground_only, goal)
             }
         }
         Kind::Opencode => {
@@ -1777,28 +1809,54 @@ pub fn install(sandbox: &Sandbox, configuration: &Configuration) -> Result<()> {
     if let Some((path, content)) = &configuration.managed {
         let found = std::fs::read_to_string(path)
             .with_context(|| format!("reading {path}, which `sandbox setup` writes"))?;
-        ensure!(
-            found == *content,
-            "{path} is not what this run's configuration calls for: `sandbox setup` writes it"
-        );
+        if !managed_as_called_for(configuration, path, content, &found)? {
+            eprintln!(
+                "warning: {path} has no Stop hook for [session] goal, as a host set up by an \
+                 older release: the session's reminder alone holds the agent to its hand-back"
+            );
+        }
     }
     Ok(())
+}
+
+/// Whether FOUND, the managed settings at PATH, are the CONTENT the run's
+/// CONFIGURATION calls for: false where they are those settings without
+/// the goal's Stop hook, which the run does without; an error otherwise.
+fn managed_as_called_for(
+    configuration: &Configuration,
+    path: &str,
+    content: &str,
+    found: &str,
+) -> Result<bool> {
+    if found == content {
+        return Ok(true);
+    }
+    ensure!(
+        configuration.managed_without_goal.as_deref() == Some(found),
+        "{path} is not what this run's configuration calls for: `sandbox setup` writes it"
+    );
+    Ok(false)
 }
 
 /// The managed settings of the agent KIND behind ENDPOINT, if it has
 /// any: a root-owned file, readable by all, with no secret in it. Written
 /// by `sandbox setup`, as root, from the same inference configuration
 /// and session mode that `run` reads. `foreground_only` is true for a
-/// non-listening run.
+/// non-listening run; a task run with GOAL has the Stop hook.
 pub fn managed_settings(
     kind: Kind,
     endpoint: Option<&Endpoint>,
     foreground_only: bool,
+    goal: bool,
 ) -> Option<(&'static str, String)> {
     match (kind, endpoint) {
         (Kind::Claude, Some(endpoint)) => Some((
             MANAGED_SETTINGS_FILE,
-            pretty(&claude_managed_settings(endpoint, foreground_only)),
+            pretty(&claude_managed_settings(
+                endpoint,
+                foreground_only,
+                goal && foreground_only,
+            )),
         )),
         _ => None,
     }
@@ -1940,6 +1998,7 @@ mod tests {
                 let mut got = generate(
                     kind,
                     true,
+                    false,
                     Some(&endpoint),
                     Some(&token()),
                     model,
@@ -2009,6 +2068,7 @@ mod tests {
             let mut configuration = generate(
                 kind,
                 true,
+                false,
                 Some(&endpoint),
                 Some(&token()),
                 None,
@@ -2025,7 +2085,7 @@ mod tests {
     /// asserting they equal those `sandbox setup` writes for CONFIGURED,
     /// and that its user settings turn off Claude Code's own attribution.
     fn written_managed_settings(configuration: &Configuration, configured: &Endpoint) -> Value {
-        let written = managed_settings(Kind::Claude, Some(configured), true);
+        let written = managed_settings(Kind::Claude, Some(configured), true, false);
         assert_eq!(configuration.managed, written);
         assert_eq!(
             json_file(configuration, CLAUDE_SETTINGS_FILE),
@@ -2034,12 +2094,44 @@ mod tests {
         serde_json::from_str(&written.unwrap().1).unwrap()
     }
 
+    /// A task run with `[session] goal` adds a managed Stop hook and keeps
+    /// every restriction; a host set up without it is taken, the run then
+    /// doing without the hook, and any other difference is refused.
+    #[test]
+    fn a_goal_adds_a_managed_stop_hook() {
+        let configured = endpoint(Mode::Plain);
+        let without = claude(&configured, &token(), &Source::default(), true, false);
+        assert_eq!(without.managed_without_goal, None);
+        let plain: Value = serde_json::from_str(&without.managed.as_ref().unwrap().1).unwrap();
+        assert_eq!(plain.get("hooks"), None);
+        let got = claude(&configured, &token(), &Source::default(), true, true);
+        let (path, content) = got.managed.as_ref().unwrap();
+        let mut hooked: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(
+            hooked["hooks"],
+            json!({"Stop": [{"hooks": [{"type": "command", "command": STOP_HOOK_COMMAND,
+                                        "timeout": STOP_HOOK_TIMEOUT_S}]}]})
+        );
+        hooked.as_object_mut().unwrap().remove("hooks");
+        assert_eq!(hooked, plain);
+        // A conversation is not held to a hand-back.
+        let listening = claude(&configured, &token(), &Source::default(), false, true);
+        let listening: Value =
+            serde_json::from_str(&listening.managed.as_ref().unwrap().1).unwrap();
+        assert_eq!(listening.get("hooks"), None);
+        let old = without.managed.as_ref().unwrap().1.as_str();
+        assert!(managed_as_called_for(&got, path, content, content).unwrap());
+        assert!(!managed_as_called_for(&got, path, content, old).unwrap());
+        assert!(managed_as_called_for(&got, path, content, "{}").is_err());
+        assert!(managed_as_called_for(&without, path, old, content).is_err());
+    }
+
     /// Claude Code starts with the proxy and the run token and no other
     /// provider setting, and the token is in one file.
     #[test]
     fn claude_gets_the_proxy_and_the_token_in_one_file() {
         let configured = endpoint(Mode::Plain);
-        let got = claude(&configured, &token(), &Source::default(), true);
+        let got = claude(&configured, &token(), &Source::default(), true, false);
         written_managed_settings(&got, &configured);
         assert_eq!(
             json_file(&got, CLAUDE_ENV_FILE),
@@ -2099,7 +2191,7 @@ mod tests {
             ..Source::default()
         };
         let configured = endpoint(mode);
-        let got = claude(&configured, &token(), &source, true);
+        let got = claude(&configured, &token(), &source, true, false);
         assert_eq!(
             json_file(&got, CLAUDE_ENV_FILE),
             json!({"env": {
@@ -2120,7 +2212,7 @@ mod tests {
     fn external_runs_give_the_agent_no_credential() {
         let configured = endpoint(Mode::External);
         let placeholder = Token::new(super::super::inference::NO_CREDENTIAL).unwrap();
-        let got = claude(&configured, &placeholder, &Source::default(), true);
+        let got = claude(&configured, &placeholder, &Source::default(), true, false);
         assert_eq!(
             json_file(&got, CLAUDE_ENV_FILE),
             json!({"env": {
@@ -2159,7 +2251,7 @@ mod tests {
             mistral_url: format!("{root}/mistral/v1"),
             ..configured.clone()
         };
-        let got = claude(&agent, &token(), &Source::default(), true);
+        let got = claude(&agent, &token(), &Source::default(), true, false);
         let managed = written_managed_settings(&got, &configured);
         let private = json_file(&got, CLAUDE_ENV_FILE);
         assert_eq!(managed["env"]["ANTHROPIC_BASE_URL"], agent.anthropic_url);
@@ -2265,6 +2357,7 @@ mod tests {
             generate(
                 Kind::Opencode,
                 foreground_only,
+                false,
                 Some(&endpoint(Mode::Plain)),
                 Some(&token()),
                 Some("praxis/m"),
@@ -2490,13 +2583,23 @@ mod tests {
         }
         // An agent with a model behind it does not start without a proxy.
         for kind in [Kind::Claude, Kind::Opencode, Kind::Vibe] {
-            let err =
-                generate(kind, true, None, None, Some("m"), &Source::default(), &NONE).unwrap_err();
+            let err = generate(
+                kind,
+                true,
+                false,
+                None,
+                None,
+                Some("m"),
+                &Source::default(),
+                &NONE,
+            )
+            .unwrap_err();
             assert!(format!("{err:#}").contains("needs inference"), "{err:#}");
         }
         let fake = generate(
             Kind::Fake,
             true,
+            false,
             None,
             None,
             None,
@@ -2509,6 +2612,7 @@ mod tests {
         let claude = generate(
             Kind::Claude,
             true,
+            false,
             Some(&endpoint),
             Some(&token()),
             Some("sonnet"),
@@ -2523,6 +2627,7 @@ mod tests {
         let vibe = generate(
             Kind::Vibe,
             true,
+            false,
             Some(&endpoint),
             Some(&token()),
             None,
@@ -3272,6 +3377,7 @@ provider = "llamacpp"
             let mut configuration = generate(
                 kind,
                 true,
+                false,
                 Some(&endpoint(Mode::Plain)),
                 Some(&token()),
                 Some("example/lead"),

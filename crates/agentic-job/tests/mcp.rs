@@ -613,6 +613,7 @@ fn session_with(mode: &str, servers: Vec<HttpMcp>) -> (Value, String, Value) {
         bridge: None,
         log: Box::new(std::io::sink()),
         output: None,
+        goal: false,
         restate: None,
         mcp_servers: servers,
         watch: None,

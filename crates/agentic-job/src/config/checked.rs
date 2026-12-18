@@ -61,6 +61,8 @@ pub struct Checked {
     pub watch: Option<Duration>,
     /// Whether the agent is nudged on the clock (`[session] nudges`).
     pub nudges: bool,
+    /// Whether the agent's harness holds it to its task (`[session] goal`).
+    pub goal: bool,
     /// Whether the session samples resources (`[session] sample-resources`).
     pub sample_resources: bool,
     /// Whether `run` uploads evidence while the agent runs
@@ -387,6 +389,7 @@ impl Config {
             mcp,
             watch: steer::interval(&self.session)?,
             nudges: self.session.nudges,
+            goal: self.session.goal,
             sample_resources: self.session.sample_resources,
             upload_evidence: self.session.upload_evidence,
         })
@@ -537,9 +540,11 @@ mod tests {
         );
         assert_eq!(fake.host.session, None);
         assert_eq!(fake.watch, None);
-        assert!(!fake.nudges && !fake.sample_resources && !fake.upload_evidence);
+        assert!(!fake.nudges && !fake.goal && !fake.sample_resources && !fake.upload_evidence);
         let nudged = checked(&format!("{FAKE}{CAPPED}[session]\nnudges = true\n")).unwrap();
-        assert!(nudged.nudges);
+        assert!(nudged.nudges && !nudged.goal);
+        let goal = checked(&format!("{FAKE}{CAPPED}[session]\ngoal = true\n")).unwrap();
+        assert!(goal.goal && !goal.nudges);
         let sampled = checked(&format!(
             "{FAKE}{CAPPED}[session]\nsample-resources = true\n"
         ))
