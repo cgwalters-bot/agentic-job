@@ -84,7 +84,7 @@
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -288,6 +288,8 @@ struct Conn {
     fail: Option<(i32, String)>,
     /// The MCP servers `session/new` gave it.
     mcp_servers: Vec<Value>,
+    /// Background commands not yet reaped.
+    background: Vec<Child>,
 }
 
 impl Conn {
@@ -315,7 +317,15 @@ impl Conn {
             finish: None,
             fail: None,
             mcp_servers: Vec::new(),
+            background: Vec::new(),
         }
+    }
+
+    /// Reaps the background commands that have exited, without waiting
+    /// for the rest.
+    fn reap(&mut self) {
+        self.background
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
     }
 
     fn send(&self, msg: Value) {
@@ -497,6 +507,7 @@ fn prompt(conn: &mut Conn, mode: &Mode, turn: usize, cwd: &Path, model: &str) ->
             };
             for (i, step) in steps.iter().enumerate() {
                 conn.poll();
+                conn.reap();
                 if conn.cancelled && !matches!(step, Step::Stop(_)) {
                     return Ok(CANCELLED.to_owned());
                 }
@@ -706,11 +717,9 @@ fn play(
                     .stderr(Stdio::null())
                     .spawn()
                     .context("starting background command")?;
-                (
-                    true,
-                    "started command".to_owned(),
-                    json!({"pid": child.id()}),
-                )
+                let pid = child.id();
+                conn.background.push(child);
+                (true, "started command".to_owned(), json!({"pid": pid}))
             } else {
                 match sh.output() {
                     Ok(out) => {

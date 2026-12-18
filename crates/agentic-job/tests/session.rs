@@ -3427,49 +3427,104 @@ fn a_turn_that_ends_with_a_command_running() {
     }
 }
 
+/// fake-agent reaps a background command that has exited, so a long
+/// session does not collect zombies.
 #[test]
-fn a_provider_error_on_the_wait_reminder() {
+fn fake_agent_reaps_finished_background_commands() {
+    const SCRIPT: &str = r#"[
+        {"execute": {"title": "Start a command", "background": true,
+         "command": "echo $$ > worker"}},
+        {"execute": {"title": "Let it exit", "command":
+         "while ! test -s worker; do sleep 0.01; done; sleep 0.5"}},
+        {"execute": {"title": "Check it was reaped", "command":
+         "test -z \"$(ps -o stat= -p $(cat worker))\" && touch reaped"}}
+    ]"#;
+    let r = run(
+        SCRIPT_AND_LATER,
+        Setup {
+            files: &[("script.json", SCRIPT), ("later.json", "[]")],
+            timeout_s: 60,
+            ..Setup::default()
+        },
+    );
+    assert_result(&r, 0, "success");
+    assert!(r.path("work/reaped").exists(), "{}", r.log);
+}
+
+/// However the agent ends a reminder that only asked it to wait, the
+/// completed task stands while its output does.
+#[test]
+fn a_wait_reminder_the_agent_ends_badly() {
     const OUTPUT: &str = "work/output.txt";
     let mut steps: Vec<Value> = serde_json::from_str(START_COMMAND).unwrap();
     steps.push(
         json!({"write": {"title": "Write", "path": "{cwd}/output.txt", "content": "noop\n"}}),
     );
     let script = json!(steps).to_string();
-    for remove in [false, true] {
-        let before_error = if remove {
-            r#"{"execute": {"title": "Remove output", "command": "rm output.txt"}},"#
-        } else {
-            ""
-        };
-        let later = format!(r#"[{before_error} {{"fail": "HTTP 503: Service Unavailable"}}]"#);
-        let r = run(
-            SCRIPT_AND_LATER,
-            Setup {
-                files: &[("script.json", &script), ("later.json", &later)],
-                timeout_s: 60,
-                output: Some(OUTPUT),
-                ..Setup::default()
-            },
-        );
-        if remove {
-            assert_result(&r, 1, "failure");
-        } else {
-            assert_result(&r, 0, "success");
-            assert_eq!(r.result["stop_reason"], "end_turn", "{}", r.log);
-            assert!(r.result["provider_error"].is_null(), "{}", r.result);
-            assert!(r.log.contains("wait reminder failed:"), "{}", r.log);
+    // (how the agent ends the reminder, what it says, and the run's exit
+    // code and outcome once the agent has removed its output)
+    for (end, said, code, outcome) in [
+        (
+            json!({"fail": "HTTP 503: Service Unavailable"}),
+            "HTTP 503: Service Unavailable",
+            1,
+            "failure",
+        ),
+        // ACP's stop at the agent's own turn limit.
+        (
+            json!({"stop": "max_turn_requests"}),
+            "max_turn_requests",
+            3,
+            "budget",
+        ),
+    ] {
+        for remove in [false, true] {
+            let mut later = vec![end.clone()];
+            if remove {
+                later.insert(
+                    0,
+                    json!({"execute": {"title": "Remove output", "command": "rm output.txt"}}),
+                );
+            }
+            let later = json!(later).to_string();
+            let r = run(
+                SCRIPT_AND_LATER,
+                Setup {
+                    files: &[("script.json", &script), ("later.json", &later)],
+                    timeout_s: 60,
+                    output: Some(OUTPUT),
+                    ..Setup::default()
+                },
+            );
+            if remove {
+                assert_result(&r, code, outcome);
+            } else {
+                assert_result(&r, 0, "success");
+                assert_eq!(r.result["stop_reason"], "end_turn", "{}", r.log);
+                assert!(r.result["provider_error"].is_null(), "{}", r.result);
+                assert!(
+                    r.log.contains("wait reminder ended: ") && r.log.contains(said),
+                    "{}",
+                    r.log
+                );
+            }
+            assert_eq!(r.path(OUTPUT).exists(), !remove, "{}", r.log);
+            assert_eq!(r.result["reminded"], true, "{}", r.log);
+            assert_eq!(r.notices(), &["reminder"]);
+            assert!(
+                r.log.contains(said) || r.result["message"].to_string().contains(said),
+                "{}\n{}",
+                r.log,
+                r.result
+            );
+            assert!(
+                r.result["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("command still running")),
+                "{}",
+                r.result
+            );
         }
-        assert_eq!(r.path(OUTPUT).exists(), !remove, "{}", r.log);
-        assert_eq!(r.result["reminded"], true, "{}", r.log);
-        assert_eq!(r.notices(), &["reminder"]);
-        assert!(r.log.contains("HTTP 503: Service Unavailable"), "{}", r.log);
-        assert!(
-            r.result["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("command still running")),
-            "{}",
-            r.result
-        );
     }
 }
 

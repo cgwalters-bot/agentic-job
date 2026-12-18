@@ -2204,12 +2204,16 @@ async fn remind(
     } = *link;
     let request = notice_prompt(sid, LABEL_REMINDER, notes.join("\n\n"));
     let mut response = std::pin::pin!(cx.send_request(request).block_task());
-    let answer = loop {
+    // Whether the agent answered the reminder itself, rather than one of
+    // the run's limits ending it.
+    let (answer, answered) = loop {
         tokio::select! {
             biased;
-            r = &mut response => break prompt_result(r, tap),
+            r = &mut response => break (prompt_result(r, tap), true),
             why = wait_stop(stop) => {
-                break stop_turn(cx, tap, sid, cancelling, why, response.as_mut(), check).await;
+                let ended =
+                    stop_turn(cx, tap, sid, cancelling, why, response.as_mut(), check).await;
+                break (ended, false);
             }
             Some(nudge) = nudges.recv() => match nudge {
                 // The reminder is all the agent is to do now; an update
@@ -2240,22 +2244,23 @@ async fn remind(
         reminded: true,
         ..answer
     };
-    // A wait-only prompt error is advisory if the task's output still
-    // passes. Limits and unsuccessful attempts to supply missing output
-    // still decide the result as before.
-    let wait_error = wait_only && reminded.errored;
-    let mut ended = if reminded.outcome == Outcome::Success || wait_error {
+    // A wait-only reminder cannot undo a completed task, however the agent
+    // ends it (an error, a refusal, its own turn limit), as long as the
+    // task's output still passes. The run's own limits and unsuccessful
+    // attempts to supply missing output still decide the result as before.
+    let wait_ended = wait_only && answered && reminded.outcome != Outcome::Success;
+    let mut ended = if reminded.outcome == Outcome::Success || wait_ended {
         match output(stop).await {
-            Ok(None) if wait_error => {
-                if let Some(error) = reminded.message {
-                    tap.log(&[digest::cut(&format!("⚠ wait reminder failed: {error}"))]);
+            Ok(None) if wait_ended => {
+                if let Some(why) = reminded.message {
+                    tap.log(&[digest::cut(&format!("⚠ wait reminder ended: {why}"))]);
                 }
                 Ended {
                     reminded: true,
                     ..ended
                 }
             }
-            Ok(Some(_)) if !wait_error => Ended {
+            Ok(Some(_)) if !wait_ended => Ended {
                 reminded: true,
                 no_handback: true,
                 stop_reason: reminded.stop_reason,

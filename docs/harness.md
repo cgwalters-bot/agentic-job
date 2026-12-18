@@ -159,9 +159,10 @@ incomplete even if the turn ends normally.
 After a non-listening task turn, the harness can also use that same reminder to
 ask the agent to wait in the foreground for new members of its process group.
 The scan only sees members visible in `/proc`; host policy may hide orphaned
-commands. The reminder uses the run's existing limits. If a wait-only reminder
-gets a prompt error and the task's output still passes, the task's result stands
-and the harness logs the reminder error separately.
+commands. The reminder uses the run's existing limits. If the agent ends a
+wait-only reminder badly (a prompt error, a refusal, its own turn limit) and the
+task's output still passes, the task's result stands and the harness logs why
+the reminder ended. The run's own limits still end the run.
 
 ## Updates of the run's item
 
