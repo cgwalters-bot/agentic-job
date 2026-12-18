@@ -184,6 +184,15 @@ impl Sandbox {
         })
     }
 
+    /// Gives the agent's commands NAME=VALUE, or no NAME for no VALUE,
+    /// over any `[host] env` of that name.
+    pub fn set_var(&mut self, name: &str, value: Option<&str>) {
+        let prefix = format!("{name}=");
+        self.env.retain(|var| !var.starts_with(&prefix));
+        self.env
+            .extend(value.map(|value| format!("{prefix}{value}")));
+    }
+
     /// How root is had for what a run needs of it.
     pub fn root(&self) -> Root {
         Root::detect()

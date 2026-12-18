@@ -33,6 +33,12 @@ inputs:
       Read-only GitHub token the agent gets as GH_TOKEN, for gh and the API; empty gives it none.
       The agent can leak it: give a job token with read permissions only, or a read-only token
     default: ""
+  security-openpgp-cert:
+    description: >-
+      An armored public OpenPGP certificate, not a secret, that the agent may encrypt a suspected
+      security finding to: `run` puts it in a file of the agent's home and names that file in
+      SECURITY_OPENPGP_CERT_FILE. Empty for neither
+    default: ""
   inference-api-key:
     description: >-
       For `[inference] register = "api-key"`, the provider's API key, or with `provider = "github"`
@@ -262,6 +268,7 @@ runs:
         # `agentic-job run` writes it to a file of the agent's and
         # redacts it wherever the run logs or publishes.
         GH_TOKEN: ${{ inputs.github-token }}
+        SECURITY_OPENPGP_CERT: ${{ inputs.security-openpgp-cert }}
         # Held by `run` alone: its proxy puts the key in place of the
         # run's token on the agent's requests. `run` refuses it with no
         # second user to keep it from.

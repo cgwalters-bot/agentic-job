@@ -386,6 +386,13 @@ on:
           (docs/secure-host.md#the-runner-only-launch-gate). Off until a hosted runner passes it
         type: boolean
         default: false
+      security-openpgp-cert:
+        description: >-
+          An armored public OpenPGP certificate, not a secret, that the agent may encrypt a
+          suspected security finding to: the agent gets it as a file in its home, whose path is in
+          SECURITY_OPENPGP_CERT_FILE (docs/dispatch.md). Empty for neither
+        type: string
+        default: ""
       secure-host-image-artifact-id:
         description: >-
           For testing an unreleased secure-host image: the ID of an artifact of the calling run
@@ -643,6 +650,7 @@ jobs:
       agent-user: ${{ inputs.agent-user }}
       runner-gate: ${{ inputs.runner-gate }}
       job-timeout-minutes: ${{ inputs.job-timeout-minutes }}
+      security-openpgp-cert: ${{ inputs.security-openpgp-cert }}
 
   check:
     needs: [policy, agent]

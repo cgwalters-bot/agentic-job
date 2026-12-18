@@ -282,6 +282,8 @@ jobs:
       # gets none. Scripted CI's hosted runner cannot pass it yet.
       runner-gate: ${{ !inputs.scripted && vars.RUNNER_GATE == 'true' }}
       github-reads: ${{ inputs.scripted || vars.RUNNER_GATE != 'true' }}
+      # The operator's public certificate for a suspected security finding.
+      security-openpgp-cert: ${{ !inputs.scripted && vars.SECURITY_OPENPGP_CERT || '' }}
       # The caller's runner configuration, else this repository's own for
       # hosted ubuntu-26.04 at the pinned commit: policy.yml checks this
       # source out at .agentic-job-source, so no caller keeps a copy of it.

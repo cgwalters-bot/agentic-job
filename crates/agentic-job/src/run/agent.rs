@@ -89,6 +89,24 @@ pub const GITHUB_TOKEN_FILE: &str = ".config/agentic-job/github-token";
 /// The variable that holds that token, in `agentic-job run`'s
 /// environment and in the agent's: the one `gh` reads.
 pub const GITHUB_TOKEN_VAR: &str = "GH_TOKEN";
+/// The caller's armored OpenPGP certificate, public, in `agentic-job
+/// run`'s environment: what an agent may encrypt a suspected security
+/// finding to (docs/dispatch.md, `SECURITY_OPENPGP_CERT`).
+pub const OPENPGP_CERT_VAR: &str = "SECURITY_OPENPGP_CERT";
+/// Where `run` puts that certificate, in the agent's home.
+pub const OPENPGP_CERT_FILE: &str = ".config/agentic-job/security-openpgp-cert.asc";
+/// The variable that gives the agent that file's path, set only where
+/// the run has a certificate.
+pub const OPENPGP_CERT_FILE_VAR: &str = "SECURITY_OPENPGP_CERT_FILE";
+/// The armor lines a public certificate starts and ends with.
+const OPENPGP_CERT_HEADER: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
+const OPENPGP_CERT_FOOTER: &str = "-----END PGP PUBLIC KEY BLOCK-----";
+/// What the armor of a secret key has in its lines, which no public
+/// certificate has.
+const OPENPGP_SECRET_KEY_ARMOR: &str = "PGP PRIVATE KEY BLOCK";
+/// The largest certificate taken: a few keys and signatures, not a
+/// keyring.
+const MAX_OPENPGP_CERT_BYTES: usize = 64 << 10;
 /// Where the agent's configuration repository is cloned, in that home.
 const CONFIG_CHECKOUT: &str = ".cache/agentic-job/agent-config";
 /// Root's: Claude Code reads its managed settings only from here.
@@ -1635,6 +1653,34 @@ pub fn github_token(token: Option<&str>) -> Result<HomeFile> {
     })
 }
 
+/// The file that holds CERT, the caller's armored public OpenPGP
+/// certificate, or that removes an earlier run's where this one has none.
+pub fn openpgp_cert(cert: Option<&str>) -> Result<HomeFile> {
+    let content = cert
+        .map(str::trim)
+        .filter(|cert| !cert.is_empty())
+        .map(|cert| {
+            ensure!(
+                cert.starts_with(OPENPGP_CERT_HEADER)
+                    && cert.ends_with(OPENPGP_CERT_FOOTER)
+                    && !cert.contains(OPENPGP_SECRET_KEY_ARMOR),
+                "{OPENPGP_CERT_VAR} is not an armored public certificate: it must start with \
+                 {OPENPGP_CERT_HEADER}, end with {OPENPGP_CERT_FOOTER} and hold no secret key"
+            );
+            ensure!(
+                cert.len() <= MAX_OPENPGP_CERT_BYTES,
+                "{OPENPGP_CERT_VAR} is {} bytes, more than {MAX_OPENPGP_CERT_BYTES}",
+                cert.len()
+            );
+            Ok(format!("{cert}\n"))
+        })
+        .transpose()?;
+    Ok(HomeFile {
+        path: OPENPGP_CERT_FILE,
+        content,
+    })
+}
+
 /// Writes CONFIGURATION's files of the sandbox user's, as that user,
 /// with their content on standard input and never on a command line.
 /// The managed settings are root's and `sandbox setup` wrote them from
@@ -3007,6 +3053,41 @@ provider = "llamacpp"
         }
         let err = format!("{:#}", github_token(Some("secret value")).unwrap_err());
         assert!(!err.contains("secret"), "{err}");
+    }
+
+    #[test]
+    fn openpgp_certs() {
+        let file = |content: Option<&str>| HomeFile {
+            path: OPENPGP_CERT_FILE,
+            content: content.map(str::to_owned),
+        };
+        let armor = |body: &str| format!("{OPENPGP_CERT_HEADER}\n\n{body}\n{OPENPGP_CERT_FOOTER}");
+        let cert = armor("bWRhdGE=");
+        let padded = format!("\n{cert}\r\n");
+        let large = armor(&"A".repeat(MAX_OPENPGP_CERT_BYTES));
+        // Built from parts, so that no secret key's armor is in the source.
+        let secret = |edge: &str| format!("-----{edge} PGP {} KEY BLOCK-----", "PRIVATE");
+        let secret = format!("{}\n\nbWRhdGE=\n{}", secret("BEGIN"), secret("END"));
+        let appended = format!("{cert}\n{secret}");
+        let inside = format!("{cert}\n{secret}\n{cert}");
+        let unended = format!("{OPENPGP_CERT_HEADER}\n\nbWRhdGE=\n");
+        for (given, want) in [
+            (None, Some(file(None))),
+            (Some(" \n"), Some(file(None))),
+            (Some(cert.as_str()), Some(file(Some(&format!("{cert}\n"))))),
+            (
+                Some(padded.as_str()),
+                Some(file(Some(&format!("{cert}\n")))),
+            ),
+            (Some(large.as_str()), None),
+            (Some(secret.as_str()), None),
+            (Some(appended.as_str()), None),
+            (Some(inside.as_str()), None),
+            (Some(unended.as_str()), None),
+            (Some("mDMEZ"), None),
+        ] {
+            assert_eq!(openpgp_cert(given).ok(), want, "{given:?}");
+        }
     }
 
     #[test]

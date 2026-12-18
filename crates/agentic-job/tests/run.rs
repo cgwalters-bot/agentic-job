@@ -63,6 +63,11 @@ const HOME_DIR: &str = "home";
 /// of the agent's home it puts it in.
 const GITHUB_TOKEN_VAR: &str = "GH_TOKEN";
 const GITHUB_TOKEN_FILE: &str = ".config/agentic-job/github-token";
+/// Likewise the caller's public OpenPGP certificate, and the variable that
+/// names its file for the agent.
+const OPENPGP_CERT_VAR: &str = "SECURITY_OPENPGP_CERT";
+const OPENPGP_CERT_FILE: &str = ".config/agentic-job/security-openpgp-cert.asc";
+const OPENPGP_CERT_FILE_VAR: &str = "SECURITY_OPENPGP_CERT_FILE";
 
 fn sh(script: &str) -> String {
     let out = Command::new("sh").args(["-c", script]).output().unwrap();
@@ -188,8 +193,10 @@ impl Job {
             // run token or the identity token: with one that answers
             // nothing, as here, every registration would fail.
             .envs(PROXY_VARS.map(|name| (name, DEAD_PROXY)))
-            // The agent gets a GitHub token only where a test gives one.
+            // The agent gets a GitHub token only where a test gives one,
+            // and a certificate likewise.
             .env_remove(GITHUB_TOKEN_VAR)
+            .env_remove(OPENPGP_CERT_VAR)
             .env_remove("GITLAB_CI")
             .env_remove("CI_DISPOSABLE_ENVIRONMENT")
             .env_remove("CI_SHARED_ENVIRONMENT")
@@ -1210,6 +1217,9 @@ fn a_run_as_its_own_user_in_the_home_given() {
     let home_line = format!("HOME={}", home.canonicalize().unwrap().display());
     assert!(env.lines().any(|line| line == home_line), "{env}");
     assert!(!env.contains("AGENTIC_JOB_TEST_OWN"), "{env}");
+    // No certificate, no variable and no file.
+    assert!(!env.contains(OPENPGP_CERT_VAR), "{env}");
+    assert!(!home.join(OPENPGP_CERT_FILE).exists());
     assert!(
         got.stderr
             .contains(&format!("Cloned local/{} (main) as {own}", job.name)),
@@ -1329,6 +1339,45 @@ fn a_run_as_its_own_user_in_the_home_given() {
     let got = Finished::of(command.output().unwrap());
     assert_ne!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
     assert!(got.stderr.contains("--runner-home"), "{}", got.all());
+}
+
+/// The caller's public certificate reaches the agent as a file of its
+/// home that a variable names, and the certificate's own variable does
+/// not; one that is not a public certificate stops the run before the
+/// agent.
+#[test]
+fn an_openpgp_cert_reaches_the_agent_as_a_file() {
+    let proxy = Proxy::start();
+    proxy.admit_unproven();
+    let config = own_config(&plain(&proxy));
+    let cert =
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nbWRhdGE=\n-----END PGP PUBLIC KEY BLOCK-----";
+    let job = Job::new("own-openpgp");
+    job.own_repository();
+    job.script(&json!([
+        canary(),
+        {"execute": {"title": "Environment", "command": "env > \"$HOME/env.txt\"; cat \"$SECURITY_OPENPGP_CERT_FILE\" > \"$HOME/cert.txt\""}},
+    ]));
+    let mut command = job.own_command(&config);
+    command.env(OPENPGP_CERT_VAR, format!("{cert}\n"));
+    let got = Finished::of(command.output().unwrap());
+    assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
+    let home = job.path(HOME_DIR).canonicalize().unwrap();
+    let env = job.text("home/env.txt");
+    let file_line = format!(
+        "{OPENPGP_CERT_FILE_VAR}={}",
+        home.join(OPENPGP_CERT_FILE).display()
+    );
+    assert!(env.lines().any(|line| line == file_line), "{env}");
+    assert!(!env.contains(&format!("{OPENPGP_CERT_VAR}=")), "{env}");
+    assert_eq!(job.text("home/cert.txt"), format!("{cert}\n"));
+
+    let job = Job::new("own-openpgp-refused");
+    let mut command = job.own_command(&config);
+    command.env(OPENPGP_CERT_VAR, "not a certificate");
+    let got = Finished::of(command.output().unwrap());
+    assert_eq!(got.code, Some(EXIT_ERROR), "{}", got.all());
+    assert!(got.stderr.contains(OPENPGP_CERT_VAR), "{}", got.all());
 }
 
 /// The public gate must refuse a store even when this uid has to chmod

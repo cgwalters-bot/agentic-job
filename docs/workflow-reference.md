@@ -81,6 +81,7 @@ is unset, which GitHub passes as `""`, `false` or `0` by its type.
 | `github-reads` | boolean | `true` | Give the agent job's own read-only GitHub token as GH_TOKEN, for gh and the API. False gives it none |
 | `agent-user` | string | `runner` | Only `runner`, the runner's own user, which secure-host deprivileges. `sandbox` is refused: the second user went with agentic-job#2989. See docs/requirements.md#actors-and-trust |
 | `runner-gate` | boolean | `false` | Refuse to start the agent while its host shows a credential within the runner uid's reach (`github-reads` among them) or egress not held to the write policy (docs/secure-host.md#the-runner-only-launch-gate). Off until a hosted runner passes it |
+| `security-openpgp-cert` | string | `""` | An armored public OpenPGP certificate, not a secret, that the agent may encrypt a suspected security finding to: the agent gets it as a file in its home, whose path is in SECURITY_OPENPGP_CERT_FILE (docs/dispatch.md). Empty for neither |
 | `secure-host-image-artifact-id` | string | `""` | For testing an unreleased secure-host image: the ID of an artifact of the calling run holding build.yml's secure-host.tar, which the agent job runs as root in place of the pinned, attested image, unverified. Empty for the pinned image |
 
 ## Secrets

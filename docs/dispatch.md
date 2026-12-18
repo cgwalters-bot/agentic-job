@@ -129,6 +129,10 @@ Set these GitHub repository variables on the caller, not in the dispatch:
 | `AGENT_CONFIG_REPO`, `AGENT_CONFIG_PATH` | Public repository and directory for [native agent configuration](workflow.md#agent-configuration-repositories-and-model-names), not runner TOML. For Claude, used only when `AGENT_MODEL` is unset. |
 | `INFERENCE_URL`, `INFERENCE_AUDIENCE` | Reachable broker URL and its configured GitHub OIDC audience. No provider API key on the runner. |
 | `RUNNER_GATE` | `true` (in any case) to start the agent only through the [launch gate](secure-host.md#the-runner-only-launch-gate), without the job's read token. No hosted runner passes it yet. |
+| `SECURITY_OPENPGP_CERT` | Optional armored public OpenPGP certificate, not a secret, for a suspected security finding. Real runs, reviews included, get it as a file named by `SECURITY_OPENPGP_CERT_FILE`; unset, they get neither. A value that is not one public certificate stops every run before the agent. |
+
+An agent with `gpg` on its runner encrypts to it with
+`gpg --batch --armor --recipient-file "$SECURITY_OPENPGP_CERT_FILE" --encrypt finding.txt`.
 
 On a standard GitHub-hosted `AGENT_RUNNER` the agent job runs without the egress
 proxy unless `RUNNER_GATE` or the runner TOML (`egress.proxy = true`)

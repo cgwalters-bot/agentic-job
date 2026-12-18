@@ -230,6 +230,9 @@ struct Plan {
     review_target: Option<u64>,
     task: String,
     sandbox: Sandbox,
+    /// The caller's OpenPGP certificate's file, which the sandbox's
+    /// variable names, or its removal where there is none.
+    openpgp_cert: agent::HomeFile,
     /// This binary, which the agent's launcher runs.
     exe: String,
     work: PathBuf,
@@ -455,6 +458,31 @@ fn github_token() -> Result<Option<String>> {
             bail!("{} is not a token", agent::GITHUB_TOKEN_VAR)
         }
     }
+}
+
+/// The caller's public OpenPGP certificate, checked, as the home file
+/// that holds it or removes an earlier run's.
+fn openpgp_cert() -> Result<agent::HomeFile> {
+    match std::env::var(agent::OPENPGP_CERT_VAR) {
+        Ok(cert) => agent::openpgp_cert(Some(&cert)),
+        Err(std::env::VarError::NotPresent) => agent::openpgp_cert(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("{} is not UTF-8", agent::OPENPGP_CERT_VAR)
+        }
+    }
+}
+
+/// Gives SANDBOX's commands the path of CERT's file where it holds a
+/// certificate, and no such variable, the configuration's included,
+/// where it does not.
+fn point_at_openpgp_cert(sandbox: &mut Sandbox, cert: &agent::HomeFile) -> Result<()> {
+    let path = sandbox.home.join(cert.path);
+    let path = path.to_str().context("the agent's home is not UTF-8")?;
+    sandbox.set_var(
+        agent::OPENPGP_CERT_FILE_VAR,
+        cert.content.is_some().then_some(path),
+    );
+    Ok(())
 }
 
 /// The watch of the run's ITEM, polled at INTERVAL where the configuration
@@ -907,7 +935,11 @@ impl Plan {
             private: policy.private,
             child: child.is_some(),
         })?;
-        let sandbox = Sandbox::own(&config, home)?;
+        let mut sandbox = Sandbox::own(&config, home)?;
+        // Checked here, before anything of the agent's, and written with
+        // the agent's other files.
+        let openpgp_cert = openpgp_cert()?;
+        point_at_openpgp_cert(&mut sandbox, &openpgp_cert)?;
         if let Some(source) = isolation_source {
             eprintln!(
                 "Host isolation: external ({}; not proved by agentic-job)",
@@ -950,6 +982,7 @@ impl Plan {
             review_target: args.review_target,
             task,
             sandbox,
+            openpgp_cert,
             exe: clone::utf8(&exe)?.to_owned(),
             work,
             out: args.out.clone(),
@@ -1170,6 +1203,7 @@ impl Plan {
         configuration
             .files
             .extend(home_files(self.kind, &self.agent, github.as_deref())?);
+        configuration.files.push(self.openpgp_cert.clone());
         let mut patches = vec![handback::patch_name(&self.policy, &self.run_id)];
         if let Some(secondary) = &self.policy.secondary_pull_request {
             patches.push(handback::secondary_patch_name(secondary, &self.run_id));
@@ -2289,6 +2323,28 @@ mod tests {
                 assert_eq!(skill.content.is_some(), on, "{text}");
                 assert_eq!(files[1..], agent::skills(kind, on), "{text}");
             }
+        }
+    }
+
+    /// The certificate's variable is `run`'s alone: the configuration's
+    /// `[host] env` neither names another file nor keeps one without it.
+    #[test]
+    fn only_the_runs_certificate_names_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            Config::parse("[host]\nenv.SECURITY_OPENPGP_CERT_FILE = '/elsewhere'\n").unwrap();
+        let cert =
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nbWRhdGE=\n-----END PGP PUBLIC KEY BLOCK-----";
+        let home = dir.path().canonicalize().unwrap();
+        for (given, want) in [
+            (Some(cert), home.join(agent::OPENPGP_CERT_FILE)),
+            (None, "unset".into()),
+        ] {
+            let mut sandbox = Sandbox::own(&config, &home).unwrap();
+            point_at_openpgp_cert(&mut sandbox, &agent::openpgp_cert(given).unwrap()).unwrap();
+            let read = "echo \"${SECURITY_OPENPGP_CERT_FILE-unset}\"";
+            let out = sandbox.checked(&["sh", "-c", read], b"", 1 << 10).unwrap();
+            assert_eq!(Path::new(&out.text()), want, "{given:?}");
         }
     }
 

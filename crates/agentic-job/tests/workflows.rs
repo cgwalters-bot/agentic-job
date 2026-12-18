@@ -3748,6 +3748,7 @@ fn wrapper_forwards_policy_settings_without_reinterpretation() {
         "secure-host-image-artifact-id",
         "agent-user",
         "runner-gate",
+        "security-openpgp-cert",
     ];
     let inputs = |doc: &yaml_rust2::Yaml| {
         doc["on"]["workflow_call"]["inputs"]

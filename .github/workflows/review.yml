@@ -479,6 +479,9 @@ jobs:
       # request's earlier reviews by this job, as untrusted data, to settle
       # their findings before raising new ones (docs/review.md#review-history).
       review-history: ${{ vars.REVIEW_HISTORY == 'true' && format('{0}', github.event.pull_request.number || github.event.issue.number || inputs.pr) || '' }}
+      # The operator's public certificate for a suspected security finding
+      # (docs/dispatch.md).
+      security-openpgp-cert: ${{ vars.SECURITY_OPENPGP_CERT }}
 
   check:
     needs: [policy, agent]

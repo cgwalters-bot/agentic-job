@@ -61,6 +61,12 @@ on:
           uploading what the run left
         type: number
         default: 360
+      security-openpgp-cert:
+        description: >-
+          An armored public OpenPGP certificate the agent may encrypt a suspected security finding
+          to, as a file named by SECURITY_OPENPGP_CERT_FILE (run/action.yml). Empty for none
+        type: string
+        default: ""
     # The agent is the runner's user, as every step after secure-host is,
     # and can read whatever the job holds: so the job holds nothing but
     # the run token, which is the agent's to use anyway, and the network
@@ -294,4 +300,5 @@ jobs:
           runner-home: ${{ format('{0}/agent-home', runner.temp) }}
           github-token: ${{ inputs.github-reads && github.token || '' }}
           runner-gate: ${{ inputs.runner-gate }}
+          security-openpgp-cert: ${{ inputs.security-openpgp-cert }}
           inference-run-token: ${{ secrets.INFERENCE_RUN_TOKEN }}
