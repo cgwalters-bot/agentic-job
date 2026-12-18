@@ -33,6 +33,7 @@ is unset, which GitHub passes as `""`, `false` or `0` by its type.
 | `max-outputs` | string | `3` | The most outputs the run may hand back in all, or `max` for the bounds' own ceiling |
 | `allow` | string | required | The caller's bounds file, a path in the calling repository (`agentic-job policy --allow`) |
 | `config` | string | `""` | A configuration file in the calling repository (TOML) for what the inputs below do not cover: the services to stop on the runner, the sockets it may keep, the egress rules, the commit's author. The inputs below go over it. A path under `.agentic-job-source/` is in this workflow's own source at the called commit, as for this repository's hosted.toml |
+| `config-if-present` | string | `""` | Explicit caller TOML path to use instead of config if it exists in the trusted checkout |
 | `agent` | string | `fake` | The agent: `claude`, `opencode`, `vibe`, or `fake`, a scripted one that needs no inference |
 | `fake-profile` | string | `""` | Built-in scripted trial, implement, comment or review; only with agent fake and no setup |
 | `model` | string | `""` | Deprecated model override; select the model in the agent's native configuration instead |

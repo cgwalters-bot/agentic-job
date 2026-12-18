@@ -77,7 +77,7 @@ every input's type, default and description, and every secret and output;
 
 | Group | Inputs |
 | --- | --- |
-| The run | `id`, `task`, `task-artifact`, `repo`, `base`, `kind`, `outputs`, `max-outputs`, `allow`, `config`, `context`, `push-item`, `push-head`, `proposals-artifact`, `bind-continuation` |
+| The run | `id`, `task`, `task-artifact`, `repo`, `base`, `kind`, `outputs`, `max-outputs`, `allow`, `config`, `config-if-present`, `context`, `push-item`, `push-head`, `proposals-artifact`, `bind-continuation` |
 | Reviews and events | `review`, `advisory`, `review-task`, `review-item`, `review-shared-task`, `review-head`, `event` |
 | The agent | `agent`, `model`, `agent-require-model`, `agent-config-repo`, `agent-config-ref`, `agent-config-path`, `agent-skills`, `agent-user`, `github-reads`, `runner-gate`, `security-openpgp-cert`, `packages`, `npm`, `setup`, `egress-write-policy`, `session`, `idle-minutes` |
 | Runners and the binary | `runner`, `agent-runner`, `build-binary` |
@@ -88,6 +88,11 @@ every input's type, default and description, and every secret and output;
 `agent-user` accepts only `runner`; removed values are refused
 ([removed keys](interface.md#removed-keys-and-runner-mode-refusals)).
 `runner-gate` is off by default ([launch gate](secure-host.md#the-runner-only-launch-gate)).
+
+The shipped dispatch workflow's `scripted-packages` input is for its
+[scripted CI trial](dispatch.md#giving-runs-a-toolchain), not ordinary runs.
+The review and dispatch `workflow_call` input `hosted-config` selects an
+[optional hosted TOML path](dispatch.md#giving-runs-a-toolchain).
 
 The workflow's `with.model` input and standalone `[agent] model` key are
 deprecated, not removed. They still take precedence when set. Migrate to

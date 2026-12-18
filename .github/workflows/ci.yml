@@ -1397,6 +1397,8 @@ jobs:
       task: Exercise the shipped scripted dispatch caller; no model is needed.
       build-binary: true
       scripted: true
+      # Only review runs Cargo. The list replaces the hosted setup packages.
+      scripted-packages: ${{ matrix.profile == 'review' && 'nftables podman uidmap cargo rustfmt rust-clippy' || '' }}
       repo: ${{ github.repository }}
       item: ${{ matrix.profile == 'review' && needs.e2e-scratch.outputs.pr || '64' }}
       kind: ${{ matrix.profile }}
@@ -1639,8 +1641,6 @@ jobs:
           EVENT: ${{ github.event_name }}
           HEAD_SHA: ${{ needs.e2e-scratch.outputs.head }}
           REVIEW_HEAD: ${{ needs.e2e-dispatch.outputs.review-head }}
-          # The configuration the scripted dispatch ran with.
-          CONFIG: .github/agentic-job/hosted.toml
         shell: bash
         run: |
           [ "$RESULT" = success ] || { echo "::error::all shipped dispatch profiles must succeed"; exit 1; }
@@ -1658,17 +1658,10 @@ jobs:
           verdict=$(comments "$PR" | jq -er 'map(select(startswith("VERDICT: APPROVE\nREASON: Scripted dispatch")))
             | if length == 1 then .[0] else error("\(length) scripted verdicts, not one") end')
           grep -qF "Reviewed SHA: $REVIEW_HEAD" <<< "$verdict"
-          # Where the configuration gives this repository cargo (a fork is
-          # not listed), the scripted review ran `cargo metadata --locked`
-          # before writing this. The binary chooses the packages as the
-          # dispatch did, so another deployment's copy checks its own.
+          # The scripted review runs `cargo metadata --locked` with the
+          # toolchain CI requested before reporting a cargo version.
+          grep -qE '^Toolchain: cargo [0-9]' <<< "$verdict" || { echo "::error::the review sandbox must have a working cargo"; exit 1; }
           install -m 0755 "$RUNNER_TEMP/dist/agentic-job-x86_64-unknown-linux-musl" "$RUNNER_TEMP/agentic-job"
-          composed=$("$RUNNER_TEMP/agentic-job" config --host --from "$CONFIG" --repo "$GH_REPO")
-          packages=$(awk '/^\[/ { setup = $0 == "[setup]" } setup && /^packages = \[.*\]$/' <<< "$composed")
-          [ -n "$packages" ] || { echo "::error::no one-line setup.packages in the composed configuration"; exit 1; }
-          if grep -qF '"cargo"' <<< "$packages"; then
-            grep -qE '^Toolchain: cargo [0-9]' <<< "$verdict" || { echo "::error::the review sandbox must have a working cargo"; exit 1; }
-          fi
       # Exercise event -> review admission with the real scratch PR as data,
       # not by pretending merge_group has a pull_request. No workflow input
       # override, write token, or change to the production event allowlist.

@@ -64,6 +64,10 @@ on:
       pool:
         type: string
         default: ''
+      hosted-config:
+        description: Optional caller TOML when no pool config or AGENT_CONFIG is set
+        type: string
+        default: .agentic-job-source/.github/agentic-job/hosted.toml
     # Forward only this declared credential, never inherit.
     secrets:
       SAFE_OUTPUTS_PAT:
@@ -182,11 +186,11 @@ jobs:
       # narrows them to owner, members, collaborators and listed bots); `/review` from
       # someone who can write.
       allow: ${{ github.event_name == 'issue_comment' && 'workflow/review-command.toml' || 'workflow/review.toml' }}
-      # The runner's configuration, as dispatch.yml picks it: the caller's
-      # file named by AGENT_CONFIG, else this repository's hosted.toml at
-      # the pinned commit, from the policy job's checkout of this source.
-      # A dispatched pool's `config` goes first.
+      # A dispatched pool's config or AGENT_CONFIG must exist if selected.
+      # Standalone reviews opt into Rust in the trusted caller checkout;
+      # reusable calls default to the pinned generic config instead.
       config: ${{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.config || vars.AGENT_CONFIG || '.agentic-job-source/.github/agentic-job/hosted.toml' }}
+      config-if-present: ${{ !(github.event_name == 'workflow_dispatch' && needs.pool.outputs.config || vars.AGENT_CONFIG) && (inputs.hosted-config || '.github/agentic-job/hosted-rust.toml') || '' }}
       # No fallback: without the variables the run fails in policy, where
       # a scripted agent would post a verdict nobody made. A dispatch takes
       # its pool's agent and model, never the fallback AGENT or AGENT_MODEL.

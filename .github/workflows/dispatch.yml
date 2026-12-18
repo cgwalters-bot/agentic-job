@@ -30,6 +30,14 @@ on:
         description: Trusted CI forces the model-free hosted trial regardless of deployment variables
         type: boolean
         default: false
+      scripted-packages:
+        description: Space-separated packages replacing the hosted list for a scripted run only
+        type: string
+        default: ""
+      hosted-config:
+        description: Optional caller TOML when no named runner config or AGENT_CONFIG is set; ignored for scripted runs
+        type: string
+        default: .agentic-job-source/.github/agentic-job/hosted.toml
       task:
         type: string
         required: true
@@ -288,6 +296,8 @@ jobs:
       # hosted ubuntu-26.04 at the pinned commit: policy.yml checks this
       # source out at .agentic-job-source, so no caller keeps a copy of it.
       config: ${{ !inputs.scripted && (needs.target.outputs.config || vars.AGENT_CONFIG) || '.agentic-job-source/.github/agentic-job/hosted.toml' }}
+      config-if-present: ${{ !inputs.scripted && !(needs.target.outputs.config || vars.AGENT_CONFIG) && (inputs.hosted-config || '.github/agentic-job/hosted-rust.toml') || '' }}
+      packages: ${{ inputs.scripted && inputs.scripted-packages || '' }}
       # The configuration's [session] table says who may attach; the
       # session's writes still wait for check and apply after it ends.
       session: ${{ inputs.session }}

@@ -496,7 +496,7 @@ jobs:
       max-outputs: "1"
       comment-target: ${{ inputs.item }}
       allow: .github/agentic-job/allow.toml
-      # The hardening for hosted ubuntu-26.04, from agentic-job at COMMIT.
+      # Hosted ubuntu-26.04 settings at COMMIT, with no repository toolchain.
       config: .agentic-job-source/.github/agentic-job/hosted.toml
       agent: fake
       fake-profile: comment
@@ -1158,8 +1158,8 @@ jobs:
       apply-partial: true
 ```
 
-`runner.toml` is a file of the calling repository, not one this
-repository ships: the [generic hosted config](examples/hosted.toml) is
+`runner.toml` here is a file of the calling repository, selected by `config`.
+The [generic hosted config](examples/hosted.toml) is
 for GitHub's hosted `ubuntu-26.04`, and another runner image listens on
 other sockets, each of which `agentic-job sandbox check` names.
 Name the workflow by a commit you have read, not by a branch. The binary
@@ -1308,8 +1308,10 @@ commit.
 image and not on the run: the services `sandbox setup` stops, the local
 sockets `sandbox check` accepts, the egress rules, who the hand-back's
 commit is by.
-Use the [generic hosted config](examples/hosted.toml) for GitHub's
-`ubuntu-26.04`, not [this deployment's settings](../.github/agentic-job/hosted.toml).
+For GitHub's `ubuntu-26.04`, start from the
+[quickstart config](examples/hosted.toml). Dispatch and review fall back to
+the [pinned hosted config](../.github/agentic-job/hosted.toml), which also
+leaves repository toolchains to the caller.
 For another image, start from an
 empty `[host]` and read what `sandbox check` fails on: it names each
 listener that is left. The inputs for the agent, the proxy, the limits

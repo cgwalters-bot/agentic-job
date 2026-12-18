@@ -6576,8 +6576,6 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
             r"ref: \$\{\{ github.sha \}\}",
             "persist-credentials: false",
             r"\n {8}with:\n {10}name: agentic-job\n",
-            r#""\$RUNNER_TEMP/agentic-job" config --host --from "\$CONFIG" --repo "\$GH_REPO"\)"#,
-            r"\n {10}CONFIG: \.github/agentic-job/hosted\.toml\n",
             r"GH_TOKEN: \$\{\{ github.token \}\}",
             r"needs: \[changes, static, e2e-scratch, e2e-dispatch, e2e-compose, e2e-full\]",
             r"if: \$\{\{ always\(\) && needs.changes.outputs.e2e == 'true' \}\}",
@@ -10711,6 +10709,162 @@ fn the_shipped_dispatch_setups_hand_back_through_a_fake_agent_session() {
             assert!(body.contains(&git(&work, &["rev-parse", "HEAD"])), "{body}");
             assert!(toolchain.is_match(body), "{body}");
             assert_eq!(git(&work, &["status", "--porcelain"]), "");
+        }
+    }
+}
+
+#[test]
+fn hosted_toolchains_follow_the_callers() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("bin")).unwrap();
+    std::os::unix::fs::symlink(BIN, dir.path().join("bin/agentic-job")).unwrap();
+    let runner = ".github/agentic-job/runner.toml";
+    let hosted = ".github/agentic-job/hosted.toml";
+    let hosted_rust = ".github/agentic-job/hosted-rust.toml";
+    let pinned_hosted = dir.path().join(".agentic-job-source").join(hosted);
+    std::fs::create_dir_all(pinned_hosted.parent().unwrap()).unwrap();
+    std::fs::copy(root().join(hosted), pinned_hosted).unwrap();
+    let local_hosted = dir.path().join(hosted_rust);
+    std::fs::create_dir_all(local_hosted.parent().unwrap()).unwrap();
+    // A caller may explicitly use this conventional path for an interactive
+    // job. If policy discovers it implicitly, --no-session refuses the review.
+    std::fs::write(dir.path().join(runner), "[session]\nlisten = true\n").unwrap();
+    std::fs::write(dir.path().join("pool.toml"), "[setup]\npackages = ['jq']\n").unwrap();
+
+    let dispatch = definition("dispatch.yml");
+    let review = definition("review.yml");
+    let wrapper = definition("agentic-job.yml");
+    let policy = definition("policy.yml");
+    let step = &named_step(&policy, "Write the configuration")["env"];
+    let own_repo = "cgwalters-forge/agentic-job";
+    let base = "nftables podman uidmap";
+    let rust = "nftables podman uidmap cargo rustfmt rust-clippy";
+    for (event, target, selected, var, scripted, reusable, expected) in [
+        // Exercise the absent profile before populating the caller checkout.
+        ("pull_request_target", own_repo, "", "", false, false, base),
+        ("dispatch", own_repo, "", "", false, false, base),
+        ("pull_request_target", own_repo, "", "", false, false, rust),
+        ("issue_comment", own_repo, "", "", false, true, base),
+        (
+            "workflow_dispatch",
+            own_repo,
+            "pool.toml",
+            "missing.toml",
+            false,
+            false,
+            "jq",
+        ),
+        ("dispatch", own_repo, "", "", false, false, rust),
+        ("dispatch", own_repo, "", "", false, true, base),
+        (
+            "dispatch",
+            "example-org/example",
+            "",
+            hosted_rust,
+            false,
+            false,
+            base,
+        ),
+        (
+            "dispatch",
+            own_repo,
+            "pool.toml",
+            hosted_rust,
+            false,
+            false,
+            "jq",
+        ),
+        (
+            "dispatch",
+            own_repo,
+            "pool.toml",
+            hosted_rust,
+            true,
+            true,
+            rust,
+        ),
+    ] {
+        if expected == rust && !scripted && !local_hosted.exists() {
+            std::fs::copy(root().join(hosted_rust), &local_hosted).unwrap();
+        }
+        let is_dispatch = event == "dispatch";
+        let (definition, job) = if is_dispatch {
+            (&dispatch, "run")
+        } else {
+            (&review, "policy")
+        };
+        let with = &definition["jobs"][job]["with"];
+        let hosted_config = if reusable {
+            definition["on"]["workflow_call"]["inputs"]["hosted-config"]["default"]
+                .as_str()
+                .unwrap()
+        } else {
+            ""
+        };
+        let caller = [
+            ("github.event_name", Expr::text(event)),
+            ("github.repository", Expr::text(own_repo)),
+            ("inputs.repo", Expr::text(target)),
+            ("needs.pool.outputs.config", Expr::text(selected)),
+            ("needs.target.outputs.config", Expr::text(selected)),
+            ("vars.AGENT_CONFIG", Expr::text(var)),
+            ("inputs.hosted-config", Expr::text(hosted_config)),
+            ("inputs.scripted", Expr::Bool(scripted)),
+            ("inputs.scripted-packages", Expr::text(rust)),
+        ];
+        let keys = [
+            ("config", "inputs.config"),
+            ("config-if-present", "inputs.config-if-present"),
+            ("packages", "inputs.packages"),
+        ];
+        let inputs = keys.map(|(key, input)| {
+            let value = &with[key];
+            (
+                input,
+                value
+                    .as_str()
+                    .map_or(Expr::Null, |_| evaluate(expression(value), &caller)),
+            )
+        });
+        let policy_inputs = if is_dispatch {
+            keys.map(|(key, input)| {
+                let value = &wrapper["jobs"]["policy"]["with"][key];
+                (input, evaluate(expression(value), &inputs))
+            })
+        } else {
+            inputs
+        };
+        let [config, optional_config, packages] = ["CONFIG", "CONFIG_IF_PRESENT", "PACKAGES"]
+            .map(|key| evaluate(expression(&step[key]), &policy_inputs).render());
+        let result = run_step(
+            "policy.yml",
+            "Write the configuration",
+            dir.path(),
+            &[
+                ("JOB_DIR", path(dir.path())),
+                ("CONFIG", &config),
+                ("CONFIG_IF_PRESENT", &optional_config),
+                ("PACKAGES", &packages),
+                ("AGENT", "fake"),
+                ("TIMEOUT", "15"),
+                ("BUDGET_USD", "1"),
+                ("REPO", target),
+                ("REVIEW", if is_dispatch { "false" } else { "true" }),
+            ],
+        );
+        assert!(result.status.success(), "{caller:?}: {result:?}");
+        let text = std::fs::read_to_string(dir.path().join("config-github-hosted.toml")).unwrap();
+        let config = agentic_job::config::Config::parse(&text).unwrap();
+        assert_eq!(config.setup.packages.join(" "), expected, "{caller:?}");
+        if expected != "jq" {
+            let expected: toml::Table = std::fs::read_to_string(root().join(hosted))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let actual: toml::Table = text.parse().unwrap();
+            for key in ["host", "inference", "commit"] {
+                assert_eq!(actual.get(key), expected.get(key), "{key}: {caller:?}");
+            }
         }
     }
 }

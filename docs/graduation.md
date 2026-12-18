@@ -38,7 +38,7 @@ git grep -n -E 'secrets\.|vars\.' -- .github
 | Package metadata (`repository` in `Cargo.toml` files) and the documentation link in `README.md` | Point at the new repository and site. |
 | Literal `uses: OLD_OWNER/agentic-job/...` in workflows, examples and usage docs (including [Quickstart](quickstart.md)) | Point at the new path with the same reviewed full-commit pins. Keep the deliberate `@main` in CI's public-action proof and review its exact workflow-ingress exception with the path change. |
 | Exact self-repository entries in `.github/agentic-job/**/*.toml` bounds and `workflow/{analysis,label-review,review-command,review}.toml` | Name the new repository exactly; do not widen to `NEW_OWNER/*`. |
-| Self-repository key in `.github/agentic-job/hosted.toml`'s toolchain mapping | Rename the key; keep the tool list. |
+| Toolchain selection in `.github/agentic-job/hosted-rust.toml` | Rename the caller-owned `[setup.repo-packages]` key. Keep toolchains out of the reusable hosted fallback. |
 | Trust identities in `.github/agentic-job/workflows.toml` `[identities]` | Move the self paths; leave external hardening actions where they are. A renamed action is not trusted because its owner matches. |
 | Self-repository targets in end-to-end proofs and assertions about live configuration (including `crates/agentic-job/tests/workflows.rs`) | Update with the live paths and bounds they check. Keep fixed destinations and gates; rerun the proofs, including the public-action proof on a push to `main`. |
 | Image and binary pins of past releases | Keep: old images stay in the old namespace and registries do not redirect. |

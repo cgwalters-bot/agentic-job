@@ -300,7 +300,7 @@ the live pull request again before using the result.
 | `INFERENCE_URL`, `INFERENCE_AUDIENCE` | the proxy, and its identity token audience |
 | `INFERENCE_REGISTER`, `INFERENCE_PROVIDER` | optional; `api-key` is refused |
 | `AGENT_RUNNER` | optional runner label as JSON; default `ubuntu-26.04` |
-| `AGENT_CONFIG` | optional; default [`hosted.toml`](../.github/agentic-job/hosted.toml) at the called commit |
+| `AGENT_CONFIG` | optional caller TOML path; without it or a pool `config`, use the [caller's hosted choice or the pinned fallback](dispatch.md#giving-runs-a-toolchain) |
 | `AGENT_CONFIG_REPO`, `AGENT_CONFIG_PATH` | [native agent configuration](workflow.md#agent-configuration-repositories-and-model-names) |
 | `REVIEW_BOT_IDS` | optional, [bots reviewed automatically](#when-a-review-runs) |
 | `REVIEW_POOLS` | for [dispatched reviews](#dispatched-reviews) |

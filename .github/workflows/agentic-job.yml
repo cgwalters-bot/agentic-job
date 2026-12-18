@@ -133,6 +133,10 @@ on:
           is in this workflow's own source at the called commit, as for this repository's hosted.toml
         type: string
         default: ""
+      config-if-present:
+        description: Explicit caller TOML path to use instead of config if it exists in the trusted checkout
+        type: string
+        default: ""
       agent:
         description: "The agent: `claude`, `opencode`, `vibe`, or `fake`, a scripted one that needs no inference"
         type: string
@@ -528,6 +532,7 @@ jobs:
       max-outputs: ${{ inputs.max-outputs }}
       allow: ${{ inputs.allow }}
       config: ${{ inputs.config }}
+      config-if-present: ${{ inputs.config-if-present }}
       agent: ${{ inputs.agent }}
       fake-profile: ${{ inputs.fake-profile }}
       model: ${{ inputs.model }}

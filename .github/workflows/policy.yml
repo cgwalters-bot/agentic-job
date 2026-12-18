@@ -137,6 +137,10 @@ on:
           is in this workflow's own source at the called commit, as for this repository's hosted.toml
         type: string
         default: ""
+      config-if-present:
+        description: Explicit caller TOML path to use instead of config if it exists in the trusted checkout
+        type: string
+        default: ""
       agent:
         description: "The agent: `claude`, `opencode`, `vibe`, or `fake`, a scripted one that needs no inference"
         type: string
@@ -1049,6 +1053,7 @@ jobs:
         if: ${{ inputs.proposals-artifact == '' && steps.event.outputs.admitted != 'false' }}
         env:
           CONFIG: ${{ inputs.config }}
+          CONFIG_IF_PRESENT: ${{ inputs.config-if-present }}
           AGENT: ${{ inputs.agent }}
           MODEL: ${{ inputs.model }}
           EXACT_REVIEW: ${{ inputs.review && inputs.review-head != '' && 'true' || '' }}
@@ -1094,6 +1099,9 @@ jobs:
         run: |
           review=()
           if [ "$REVIEW" = true ]; then review=(--no-session); fi
+          if [[ -e "$CONFIG_IF_PRESENT" || -L "$CONFIG_IF_PRESENT" ]]; then
+            CONFIG=$CONFIG_IF_PRESENT
+          fi
           # `auto` is half the agent job's limit, or the former 60 minutes for a
           # job the caller did not name, over the file's; empty keeps the file's.
           # A plain `--integer`, so that an older policy binary still takes it.

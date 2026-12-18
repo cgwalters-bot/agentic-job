@@ -52,21 +52,6 @@ allow-base-address-lines = true
 # is what an agent builds containers with.
 packages = ["nftables", "podman", "uidmap"]
 
-# The toolchain of each target repository, added to the packages above
-# for a run on it (`default` for any other). It is the caller's choice:
-# nothing is read from the target's own, untrusted, contents
-# (docs/dispatch.md#giving-runs-a-toolchain).
-[setup.repo-packages]
-# Ubuntu 26.04's Rust 1.93 (this repository needs 1.88), gcc, and
-# rustfmt with cargo-fmt for `[commit] format` below, and clippy for checks.
-# No egress rule is added: the proxy lets any GET through, and a
-# `cargo build --locked` only reads, from
-#   index.crates.io   the sparse index
-#   static.crates.io  the crates, checked against Cargo.lock
-#   github.com        git dependencies (git fetch is already allowed)
-# Their build scripts and proc macros run as the sandbox user.
-"cgwalters-forge/agentic-job" = ["cargo", "rustfmt", "rust-clippy"]
-
 [commit]
 # Permit cleanup of already-public fixtures, not new keys or cross-file copies.
 allow-base-secret-lines = true
@@ -77,5 +62,5 @@ author = "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github
 trailers = ["Generated-by: AI"]
 # Format the agent's Rust before the patch is taken, so that a hand-back
 # does not fail `cargo fmt --check` (docs/safe-outputs.md#what-the-agent-does).
-# A target without rustfmt in its packages above gets a warning.
+# The caller must supply rustfmt to use this on a Rust target.
 format = true

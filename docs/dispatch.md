@@ -156,12 +156,30 @@ that the operator can reach.
 
 ## Giving runs a toolchain
 
-In the runner TOML (`AGENT_CONFIG` or the named runner's `config`), set
-`[setup]` `packages` for all targets. `[setup.repo-packages]` adds packages
-by `OWNER/REPO`, with an optional `default` fallback. Only trusted caller
-configuration can choose what is installed as root. To replace removed
-`[setup.tools]`, use distribution packages or adapt the caller to pass the
-reusable workflow's unprivileged `setup` input.
+Dispatch and review prefer the dispatch target or review pool's `config`, then
+the caller's `AGENT_CONFIG`. A reusable call can supply a checked-in
+`hosted-config` path for runs without either override. If that file is absent,
+the [pinned hosted fallback](../.github/agentic-job/hosted.toml) supplies runner
+settings, not toolchains. Neither workflow discovers runner files.
+
+Set `[setup]` `packages` for all targets in the caller's runner TOML, or use
+`[setup.repo-packages]` to add packages by `OWNER/REPO`, with an optional `default` for
+unlisted targets. Only trusted caller configuration can choose what is
+installed as root; the target checkout does not choose its packages. If a
+caller explicitly pinned the hosted file and relied on its Rust packages,
+select a caller file with the toolchain instead. The selected file replaces
+the fallback, so keep the hosted runner settings if using the same image.
+
+This repository's standalone review and dispatch workflows name
+`.github/agentic-job/hosted-rust.toml` directly. That file adds Cargo, rustfmt
+and Clippy for this target; no repository variable is needed.
+
+Scripted dispatch ignores deployment variables. This repository's [CI](../.github/workflows/ci.yml)
+sets `scripted-packages` only for the review trial, which runs
+`cargo metadata --locked` in the sandbox. This input replaces the hosted
+package list when nonempty, so CI lists both runner and Rust packages.
+To replace removed `[setup.tools]`, use distribution packages or adapt the
+caller to pass the reusable workflow's unprivileged `setup` input.
 
 ### Capability preflight
 
