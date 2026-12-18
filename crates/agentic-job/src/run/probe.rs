@@ -983,17 +983,21 @@ mod tests {
             verdicts(proxy_at, &addresses),
             [true, true, false, true, false]
         );
+        // Port 1 is outside the ephemeral range. Another test binding port 0
+        // could take a listener's port as soon as we dropped it.
         let closed = SocketAddr::from(([127, 0, 0, 1], 1));
         assert!(require_unreachable(&sandbox, &at(&addresses), proxy_at, &closed, None).is_err());
-        drop(proxy);
         assert_eq!(
-            verdicts(proxy_at, &addresses),
+            verdicts(closed, &addresses),
             [false, true, false, true, false]
         );
         // An address that does not answer is still judged.
-        drop(broker);
-        assert_eq!(verdicts(proxy_at, &addresses), [false, true, false, false]);
-        assert_eq!(verdicts(proxy_at, &[]), [false, false, false]);
+        let closed_addresses = [closed];
+        assert_eq!(
+            verdicts(closed, &closed_addresses),
+            [false, true, false, false]
+        );
+        assert_eq!(verdicts(closed, &[]), [false, false, false]);
     }
 
     /// Where the sandbox user connects around the egress proxy: loopback
