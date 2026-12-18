@@ -1318,7 +1318,7 @@ It also adds the file's `[setup.repo-packages]` list for the target
 repository ([a target's toolchain](dispatch.md#giving-runs-a-toolchain)).
 There is no separate workflow input for proxy write rules. Set `[egress]`
 `policy` in the runner configuration to [use a custom policy file](secure-host.md#the-egress-write-policy-for-an-agent-job).
-On a GitHub-hosted `agent-runner` the egress proxy is off by default;
+On a standard GitHub-hosted `agent-runner` the egress proxy is off by default;
 set `egress.proxy = true` in this file, or the `egress-write-policy` or
 `runner-gate` input, to keep it. Every other runner is unchanged
 ([the egress write policy](secure-host.md#the-egress-write-policy-for-an-agent-job)).

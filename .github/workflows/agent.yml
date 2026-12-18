@@ -176,14 +176,23 @@ jobs:
           policy-artifact-id: ${{ fromJSON(inputs.policy).policy-artifact-id }}
       # Only stock GitHub-hosted runs get the hosted default. Share the join
       # decision with the network step so a joined runner keeps the ordinary
-      # configuration, including any explicit proxy setting.
+      # configuration, including any explicit proxy setting. A larger runner
+      # or a runner group can sit on a private network before any step, so
+      # only `runs-on` set to exactly one of these standard labels counts;
+      # anything else (a list, a group, another label) is ordinary. The
+      # match on the JSON text is exact on purpose, so that it fails closed.
       - id: config
         name: Select the agent configuration
         env:
           JOIN_NETWORK: ${{ inputs.network && hashFiles('.github/agentic-job/network/action.yml') != '' }}
           HOSTED_DEFAULT: ${{ runner.environment == 'github-hosted' && !inputs.runner-gate }}
+          RUNS_ON: ${{ inputs.runner }}
         run: |
           echo "join-network=$JOIN_NETWORK" >> "$GITHUB_OUTPUT"
+          case "$RUNS_ON" in
+            '"ubuntu-latest"' | '"ubuntu-26.04"' | '"ubuntu-26.04-arm"' | '"ubuntu-24.04"' | '"ubuntu-24.04-arm"' | '"ubuntu-22.04"') ;;
+            *) HOSTED_DEFAULT=false ;;
+          esac
           if [[ "$HOSTED_DEFAULT" == true && "$JOIN_NETWORK" == false ]]; then
             mv .agentic-job/config-github-hosted.toml .agentic-job/config.toml
             echo 'Agent configuration mode: GitHub-hosted default'

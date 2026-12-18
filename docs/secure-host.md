@@ -224,8 +224,14 @@ run with the egress proxy on requires it: `agentic-job config` turns it on
 when unset and refuses an explicit `false`. The workflow's
 `egress-write-policy` input requests it too.
 
-On a GitHub-hosted runner, a reusable workflow's agent job that does not
-join a caller network leaves the egress proxy off by default: its file
+On a standard GitHub-hosted runner, a reusable workflow's agent job that
+does not join a caller network leaves the egress proxy off by default.
+Only an `agent-runner` (agent.yml's `runner`) of exactly one standard
+label, such as `"ubuntu-26.04"`, counts; the labels are listed in
+agent.yml's "Select the agent configuration" step. Any other value keeps
+the ordinary configuration: a larger runner, since its runner group can
+put it on a private network before any step runs, another label, a list
+of labels or a runner group. Where the default applies, the agent job's file
 sets `egress.proxy = false` unless
 the configuration sets `egress.proxy`, `egress.write-policy` or
 `egress.policy`, the `egress-write-policy` input is on, or the
