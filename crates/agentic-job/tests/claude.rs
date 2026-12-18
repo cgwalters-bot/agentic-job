@@ -8,6 +8,8 @@
 //! Code without Read, Edit and Write. It does not; this keeps it so, and
 //! keeps the session's working directory the one the run gives, where
 //! Claude Code edits without asking.
+//! It also checks that Bash gives the model its foreground command's
+//! real result before the turn can end (#5719).
 #![allow(clippy::unwrap_used)]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -16,8 +18,9 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentic_job::config::Config;
 use agentic_job::run::{agent, inference::Endpoint};
@@ -33,6 +36,16 @@ const MAX_BODY: usize = 8 << 20;
 /// Claude Code's own file tools, which it must offer the model.
 const FILE_TOOLS: &[&str] = &["Read", "Edit", "Write"];
 const MODEL: &str = "claude-haiku-4-5-20251001";
+const WAIT: Duration = Duration::from_secs(25);
+const GATE_OBSERVATION: Duration = Duration::from_millis(750);
+const BASH_TASK: &str = "Run the scripted Bash check for transcript marker bash-gate-fixture.";
+const STARTED: &str = "check-started";
+const RELEASE: &str = "release-check";
+const FINISHED: &str = "check-finished";
+const EXIT_CODE: i32 = 47;
+const BACKGROUND: &str = "toolu_background";
+const FOREGROUND: &str = "toolu_foreground";
+const TIMED: &str = "toolu_timeout";
 
 fn checked(command: &mut Command) -> Output {
     let output = command.output().unwrap();
@@ -45,7 +58,7 @@ fn checked(command: &mut Command) -> Output {
     output
 }
 
-fn run_claude(root: &Path, package: &Path, home: &Path, url: &str) {
+fn run_claude(root: &Path, package: &Path, home: &Path, url: &str, task: &str, listen: bool) {
     let repo = root.join("repo");
     std::fs::create_dir_all(repo.join("native/.claude")).unwrap();
     std::fs::write(repo.join("native/CLAUDE.md"), "Keep the result short.\n").unwrap();
@@ -81,16 +94,23 @@ fn run_claude(root: &Path, package: &Path, home: &Path, url: &str) {
     let path = format!("{}:/usr/bin:/host-bin:/bin", bin.display());
     let token = root.join("token");
     let token = token.to_str().unwrap();
-    let config = format!(
+    let mut config = format!(
         "[agent]\nname = 'claude'\nconfig-repo = {repo_url:?}\nconfig-path = 'native'\nrequire-model = true\n\
          [host]\nenv = {{ PATH = {path:?} }}\n[limits]\ntimeout-minutes = 2\nuncapped = true\n\
          [egress]\nproxy = false\n[inference]\nurl = {url:?}\nanthropic-url = {url:?}\nregister = 'token-file'\ntoken-file = {token:?}\n"
     );
+    let socket = listen.then(|| TcpListener::bind("127.0.0.1:0").unwrap());
+    if let Some(socket) = &socket {
+        config += &format!(
+            "[session]\nlisten = true\nbind = {:?}\nidle-minutes = 1\n",
+            socket.local_addr().unwrap().to_string()
+        );
+    }
     let endpoint = Endpoint::from_config(&Config::parse(&config).unwrap().inference)
         .unwrap()
         .unwrap();
     let (managed, settings) =
-        agent::managed_settings(agent::Kind::Claude, Some(&endpoint), true).unwrap();
+        agent::managed_settings(agent::Kind::Claude, Some(&endpoint), !listen).unwrap();
     for (name, contents) in [
         ("config.toml", config),
         ("meta.json", json!({"run_id": "1"}).to_string()),
@@ -100,7 +120,7 @@ fn run_claude(root: &Path, package: &Path, home: &Path, url: &str) {
             "base": "main", "kind": "analysis", "safe_outputs": {}, "max_outputs": 1})
             .to_string(),
         ),
-        ("task.txt", "Write the requested file and stop.\n".into()),
+        ("task.txt", task.into()),
         ("token", STUB_KEY.into()),
         ("managed-settings.json", settings),
     ] {
@@ -129,6 +149,12 @@ fn run_claude(root: &Path, package: &Path, home: &Path, url: &str) {
             "--tmpfs",
             "/tmp",
         ]);
+    if listen {
+        sandbox.env(
+            session::bridge::ATTACH_TOKEN_VAR,
+            "test-attach-secret-for-localhost-only",
+        );
+    }
     let modules = package.ancestors().nth(2).unwrap().to_str().unwrap();
     for (from, to) in [
         ("/usr/lib", "/usr/lib"),
@@ -145,6 +171,7 @@ fn run_claude(root: &Path, package: &Path, home: &Path, url: &str) {
     ] {
         sandbox.args(["--ro-bind", from, to]);
     }
+    drop(socket);
     let output = sandbox
         .args([
             "--symlink",
@@ -219,13 +246,12 @@ fn transcript(root: &Path, name: &str) -> std::io::Result<String> {
     Ok(text)
 }
 
-#[test]
-fn pinned_claude_acp_offers_file_tools() {
+fn pinned_package() -> Option<PathBuf> {
     let Ok(package) = std::env::var("AGENTIC_JOB_TEST_CLAUDE_ACP") else {
         eprintln!(
             "skipped: set AGENTIC_JOB_TEST_CLAUDE_ACP to the pinned {PACKAGE} package's directory"
         );
-        return;
+        return None;
     };
     let package = PathBuf::from(package);
     // The version runs install, from the reusable workflow at test time.
@@ -240,49 +266,45 @@ fn pinned_claude_acp_offers_file_tools() {
         serde_json::from_str(&std::fs::read_to_string(package.join("package.json")).unwrap())
             .unwrap();
     assert_eq!(manifest["version"], pinned, "{}", package.display());
+    Some(package)
+}
+
+#[test]
+fn pinned_claude_acp_offers_file_tools() {
+    let Some(package) = pinned_package() else {
+        return;
+    };
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let home = root.join("home");
     let work = home.join("work/repo");
     let target = work.join("result.txt");
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let stub = Stub {
-        target: target.clone(),
-        first: Mutex::new(None),
-        written: AtomicBool::new(false),
-    };
-    let stub = Arc::new(stub);
-    let stop = Arc::new(AtomicBool::new(false));
-    let server = {
-        let (stub, stop) = (stub.clone(), stop.clone());
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let stub = stub.clone();
-                        std::thread::spawn(move || stub.serve(stream));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(e) => panic!("{e}"),
-                }
+    let first = Arc::new(Mutex::new(None));
+    let server = Provider::start({
+        let (first, target) = (first.clone(), target.clone());
+        move |body| {
+            let mut first = first.lock().unwrap();
+            if tool(&body, "Write").is_some() && first.is_none() {
+                *first = Some(body);
+                Some(ToolUse {
+                    name: "Write",
+                    id: "toolu_write",
+                    input: json!({"file_path": target, "content": "adapter control\n"}),
+                })
+            } else {
+                None
             }
-        })
-    };
-
-    run_claude(root, &package, &home, &url);
-    stop.store(true, Ordering::SeqCst);
-    server.join().unwrap();
-
-    let first = stub
-        .first
-        .lock()
-        .unwrap()
-        .take()
-        .expect("request with tools");
+        }
+    });
+    run_claude(
+        root,
+        &package,
+        &home,
+        &server.url,
+        "Write the requested file and stop.",
+        false,
+    );
+    let first = first.lock().unwrap().take().expect("request with tools");
     assert_eq!(first["model"], MODEL);
     let settings: Value =
         serde_json::from_slice(&std::fs::read(home.join(".claude/settings.json")).unwrap())
@@ -325,116 +347,387 @@ fn pinned_claude_acp_offers_file_tools() {
     );
 }
 
-/// A stub of the Messages API: the first request that offers tools is
-/// kept and answered with a Write of the target; every other one ends
-/// its turn.
-struct Stub {
-    target: PathBuf,
-    first: Mutex<Option<Value>>,
-    written: AtomicBool,
+#[test]
+fn pinned_claude_acp_waits_for_foreground_bash() {
+    bash_transcript(false);
 }
 
-impl Stub {
-    fn serve(&self, mut stream: TcpStream) {
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
-        let mut reader = BufReader::new(&stream);
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            return;
-        }
-        let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
-        let mut length = 0;
-        loop {
-            line.clear();
-            reader.read_line(&mut line).unwrap();
-            if line == "\r\n" || line.is_empty() {
-                break;
-            }
-            let (name, value) = line.split_once(':').unwrap();
-            if name.eq_ignore_ascii_case("content-length") {
-                length = value.trim().parse().unwrap();
-            }
-        }
-        assert!(length <= MAX_BODY);
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).unwrap();
-        let (kind, response) = if path.starts_with("/v1/messages/count_tokens") {
-            ("application/json", json!({"input_tokens": 1}).to_string())
-        } else if path.starts_with("/v1/messages") {
-            let body: Value = serde_json::from_slice(&body).unwrap();
-            ("text/event-stream", self.reply(body))
-        } else {
-            let response =
-                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(response.as_bytes());
-            return;
-        };
-        let _ = write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-            response.len()
-        );
-    }
+#[test]
+fn pinned_claude_acp_keeps_background_bash_when_listening() {
+    bash_transcript(true);
+}
 
-    /// The streamed reply to a Messages request BODY.
-    fn reply(&self, body: Value) -> String {
-        let offers_write = body["tools"]
-            .as_array()
-            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "Write"));
-        let block = if offers_write && !self.written.swap(true, Ordering::SeqCst) {
-            *self.first.lock().unwrap() = Some(body);
-            let input = json!({"file_path": self.target, "content": "adapter control\n"});
-            Some(input.to_string())
+type ModelRequest = (Value, SyncSender<Option<ToolUse>>, SystemTime);
+
+fn next_request(requests: &Receiver<ModelRequest>) -> ModelRequest {
+    requests.recv_timeout(WAIT).expect("next model request")
+}
+
+fn result<'a>(body: &'a Value, id: &str) -> &'a Value {
+    conversation_blocks(body)
+        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == id)
+        .unwrap_or_else(|| panic!("model did not receive a result for {id}"))
+}
+
+fn bash(answer: SyncSender<Option<ToolUse>>, id: &'static str, input: Value) {
+    answer
+        .send(Some(ToolUse {
+            name: "Bash",
+            id,
+            input,
+        }))
+        .unwrap();
+}
+
+/// A failsafe keeps the fixture bounded even if the test never opens the gate.
+fn gated_check(prefix: &str) -> String {
+    format!(
+        ": > {prefix}{STARTED}; for i in $(seq 300); do \
+         if test -f {prefix}{RELEASE}; then : > {prefix}{FINISHED}; exit {EXIT_CODE}; fi; \
+         sleep 0.1; done; exit 99"
+    )
+}
+
+fn wait_for(path: &Path) {
+    let until = Instant::now() + WAIT;
+    while !path.exists() {
+        assert!(Instant::now() < until, "{} never appeared", path.display());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn conversation_blocks(body: &Value) -> impl Iterator<Item = &Value> {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+}
+
+fn bash_transcript(listen: bool) {
+    let Some(package) = pinned_package() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let home = root.join("home");
+    let work = home.join("work/repo");
+    let (send, requests) = mpsc::channel();
+    let server = Provider::start(move |body| {
+        let received_at = SystemTime::now();
+        let (answer, reply) = mpsc::sync_channel(1);
+        // A continuation with missing tools or a missing result must still
+        // reach the gate assertion. Match the task, not the offered tools.
+        let tool_loop = body["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message["role"] == "user"
+                    && (message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(BASH_TASK))
+                        || message["content"].as_array().is_some_and(|blocks| {
+                            blocks.iter().any(|block| {
+                                block["type"] == "text"
+                                    && block["text"]
+                                        .as_str()
+                                        .is_some_and(|text| text.contains(BASH_TASK))
+                            })
+                        }))
+            })
+        });
+        if tool_loop && send.send((body, answer, received_at)).is_ok() {
+            reply.recv_timeout(WAIT).unwrap_or(None)
         } else {
             None
+        }
+    });
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| run_claude(root, &package, &home, &server.url, BASH_TASK, listen));
+        let (first, mut answer, _) = next_request(&requests);
+        let background =
+            &tool(&first, "Bash").unwrap()["input_schema"]["properties"]["run_in_background"];
+        let release = || {
+            let now = SystemTime::now();
+            std::fs::write(work.join(RELEASE), "").unwrap();
+            now
         };
-        let event = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
-        let mut out = event(
-            "message_start",
-            json!({"type": "message_start", "message": {"id": "msg_stub", "type": "message",
+        let mut released_at = None;
+        if listen {
+            assert!(
+                background.is_object(),
+                "listening Bash lost its background option"
+            );
+            bash(
+                answer,
+                BACKGROUND,
+                json!({
+                    "command": gated_check(""), "description": "Run gated background check", "run_in_background": true,
+                }),
+            );
+            wait_for(&work.join(STARTED));
+            let (next, answer, _) = next_request(&requests);
+            let output = result(&next, BACKGROUND);
+            assert!(
+                output["content"]
+                    .to_string()
+                    .contains("running in background"),
+                "{output}"
+            );
+            assert!(!work.join(FINISHED).exists());
+            release();
+            wait_for(&work.join(FINISHED));
+            answer.send(None).unwrap();
+        } else {
+            if background.is_object() {
+                bash(
+                    answer,
+                    BACKGROUND,
+                    json!({
+                        "command": "touch background-ran", "description": "Try background check", "run_in_background": true,
+                    }),
+                );
+                let (next, reply, _) = next_request(&requests);
+                let output = result(&next, BACKGROUND);
+                assert_eq!(output["is_error"], true, "{output}");
+                assert!(!work.join("background-ran").exists());
+                answer = reply;
+            }
+            bash(
+                answer,
+                FOREGROUND,
+                json!({
+                    "command": gated_check(""), "description": "Run gated foreground check",
+                }),
+            );
+            wait_for(&work.join(STARTED));
+            assert!(
+                matches!(
+                    requests.recv_timeout(GATE_OBSERVATION),
+                    Err(RecvTimeoutError::Timeout)
+                ),
+                "the model was called while the gate was closed"
+            );
+            let released = release();
+            released_at = Some(released);
+            let (next, answer, received_at) = next_request(&requests);
+            assert!(received_at >= released, "early model request");
+            let output = result(&next, FOREGROUND);
+            assert!(work.join(FINISHED).exists());
+            assert_eq!(output["is_error"], true, "{output}");
+            assert!(
+                output["content"]
+                    .to_string()
+                    .contains(&format!("Exit code {EXIT_CODE}")),
+                "{output}"
+            );
+
+            let prefix = "timeout-";
+            bash(
+                answer,
+                TIMED,
+                json!({
+                    "command": gated_check(prefix),
+                    "description": "Run gated check without releasing it", "timeout": 1000,
+                }),
+            );
+            let (next, answer, _) = next_request(&requests);
+            let output = result(&next, TIMED);
+            assert!(work.join(format!("{prefix}{STARTED}")).exists());
+            assert_eq!(output["is_error"], true, "{output}");
+            assert!(
+                output["content"]
+                    .to_string()
+                    .to_lowercase()
+                    .contains("timed out"),
+                "{output}"
+            );
+            // Keep the model turn open: run teardown must not be what stops
+            // a command that the adapter claimed had timed out.
+            std::fs::write(work.join(format!("{prefix}{RELEASE}")), "").unwrap();
+            std::thread::sleep(GATE_OBSERVATION);
+            assert!(
+                !work.join(format!("{prefix}{FINISHED}")).exists(),
+                "timed-out check kept running"
+            );
+            answer.send(None).unwrap();
+        }
+        run.join().unwrap();
+        if let Some(released_at) = released_at {
+            assert_acp_result_after_release(root, released_at);
+        }
+    });
+}
+
+fn assert_acp_result_after_release(root: &Path, released_at: SystemTime) {
+    let released_at = released_at
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let acp = transcript(root, session::ACP_LOG).unwrap();
+    let results: Vec<_> = acp
+        .lines()
+        .map(|line| serde_json::from_str::<Record>(line).unwrap())
+        .filter(|record| {
+            record.msg.as_ref().is_some_and(|msg| {
+                let update = &msg["params"]["update"];
+                update["toolCallId"] == FOREGROUND
+                    && (matches!(update["status"].as_str(), Some("completed" | "failed"))
+                        || !update["rawOutput"].is_null())
+            })
+        })
+        .collect();
+    assert!(!results.is_empty(), "missing ACP Bash result");
+    assert!(
+        results.iter().all(|record| record.ts >= released_at),
+        "early ACP Bash result: {results:?}"
+    );
+}
+
+struct Provider {
+    url: String,
+    stop: Arc<AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Provider {
+    fn start(reply: impl Fn(Value) -> Option<ToolUse> + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = std::thread::spawn({
+            let (reply, stop) = (Arc::new(reply), stop.clone());
+            move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let reply = reply.clone();
+                            std::thread::spawn(move || serve(stream, &*reply));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            }
+        });
+        Self {
+            url,
+            stop,
+            server: Some(server),
+        }
+    }
+}
+
+impl Drop for Provider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.server.take().unwrap().join().unwrap();
+    }
+}
+
+fn tool<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
+    body["tools"]
+        .as_array()?
+        .iter()
+        .find(|tool| tool["name"] == name)
+}
+
+struct ToolUse {
+    name: &'static str,
+    id: &'static str,
+    input: Value,
+}
+
+fn serve(mut stream: TcpStream, reply: impl Fn(Value) -> Option<ToolUse>) {
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut reader = BufReader::new(&stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+    let mut length = 0;
+    loop {
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap();
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    assert!(length <= MAX_BODY);
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    let (kind, response) = if path.starts_with("/v1/messages/count_tokens") {
+        ("application/json", json!({"input_tokens": 1}).to_string())
+    } else if path.starts_with("/v1/messages") {
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        ("text/event-stream", message(reply(body)))
+    } else {
+        let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(response.as_bytes());
+        return;
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+        response.len()
+    );
+}
+
+/// A streamed Messages reply: invoke one tool or end the turn.
+fn message(block: Option<ToolUse>) -> String {
+    let event = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
+    let mut out = event(
+        "message_start",
+        json!({"type": "message_start", "message": {"id": "msg_stub", "type": "message",
                 "role": "assistant", "model": "stub", "content": [], "stop_reason": null,
                 "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}}}),
-        );
-        let stop_reason = match &block {
-            Some(input) => {
-                out += &event(
-                    "content_block_start",
-                    json!({"type": "content_block_start", "index": 0, "content_block":
-                        {"type": "tool_use", "id": "toolu_stub", "name": "Write", "input": {}}}),
-                );
-                out += &event(
-                    "content_block_delta",
-                    json!({"type": "content_block_delta", "index": 0,
-                        "delta": {"type": "input_json_delta", "partial_json": input}}),
-                );
-                "tool_use"
-            }
-            None => {
-                out += &event(
-                    "content_block_start",
-                    json!({"type": "content_block_start", "index": 0,
+    );
+    let stop_reason = match &block {
+        Some(ToolUse { name, id, input }) => {
+            out += &event(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": 0, "content_block":
+                        {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+            );
+            out += &event(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": 0,
+                        "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+            );
+            "tool_use"
+        }
+        None => {
+            out += &event(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": 0,
                         "content_block": {"type": "text", "text": ""}}),
-                );
-                out += &event(
-                    "content_block_delta",
-                    json!({"type": "content_block_delta", "index": 0,
+            );
+            out += &event(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": 0,
                         "delta": {"type": "text_delta", "text": "Done."}}),
-                );
-                "end_turn"
-            }
-        };
-        out += &event(
-            "content_block_stop",
-            json!({"type": "content_block_stop", "index": 0}),
-        );
-        out += &event(
-            "message_delta",
-            json!({"type": "message_delta", "delta": {"stop_reason": stop_reason,
+            );
+            "end_turn"
+        }
+    };
+    out += &event(
+        "content_block_stop",
+        json!({"type": "content_block_stop", "index": 0}),
+    );
+    out += &event(
+        "message_delta",
+        json!({"type": "message_delta", "delta": {"stop_reason": stop_reason,
                 "stop_sequence": null}, "usage": {"output_tokens": 1}}),
-        );
-        out + &event("message_stop", json!({"type": "message_stop"}))
-    }
+    );
+    out + &event("message_stop", json!({"type": "message_stop"}))
 }

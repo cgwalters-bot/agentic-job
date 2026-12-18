@@ -193,9 +193,9 @@ workflow-lint source:
     {{ just_executable() }} --justfile "$checkout/lint/Justfile" --working-directory . check
 
 # The real Claude Code ACP adapter, at the version the reusable workflow
-# installs, against a loopback stub: it must offer its own Read, Edit and
-# Write (tests/claude.rs). Needs node, bubblewrap and the registry;
-# no npm or model key. Managed settings are private to the test mount namespace.
+# installs, against a loopback stub: native file tools, foreground Bash and
+# the listening control (one minute to idle out). Needs node, bubblewrap and
+# the registry; no npm or model key. Managed settings are private to the fixture.
 claude-acp-test:
     #!/usr/bin/env bash
     set -euo pipefail
