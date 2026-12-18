@@ -1126,6 +1126,7 @@ mod tests {
             handed_back,
             reminded: false,
             no_handback: false,
+            open_children: 0,
             item_watch_failed: false,
             stalls: 0,
             stall_retries: 0,

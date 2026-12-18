@@ -254,6 +254,11 @@ impl Tap {
         self.inner().digest.task_counts(names)
     }
 
+    /// The agent's child sessions whose work has not ended.
+    pub fn open_children(&self) -> usize {
+        self.inner().digest.open_children()
+    }
+
     /// The agent's latest run of identical tool calls.
     pub fn repeats(&self) -> Repeats {
         self.inner().digest.repeats

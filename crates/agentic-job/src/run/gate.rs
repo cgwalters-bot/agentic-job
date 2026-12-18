@@ -163,6 +163,13 @@ const STORES: &[&str] = &[
     ".config/gcloud/access_tokens.db",
     ".claude/.credentials.json",
     ".local/share/opencode/auth.json",
+    // opencode 2.x keeps provider credentials and secrets in its SQLite
+    // database, whose pages can sit in the write-ahead log too, and the
+    // password of its local background service in two files.
+    ".local/share/opencode/opencode.db",
+    ".local/share/opencode/opencode.db-wal",
+    ".config/opencode/service.json",
+    ".local/state/opencode/service.json",
     agent::GITHUB_TOKEN_FILE,
 ];
 
@@ -1867,6 +1874,19 @@ mod tests {
             (
                 ".kube/config",
                 "users:\n- user:\n    client-key-data: b3BhcXVl\n",
+            ),
+            (
+                ".local/share/opencode/opencode.db",
+                "SQLite format 3\0opaque-password",
+            ),
+            (".local/share/opencode/opencode.db-wal", "opaque-password"),
+            (
+                ".config/opencode/service.json",
+                r#"{"password":"opaque-password"}"#,
+            ),
+            (
+                ".local/state/opencode/service.json",
+                r#"{"url":"http://127.0.0.1:1","password":"opaque-password"}"#,
             ),
         ] {
             assert!(STORES.contains(&name));

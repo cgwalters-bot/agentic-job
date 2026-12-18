@@ -1213,7 +1213,7 @@ The broker must implement the
   workflow it runs in. See [inference admission](inference.md#which-workflows-a-broker-admits).
 - **Agent programs and limits:** `agent: claude` defaults to
   `@agentclientprotocol/claude-agent-acp@0.88.0` (the ACP adapter, which brings
-  the Claude Agent SDK); `agent: opencode` defaults to `opencode-ai@1.18.35`.
+  the Claude Agent SDK); `agent: opencode` defaults to `@opencode/cli@2.6.4`.
   Both come from tarballs pinned in the binary, every dependency included,
   installed without npm or install scripts (`setup.agents`, see
   [the sandbox](sandbox.md#what-setup-does-for-an-agent)), and are for x86-64
@@ -1226,14 +1226,19 @@ The broker must implement the
   A brokered agent with a budget accepts `max-requests: "0"`, but then
   the run has no request cap.
 
-    OpenCode 2.x (`@opencode/cli`) is not a pinned agent, and installing it
-    through `npm` is not covered by the run's checks: gate admission does
-    not refuse a reused home holding its database (`opencode.db` or
-    `opencode.db-wal`), its ACP `subagent` calls are not counted against
-    `max-tasks` and `max-worker-tasks`, and the run kills the agent's process
-    group when the session ends, before a delayed child can return. The
-    migration is tracked in
-    [#4292](https://github.com/cgwalters-forge/agentic-job/issues/4292).
+    `opencode-ai@1.18.35` stays pinned for a caller that names it in
+    `setup.agents`. OpenCode 2.x keeps its credentials in its database
+    (`opencode.db`, and its write-ahead log) and its background service's
+    password in `service.json`: gate admission refuses a home holding any of
+    them. Its subagents always run in the background. Each child session
+    counts against `max-tasks`, whether a `subagent` call, a subagent or a
+    Code Mode script started it, and the agent's own calls to configured
+    workers against `max-worker-tasks` (a worker that a subagent or script
+    starts counts only against `max-tasks`). A task's turn that ends with a
+    subagent still running is not the end of the run: the run waits for it
+    and sends the agent a turn for its result. A session that ends with a
+    subagent still running, at a limit or in a listening session, hands back
+    nothing, since that subagent's work is unfinished.
 
     `agent: vibe` installs `mistral-vibe==2.26.1` into a root-owned Python
     virtual environment before hardening; it does not use the `npm` input.

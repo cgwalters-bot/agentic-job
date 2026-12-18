@@ -182,6 +182,8 @@ fn environment(
             for (name, value) in OPENCODE_SWITCHES {
                 set(name, value);
             }
+            // 1.x only: 2.x runs every subagent in the background, and a
+            // task run waits for them (`session::driver`).
             if foreground_only {
                 set("OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS", "false");
             }

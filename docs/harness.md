@@ -67,15 +67,15 @@ without `job-timeout-minutes` keeps the former 60 minutes. Follow the
 
 | `[agent] name` | Program and tested version | Inference | Live nudges and item updates |
 | --- | --- | --- | --- |
-| `opencode` | OpenCode via `opencode-ai` 1.18.35 | A configured OpenCode provider | Yes |
+| `opencode` | OpenCode via `@opencode/cli` 2.6.4 (`opencode-ai` 1.18.35 stays pinned) | A configured OpenCode provider | Yes |
 | `claude` | Claude Code via `@agentclientprotocol/claude-agent-acp` 0.88.0 | Anthropic-compatible | Yes |
 | `vibe` | `mistral-vibe` 2.26.1, installed by sandbox setup | Mistral-compatible broker route | No |
 | `fake` | The released `fake-agent` binary | None; use it to test a run without a model | Yes |
 
 Use the [installation and PATH requirements](sandbox.md#who-installs-the-agents)
 when provisioning an agent. Other versions aren't covered by the adapter tests;
-in particular, [OpenCode 2.x](workflow.md#real-agent-checklist) isn't covered
-by the current runner checks. There is no caller-defined adapter registry.
+[OpenCode 2.x](workflow.md#real-agent-checklist) runs its subagents in the
+background, which the run waits for. There is no caller-defined adapter registry.
 For contributor information, see [Adding an agent](layout.md#adding-an-agent).
 
 | Optional `[agent]` setting | Effect |
@@ -139,7 +139,7 @@ provisioning a runner, or [interactive sessions](interactive.md) to join a run.
 | `timeout-minutes` | Required wall-clock limit, including retries and hand-back. The reusable workflow defaults it to half the agent job's GitHub limit. |
 | `max-requests` | Model requests as counted by the inference broker. Refused if accounting is unavailable at startup (including `token-file` and `external` registration). If [accounting becomes unavailable](inference-praxis.md#what-you-can-rely-on) during the run, the run stops. |
 | `budget` | Spending in hundredths of a US dollar, based on cost reported by the agent after replies. It can't prevent the reply that takes the run over budget. |
-| `max-tasks` | Delegated tasks. With [named workers](skills.md#worker-subagents), their calls count separately under `max-worker-tasks`. |
+| `max-tasks` | Delegated tasks: subagent calls, or OpenCode 2.x's child sessions where they are more. With [named workers](skills.md#worker-subagents), their calls count separately under `max-worker-tasks`. |
 | `max-worker-tasks` | Tasks addressed to configured workers. Workers also require `max-requests`; the lead agent's reported cost can omit worker usage. |
 | `max-repeats` | Warning threshold for consecutive completed calls with identical tool, input and result (2–100; off by default). If two more identical calls follow, the harness asks for hand-back, even on adapters that don't receive the warning. Unchanged polling results count too. |
 | `uncapped` | Set to `true` only when deliberately running without either `max-requests` or `budget`. A timeout is still required. |

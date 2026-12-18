@@ -625,7 +625,7 @@ mod tests {
             [setup]
             packages = ["just", "gcc-c++"]
             npm = ["opencode-ai@1.2.3", "@agentclientprotocol/claude-agent-acp@0.4.0-beta.1"]
-            agents = ["opencode-ai@1.18.35"]
+            agents = ["opencode-ai@1.18.35", "@opencode/cli@2.6.4"]
         "#;
         let config = Config::parse(good).unwrap();
         assert!(!config.sandbox.check.containers);
@@ -661,9 +661,8 @@ mod tests {
             "[setup]\nnpm = [\"@scope/name\"]",
             "[setup]\nagents = [\"opencode-ai@1.18.34\"]",
             "[setup]\nagents = [\"opencode-linux-x64@1.18.35\"]",
-            // Keep 2.x out of the managed allow-list until its credential
-            // stores and ACP delegation are covered by the run gates.
             "[setup]\nagents = [\"@opencode/cli@2.3.0\"]",
+            "[setup]\nagents = [\"@opencode/cli-linux-x64@2.6.4\"]",
         ];
         for text in bad {
             let config = Config::parse(text).unwrap_or_else(|err| panic!("{text:?}: {err:#}"));

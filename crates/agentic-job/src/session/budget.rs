@@ -164,14 +164,18 @@ pub const LABEL_RATE_LIMITED: &str = "rate limited";
 /// The label of the task's turn sent again after a model request failed
 /// at the provider in another way a wait may clear (`provider::Class`).
 pub const LABEL_PROVIDER_ERROR: &str = "provider error";
+/// The label of the turn sent once the subagents that outlasted the
+/// task's turn have finished (`digest::CHILD_UPDATE`).
+pub const LABEL_SUBAGENTS: &str = "subagents done";
 /// The labels of the session's prompts that start a turn of their own,
 /// rather than being queued behind the running one.
-pub const TURN_LABELS: [&str; 5] = [
+pub const TURN_LABELS: [&str; 6] = [
     LABEL_HAND_BACK,
     LABEL_REMINDER,
     LABEL_STALLED,
     LABEL_RATE_LIMITED,
     LABEL_PROVIDER_ERROR,
+    LABEL_SUBAGENTS,
 ];
 
 /// Why the session was stopped.

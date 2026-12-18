@@ -1,12 +1,12 @@
 //! Opt-in evidence that the pinned agents find the skills and subagents
 //! `run` installs, where it installs them and with the launcher's
 //! switches. Neither makes a model request; no setup or forge access.
-//! The ACP adapter itself and a real session are not covered. CI does not
-//! run it yet. It needs both pinned packages, installed from the pins as
-//! setup does:
+//! opencode's ACP server is started only to list its skills; Claude's ACP
+//! adapter and a real session are not covered. CI does not run it yet. It
+//! needs both pinned packages, installed from the pins as setup does:
 //!
 //! ```sh
-//! cargo run -q --locked --bin pinned-agents -- install "$TMP/o" opencode-ai@1.18.35
+//! cargo run -q --locked --bin pinned-agents -- install "$TMP/o" @opencode/cli@2.6.4
 //! c=$(cargo run -q --locked --bin pinned-agents -- install "$TMP/c" @agentclientprotocol/claude-agent-acp@0.88.0)
 //! AGENTIC_JOB_TEST_OPENCODE="$TMP/o/bin/opencode" \
 //! AGENTIC_JOB_TEST_CLAUDE_ACP="$c/node_modules/@agentclientprotocol/claude-agent-acp" \
@@ -136,7 +136,7 @@ fn pinned_opencode_finds_the_skills() {
     let version = Command::new(&opencode).arg("--version").output().unwrap();
     assert_eq!(
         String::from_utf8(version.stdout).unwrap().trim(),
-        pinned("'opencode-ai@")
+        format!("opencode v{}", pinned("'@opencode/cli@"))
     );
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -153,43 +153,98 @@ fn pinned_opencode_finds_the_skills() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, hostile).unwrap();
     }
-    let run = |args: &[&str]| {
+    let command = |args: &[&str]| {
         let mut command = Command::new(&opencode);
         command
-            .args(["debug"])
             .args(args)
             .current_dir(&work)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", &home)
             .envs(OPENCODE_SWITCHES.iter().copied());
-        json(&mut command)
+        command
     };
-    let skills = run(&["skill"]);
-    for name in ["implement", "review"] {
-        let skill = skills
+    // 2.x lists its skills only as the commands of an ACP session.
+    let skills = acp_commands(command(&["acp"]), &work);
+    // By its description. 2.x's built-in `/review` command takes the name
+    // of the `review` skill in this list, though its skill tool offers the
+    // model the one installed, as it does `implement`.
+    let text =
+        std::fs::read_to_string(home.join(".config/opencode/skills/implement/SKILL.md")).unwrap();
+    let description = text
+        .lines()
+        .find_map(|line| line.strip_prefix("description: "))
+        .unwrap()
+        .trim_matches('"');
+    assert!(
+        skills
+            .iter()
+            .any(|skill| skill["name"] == "implement" && skill["description"] == description),
+        "no skill implement described {description:?}: {skills:?}"
+    );
+    assert!(
+        !format!("{skills:?}").contains("PROJECT_CANARY"),
+        "{skills:?}"
+    );
+    // Without `--standalone`, it would start a lasting background service.
+    let agents = json(&mut command(&["debug", "agents", "--standalone"]));
+    let agent = |id: &str| {
+        agents
             .as_array()
             .unwrap()
             .iter()
-            .find(|skill| skill["name"] == name)
-            .unwrap_or_else(|| panic!("no skill {name}: {skills}"));
-        let want = home.join(format!(".config/opencode/skills/{name}/SKILL.md"));
-        assert_eq!(skill["location"].as_str(), want.to_str());
-    }
-    assert!(!skills.to_string().contains("PROJECT_CANARY"), "{skills}");
-    let reviewer = run(&["agent", "diff-reviewer"]);
+            .find(|agent| agent["id"] == id)
+            .unwrap_or_else(|| panic!("no agent {id}: {agents}"))
+            .clone()
+    };
+    let reviewer = agent("diff-reviewer");
     assert_eq!(reviewer["mode"], "subagent");
-    let worker = run(&["agent", "worker"]);
+    let worker = agent("worker");
     assert_eq!(worker["mode"], "subagent");
     assert_eq!(worker["model"]["providerID"], "inference");
-    assert_eq!(worker["model"]["modelID"], "example/fast");
+    assert_eq!(worker["model"]["id"], "example/fast");
     assert!(
-        reviewer["prompt"]
+        reviewer["system"]
             .as_str()
             .unwrap()
             .contains("You review a change you did not write."),
         "{reviewer}"
     );
+    assert!(!agents.to_string().contains("PROJECT_CANARY"), "{agents}");
+}
+
+/// The commands, skills among them, that the ACP server COMMAND offers a
+/// new session in CWD; it makes no model request.
+fn acp_commands(mut command: Command, cwd: &Path) -> Vec<Value> {
+    use std::io::{BufRead, Write};
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for message in [
+        serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+            "params": {"cwd": cwd, "mcpServers": []}}),
+    ] {
+        writeln!(stdin, "{message}").unwrap();
+    }
+    let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut commands = None;
+    for line in lines {
+        let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let update = &message["params"]["update"];
+        if update["sessionUpdate"] == "available_commands_update" {
+            commands = update["availableCommands"].as_array().cloned();
+            break;
+        }
+    }
+    drop(stdin);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    commands.expect("the session offered no commands")
 }
 
 /// The SDK the Claude Code ACP adapter at `argv[1]` starts, with the

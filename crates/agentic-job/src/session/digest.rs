@@ -15,9 +15,21 @@ use super::steer::{LABEL_UPDATE, STEER_METHOD};
 pub const MAX_TEXT: usize = 200;
 /// Tool kinds whose calls the log shows as edits.
 pub const EDIT_KINDS: &[&str] = &["edit", "delete", "move"];
-/// The tools that start a subagent, lowercase: opencode's `task`, and
-/// Claude Code's `Task`, since renamed `Agent`.
-const TASK_TOOLS: &[&str] = &["task", "agent"];
+/// The tools that start a subagent, lowercase: opencode's `task` (2.x:
+/// `subagent`), and Claude Code's `Task`, since renamed `Agent`.
+const TASK_TOOLS: &[&str] = &["task", "agent", "subagent"];
+/// The `_meta` client capability that asks opencode (2.x) for
+/// [`CHILD_UPDATE`] notifications.
+pub const CHILD_SESSION_UPDATES: &str = "opencode/child-session-updates";
+/// opencode's notification of a child session's status and updates: a
+/// subagent's, at any depth, however it was started (the `subagent`
+/// tool, a subagent's own, a Code Mode script's). Its subagents always
+/// run in the background, and may still run when the turn that started
+/// them has ended.
+pub const CHILD_UPDATE: &str = "opencode/session/child_update";
+/// The statuses that end a child session's run of work; `created` and
+/// `running`, and any other, leave it running.
+const CHILD_ENDED: &[&str] = &["completed", "interrupted", "failed"];
 /// The kinds both report one as; a shell command that happens to be
 /// titled "task" is not one.
 const TASK_KINDS: &[&str] = &["think", "other", ""];
@@ -75,8 +87,16 @@ impl Digest {
     /// say which allowance it spends. Charge it once it starts or finishes,
     /// including failed calls with absent/unknown targets. Legacy runs retain
     /// their original immediate counting behavior.
+    ///
+    /// A child session counts as a task too, once, whichever way it was
+    /// started: the calls and the children are two counts of the same
+    /// tasks, and the larger is taken. A call that continues a child
+    /// starts none but still counts where calls are more, and a child a
+    /// subagent or a script started has no call of the session's; the
+    /// child's start arrives after its call, so neither is counted twice
+    /// meanwhile.
     pub fn task_counts(&self, names: &[String]) -> (usize, usize) {
-        let tasks = if names.is_empty() {
+        let calls = if names.is_empty() {
             self.tasks
         } else {
             self.calls
@@ -84,7 +104,12 @@ impl Digest {
                 .filter(|call| call.task && !call.pending)
                 .count()
         };
-        (tasks, self.worker_tasks(names))
+        (calls.max(self.children.len()), self.worker_tasks(names))
+    }
+
+    /// The child sessions ([`CHILD_UPDATE`]) whose work has not ended.
+    pub fn open_children(&self) -> usize {
+        self.children.values().filter(|open| **open).count()
     }
 
     pub fn worker_tasks(&self, names: &[String]) -> usize {
@@ -130,6 +155,9 @@ pub struct Digest {
     pub denied: Vec<Denial>,
     /// The subagent tasks the agent started (TASK_TOOLS).
     pub tasks: usize,
+    /// The child sessions the agent reported ([`CHILD_UPDATE`]), by id,
+    /// with whether their work is still running.
+    children: HashMap<String, bool>,
     /// The latest run of finished tool calls that were the same call
     /// with the same result, for `limits.max-repeats`.
     pub repeats: Repeats,
@@ -383,6 +411,8 @@ impl Digest {
                 }
                 if m == "session/update" {
                     self.update(ts, &msg["params"]["update"], &mut out);
+                } else if m == CHILD_UPDATE && msg["params"]["type"] == "status" {
+                    self.child(&msg["params"], &mut out);
                 }
             }
             // The agent's response to a request of the harness's.
@@ -573,6 +603,24 @@ impl Digest {
                 let n = update["entries"].as_array().map_or(0, Vec::len);
                 out.push(format!("plan: {n} entries"));
             }
+            _ => {}
+        }
+    }
+
+    /// A child session's status: its start, and the end of a run of its
+    /// work, are logged.
+    fn child(&mut self, params: &Value, out: &mut Vec<String>) {
+        let (Some(id), Some(status)) =
+            (params["childSessionId"].as_str(), params["status"].as_str())
+        else {
+            return;
+        };
+        let open = !CHILD_ENDED.contains(&status);
+        let title = params["title"].as_str().unwrap_or_default();
+        self.flush_text(out);
+        match self.children.insert(id.to_owned(), open) {
+            None => out.push(cut(&format!("▶ subagent session started: {title}"))),
+            Some(true) if !open => out.push(cut(&format!("▶ subagent session {status}: {title}"))),
             _ => {}
         }
     }
@@ -1208,6 +1256,94 @@ mod tests {
             assert_eq!(digest.worker_tasks(&["worker".into()]), 1, "{key}");
             assert_eq!(digest.worker_tasks(&[]), 0);
         }
+    }
+
+    /// opencode 2.6.4's subagents, as it reports them: the `subagent`
+    /// call, which ends as its child starts, and the child's status in
+    /// `opencode/session/child_update`, which may end after the turn.
+    #[test]
+    fn child_sessions() {
+        let call = |id: &str, status: &str, input: Value| {
+            update(
+                json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": "subagent",
+                "title": "subagent", "kind": "think", "status": status, "rawInput": input}),
+            )
+        };
+        let done = |id: &str| {
+            update(
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
+                "status": "completed", "rawOutput": {"metadata": {"sessionID": id}}}),
+            )
+        };
+        let child = |id: &str, depth: u64, status: &str| {
+            (
+                Dir::Recv,
+                json!({"jsonrpc": "2.0", "method": CHILD_UPDATE, "params": {"rootSessionId": "s",
+                    "childSessionId": id, "parentSessionId": "s", "depth": depth,
+                    "title": format!("child {id}"), "type": "status", "status": status}}),
+            )
+        };
+        let worker = json!({"agent": "worker", "description": "d", "prompt": "p"});
+        let workers = ["worker".to_owned()];
+        // (message, tasks, worker tasks, open children)
+        let steps = [
+            (call("c1", "pending", json!({})), 0, 0, 0),
+            (call("c1", "in_progress", worker.clone()), 1, 1, 0),
+            (child("a", 1, "created"), 1, 1, 1),
+            (child("a", 1, "running"), 1, 1, 1),
+            (done("c1"), 1, 1, 1),
+            // A subagent's own subagent has no call of the session's.
+            (child("b", 2, "created"), 2, 1, 2),
+            // Its child's updates are not the session's tool calls.
+            (
+                (
+                    Dir::Recv,
+                    json!({"jsonrpc": "2.0", "method": CHILD_UPDATE, "params": {"childSessionId": "a",
+                        "type": "update", "update": {"sessionUpdate": "tool_call",
+                        "toolCallId": "a:x", "name": "subagent", "title": "subagent", "kind": "think"}}}),
+                ),
+                2,
+                1,
+                2,
+            ),
+            (child("b", 2, "failed"), 2, 1, 1),
+            // A follow-up to a child is a call that starts no child.
+            (
+                call("c2", "in_progress", json!({"sessionID": "a"})),
+                2,
+                1,
+                1,
+            ),
+            (
+                call("c3", "in_progress", json!({"sessionID": "a"})),
+                3,
+                1,
+                1,
+            ),
+            (child("a", 1, "completed"), 3, 1, 0),
+            // Its later work runs again, and is no new task.
+            (child("a", 1, "running"), 3, 1, 1),
+            (child("a", 1, "interrupted"), 3, 1, 0),
+        ];
+        let mut d = Digest::new();
+        let mut out = Vec::new();
+        for (i, ((dir, msg), tasks, worker_tasks, open)) in steps.into_iter().enumerate() {
+            out.extend(d.feed(i as f64, dir, &msg));
+            assert_eq!(d.task_counts(&workers), (tasks, worker_tasks), "step {i}");
+            assert_eq!(d.open_children(), open, "step {i}");
+        }
+        assert_eq!(d.task_counts(&[]), (3, 0));
+        let children: Vec<&String> = out.iter().filter(|l| l.contains("session")).collect();
+        assert_eq!(
+            children,
+            [
+                "▶ subagent session started: child a",
+                "▶ subagent session started: child b",
+                "▶ subagent session failed: child b",
+                "▶ subagent session completed: child a",
+                "▶ subagent session interrupted: child a",
+            ]
+        );
     }
 
     #[test]

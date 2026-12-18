@@ -74,9 +74,12 @@ pinned package that replaces or shadows the caller's executable. See
 When `[session] listen = false` (the default), work that needs a later turn
 can be lost when a run ends. The Claude Code managed settings and launcher
 disable background commands, background subagents, scheduled wakeups and
-monitors for these runs. The OpenCode launcher disables experimental
-background subagents but keeps foreground delegation. Listening sessions
-keep their existing behavior. The pinned Vibe launcher uses Legacy Harness,
+monitors for these runs. The OpenCode 1.x launcher disables experimental
+background subagents but keeps foreground delegation. OpenCode 2.x has only
+background subagents: the run waits for those still running when the task's
+turn ends, and then gives the agent a turn for their results. Listening sessions
+keep their existing behavior, but one that ends with an OpenCode 2.x subagent
+still running hands back nothing. The pinned Vibe launcher uses Legacy Harness,
 where delegation is synchronous and managed background shell tools are
 already off; its configuration does not change.
 

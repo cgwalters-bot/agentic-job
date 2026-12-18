@@ -2197,6 +2197,8 @@ fn hand_back_near_a_limit() {
         use_requests(95)
     );
     let task = r#"{"task": "Review the change"}"#;
+    let subagent =
+        |id: &str| format!(r#"{{"subagent": {{"id": "{id}", "description": "Review"}}}}"#);
     // An agent stuck on one call, as GLM agents have been (#1328): each
     // repeat a model step apart, as a real agent's are, and longer than a
     // few of the budget's checks, so that each is seen.
@@ -2237,6 +2239,26 @@ fn hand_back_near_a_limit() {
             name: "subagent tasks",
             script: format!(
                 r#"[{task}, {task}, {{"sleep": 1}}, {task}, {{"sleep": 60}}, {{"say": "Not reached."}}]"#
+            ),
+            later: HAND_BACK,
+            timeout_s: 60,
+            count_requests: false,
+            max_tasks: Some(2),
+            max_repeats: None,
+            output: None,
+            status: 3,
+            result: "budget",
+            message: "started more than 2 subagent tasks; the agent handed back",
+            notices: &["last task", "hand back"],
+            handed_back: true,
+        },
+        // opencode 2.x's: a child session a subagent started counts too.
+        Case {
+            name: "subagent sessions",
+            script: format!(
+                r#"[{}, {}, {{"sleep": 1}}, {{"child": {{"id": "c", "status": "created"}}}}, {{"sleep": 60}}, {{"say": "Not reached."}}]"#,
+                subagent("a"),
+                subagent("b")
             ),
             later: HAND_BACK,
             timeout_s: 60,
@@ -2388,7 +2410,11 @@ fn hand_back_near_a_limit() {
         }
         let digest = r.digest();
         assert_eq!(digest.notices, c.notices, "{name}");
-        assert_eq!(digest.tasks > 2, c.max_tasks.is_some(), "{name}");
+        assert_eq!(
+            digest.task_counts(&[]).0 > 2,
+            c.max_tasks.is_some(),
+            "{name}"
+        );
     }
 }
 
@@ -2755,6 +2781,99 @@ fn a_turn_that_ends_without_the_required_output() {
         }
         if c.status != 3 {
             assert_eq!(r.result["stop_reason"], "end_turn", "{name}");
+        }
+        assert!(
+            r.elapsed < Duration::from_secs(30),
+            "{name}: took {:?}",
+            r.elapsed
+        );
+    }
+}
+
+/// opencode 2.x runs every subagent in the background: the task's turn
+/// can end before or after its subagent does. The run waits for one still
+/// running, even with its output already there, and then sends a turn for
+/// its result; at a limit, the subagents still running are in the result,
+/// for the hand-back to leave out.
+#[test]
+fn subagents_that_outlast_the_turn() {
+    const OUTPUT: &str = "work/output.txt";
+    const WRITE: &str =
+        r#"{"write": {"title": "Write", "path": "{cwd}/output.txt", "content": "noop\n"}}"#;
+    const START: &str = r#"{"subagent": {"id": "a", "description": "Review"}}"#;
+    const DONE: &str = r#"{"child": {"id": "a", "status": "completed"}}"#;
+    let later_done = format!(r#"{{"after_turn": [{{"sleep": 0.5}}, {DONE}]}}"#);
+    // (name, first turn, later turns, the output the run requires, timeout,
+    // status, result, notices, subagents running at the end)
+    let cases = [
+        (
+            "the subagent ends in the turn",
+            format!("[{START}, {DONE}, {WRITE}]"),
+            r#"[{"say": "Not reached."}]"#.to_owned(),
+            Some(OUTPUT),
+            60,
+            0,
+            "success",
+            &[][..],
+            0,
+        ),
+        (
+            "the subagent ends after the turn",
+            format!(r#"[{START}, {{"say": "Started."}}, {later_done}]"#),
+            format!(r#"[{WRITE}, {{"say": "Handed back."}}]"#),
+            Some(OUTPUT),
+            60,
+            0,
+            "success",
+            &["subagents done"][..],
+            0,
+        ),
+        (
+            "the output is no sign that the subagent ended",
+            format!("[{WRITE}, {START}, {later_done}]"),
+            r#"[{"say": "Done."}]"#.to_owned(),
+            Some(OUTPUT),
+            60,
+            0,
+            "success",
+            &["subagents done"][..],
+            0,
+        ),
+        (
+            "the subagent outlasts the run",
+            format!(r#"[{START}, {{"say": "Started."}}]"#),
+            format!(r#"[{WRITE}, {{"say": "Handed back."}}]"#),
+            None,
+            20,
+            124,
+            "timeout",
+            &["hand back"][..],
+            1,
+        ),
+    ];
+    for (name, script, later, output, timeout_s, status, result, notices, open) in cases {
+        let r = run(
+            SCRIPT_AND_LATER,
+            Setup {
+                files: &[("script.json", &script), ("later.json", &later)],
+                timeout_s,
+                output,
+                ..Setup::default()
+            },
+        );
+        assert_result(&r, status, result);
+        assert_eq!(r.notices(), notices, "{name}");
+        assert_eq!(r.result["open_children"], open, "{name}");
+        assert!(r.path(OUTPUT).exists(), "{name}");
+        assert!(!r.log.contains("Not reached"), "{name}: {}", r.log);
+        if notices.contains(&"subagents done") {
+            assert!(r.log.contains("waiting for them"), "{name}: {}", r.log);
+            // Sent once the subagent had ended, not before.
+            let ended = r.position(|x| x["msg"]["params"]["status"] == "completed");
+            let sent = r.position(|x| {
+                x["msg"]["params"]["_meta"]["botHarness"]["notice"] == "subagents done"
+            });
+            assert!(ended < sent, "{name}");
         }
         assert!(
             r.elapsed < Duration::from_secs(30),

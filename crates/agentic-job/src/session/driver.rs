@@ -76,11 +76,11 @@ use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ContentBlock, HttpHeader, Implementation, InitializeRequest, McpServer,
-    McpServerHttp, NewSessionRequest, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionId, SetSessionConfigOptionRequest, StopReason, TextContent,
+    CancelNotification, ClientCapabilities, ContentBlock, HttpHeader, Implementation,
+    InitializeRequest, McpServer, McpServerHttp, NewSessionRequest, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionConfigId, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionId, SetSessionConfigOptionRequest, StopReason, TextContent,
 };
 use agent_client_protocol::{
     Agent, Client, ConnectionTo, Dispatch, Handled, Lines, UntypedMessage,
@@ -96,8 +96,8 @@ use super::agents::AgentSpec;
 use super::bridge::{Bridge, FromClient, SessionEnd, SessionReport};
 use super::budget::{
     self as budget, Budget, CountLoss, LABEL_COMPACTION, LABEL_HAND_BACK, LABEL_PROVIDER_ERROR,
-    LABEL_RATE_LIMITED, LABEL_REMINDER, LABEL_STALLED, Limits, RequestCount, Signal, Stop, Timed,
-    Usage, hand_back_text,
+    LABEL_RATE_LIMITED, LABEL_REMINDER, LABEL_STALLED, LABEL_SUBAGENTS, Limits, RequestCount,
+    Signal, Stop, Timed, Usage, hand_back_text,
 };
 use super::clients::Clients;
 use super::digest::{self, Dir};
@@ -146,6 +146,10 @@ const NO_OUTPUT: &str = "the agent ended its turn without the output the run req
 /// What a run that failed on a stalled turn says first, which tells it
 /// from a run whose agent failed by itself.
 pub const STALLED: &str = "the agent stalled";
+/// What the agent is told once the subagents that outlasted its turn
+/// have finished (`await_children`).
+const SUBAGENTS_DONE: &str = "The subagents you started have finished, and their results are in \
+    this session. Take them up, finish the task and hand back as it says.";
 /// What the agent is told ahead of its task, sent again after its turn
 /// stalled.
 const STALLED_NOTE: &str = "Your previous turn was cancelled because nothing came from you for \
@@ -280,6 +284,12 @@ pub struct RunResult {
     /// output the run requires (`no_handback` in the summary).
     #[serde(default)]
     pub no_handback: bool,
+    /// The agent's subagent sessions still running when the session
+    /// ended (`digest::CHILD_UPDATE`), at a limit or after the agent's
+    /// last turn: what they left in the working tree is unfinished, and
+    /// is not handed back.
+    #[serde(default)]
+    pub open_children: usize,
     /// At least one poll failed to read the run's item.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub item_watch_failed: bool,
@@ -343,6 +353,7 @@ impl RunResult {
             handed_back: false,
             reminded: false,
             no_handback: false,
+            open_children: 0,
             item_watch_failed: false,
             stalls: 0,
             stall_retries: 0,
@@ -843,6 +854,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         mut end,
         ..
     } = ended;
+    let open_children = tap.open_children();
     let transcript = tap.finish();
     if stop_reason.is_none() {
         stop_reason = transcript.stop_reason;
@@ -886,6 +898,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         handed_back: handed_back && outcome != Outcome::Failure,
         reminded,
         no_handback: no_handback && outcome == Outcome::Failure,
+        open_children,
         item_watch_failed: item_watch_failed.load(Ordering::Relaxed),
         stalls: stalls.seen.load(Ordering::Relaxed),
         stall_retries: stalls.retried.load(Ordering::Relaxed),
@@ -1769,10 +1782,22 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
                 || (client_cancelled && ended.outcome == Outcome::Cancelled);
             let Some(talk) = conversation.take().filter(|_| goes_on) else {
                 // A conversation's client sees for itself what the
-                // agent left; a task run's turn is the run.
+                // agent left; a task run's turn is the run, with the
+                // subagents it left running.
+                let ended =
+                    await_children(&link, &mut stop, &mut nudges, task.output.as_ref(), ended)
+                        .await;
                 return match &task.output {
                     Some(check) if ended.outcome == Outcome::Success => {
-                        remind(&link, &mut stop, &mut nudges, check, ended).await
+                        let ended = remind(&link, &mut stop, &mut nudges, check, ended).await;
+                        // The reminder's turn may have started subagents too.
+                        let reminded = ended.reminded;
+                        let ended =
+                            await_children(&link, &mut stop, &mut nudges, Some(check), ended).await;
+                        Ended {
+                            reminded: reminded || ended.reminded,
+                            ..ended
+                        }
                     }
                     _ => ended,
                 };
@@ -2106,6 +2131,99 @@ async fn found_by_stop(check: &OutputCheck) -> bool {
     )
     .await;
     matches!(found, Ok(Ok(None)))
+}
+
+/// After a task's turn that ended well with subagent sessions of the
+/// agent's still running (`digest::CHILD_UPDATE`: opencode 2.x runs
+/// every subagent in the background): their work is part of the task,
+/// and a run that ended here would hand back without it, or with it half
+/// written. The session waits for them to finish, and then sends a turn
+/// in which the agent takes up their results, until a turn ends with
+/// none running. opencode wakes the agent for those results itself, in a
+/// turn whose end ACP does not report; the turn sent ends with it. The
+/// limits hold meanwhile: near one the agent hands back, and at one the
+/// run ends, its result counting the subagents still running.
+async fn await_children(
+    link: &Link<'_>,
+    stop: &mut watch::Receiver<Option<Stop>>,
+    nudges: &mut mpsc::UnboundedReceiver<Nudge>,
+    output: Option<&OutputCheck>,
+    mut ended: Ended,
+) -> Ended {
+    let Link {
+        cx,
+        tap,
+        sid,
+        cancelling,
+        ..
+    } = *link;
+    let mut heard = tap.heard();
+    while ended.outcome == Outcome::Success && tap.open_children() > 0 {
+        tap.log(&[format!(
+            "⚠ the agent's turn ended with {} subagent session(s) running: waiting for them",
+            tap.open_children()
+        )]);
+        while tap.open_children() > 0 {
+            tokio::select! {
+                biased;
+                why = wait_stop(stop) => {
+                    let Some(why) = why else {
+                        return Ended::failure(LOST_STOP_SIGNAL.to_owned());
+                    };
+                    tap.log(&[format!("⚠ {}", stopped(&why).1)]);
+                    return Ended::stopped(&why, false);
+                }
+                Some(nudge) = nudges.recv() => match nudge {
+                    // No turn of the agent's to take a notice.
+                    Nudge::Notice { .. } => {}
+                    Nudge::Item(seen) => from_item(link, seen, false),
+                    Nudge::Timed(timed) => on_time(link, timed, false),
+                    Nudge::HandBack { why, text, window } => {
+                        tap.log(&[format!("⚠ {}: asking the agent to hand back", stopped(&why).1)]);
+                        return hand_back(link, stop, &why, text, window).await;
+                    }
+                },
+                Ok(()) = heard.changed() => {}
+            }
+        }
+        tap.log(&[
+            "⚠ the agent's subagent sessions have finished: sending it a turn for their results"
+                .to_owned(),
+        ]);
+        let request = notice_prompt(sid, LABEL_SUBAGENTS, SUBAGENTS_DONE.to_owned());
+        let mut response = std::pin::pin!(cx.send_request(request).block_task());
+        ended = loop {
+            tokio::select! {
+                biased;
+                r = &mut response => break prompt_result(r, tap),
+                why = wait_stop(stop) => {
+                    return stop_turn(cx, tap, sid, cancelling, why, response.as_mut(), output).await;
+                }
+                Some(nudge) = nudges.recv() => match nudge {
+                    Nudge::Notice { label, text } if link.notices => {
+                        let answer = cx.send_request(notice_prompt(sid, &label, text)).block_task();
+                        tokio::spawn(async move {
+                            let _ = answer.await;
+                        });
+                    }
+                    Nudge::Notice { .. } => {}
+                    Nudge::Item(seen) => from_item(link, seen, true),
+                    Nudge::Timed(timed) => on_time(link, timed, true),
+                    Nudge::HandBack { why, text, window } => {
+                        tap.log(&[format!(
+                            "⚠ {}: interrupting the agent to hand back",
+                            stopped(&why).1
+                        )]);
+                        return match cancel_turn(cx, sid, cancelling, response.as_mut()).await {
+                            Some(Ok(_)) => hand_back(link, stop, &why, text, window).await,
+                            _ => Ended::stopped(&why, false),
+                        };
+                    }
+                },
+            }
+        };
+    }
+    ended
 }
 
 /// After the task's turn ENDED well: if the agent left no output that the
@@ -2472,7 +2590,14 @@ async fn setup(
         |what: &str, e: agent_client_protocol::Error| Ended::failure(format!("{what} failed: {e}"));
     // fs and terminal are left unadvertised (the defaults), so agents use
     // their own tools inside the sandbox; ACP v2 drops them anyway.
+    // opencode reports its child sessions to a client that asks: when
+    // their work ends, which the session waits for (`await_children`).
+    let capabilities = ClientCapabilities::new().meta(Map::from_iter([(
+        digest::CHILD_SESSION_UPDATES.to_owned(),
+        json!(true),
+    )]));
     let init = InitializeRequest::new(ProtocolVersion::V1)
+        .client_capabilities(capabilities)
         .client_info(Implementation::new(CLIENT_NAME, env!("CARGO_PKG_VERSION")));
     let initialized = cx
         .send_request(init)

@@ -1121,6 +1121,20 @@ fn requests_not_taken(requests: &AgentFile) -> Option<String> {
     }
 }
 
+/// Why nothing is taken from a session that ended with subagent sessions
+/// of the agent's still running (`RunResult::open_children`): what they
+/// left in the working tree is half done, and nothing the agent wrote
+/// accounts for it.
+fn unfinished_subagents(harness: Option<&RunResult>) -> Option<String> {
+    let open = harness?.open_children;
+    (open > 0).then(|| {
+        format!(
+            "{open} subagent session(s) were still running when the session ended: \
+             none of its requests is taken, nor a change"
+        )
+    })
+}
+
 struct Git<'a> {
     runner: &'a dyn Runner,
     dir: &'a str,
@@ -2079,7 +2093,9 @@ fn collect_change(request: &Request<'_>, source: &Checkout) -> Result<Change> {
     // outcome is still the agent's report, and is saved.
     let requests = read_agent_file(runner, &request.home.join(AGENT_OUTPUTS), MAX_OUTPUTS_BYTES);
     // Refused before making any fallback carrier, a replacement's included.
-    if let Some(why) = requests_not_taken(&requests) {
+    if let Some(why) =
+        requests_not_taken(&requests).or_else(|| unfinished_subagents(request.harness))
+    {
         let mut text = serde_json::to_string(&outcome).context("writing the outcome")?;
         text.push('\n');
         write(&request.run_dir.join(OUTCOME_FILE), text.as_bytes())?;
@@ -2576,6 +2592,7 @@ mod tests {
             handed_back: false,
             reminded: false,
             no_handback: false,
+            open_children: 0,
             item_watch_failed: false,
             stalls: 0,
             stall_retries: 0,
@@ -5235,6 +5252,50 @@ mod tests {
                 .unwrap_or_default();
             names.sort();
             assert_eq!(names, *handed_back, "{name}");
+        }
+    }
+
+    /// A session that ended with subagents still running, at a limit
+    /// or not, hands back neither the change nor the requests: what the
+    /// subagents left is half done.
+    #[test]
+    fn unfinished_subagents_hand_back_nothing() {
+        let pull = policy(Kind::Branch, pull_requests());
+        for (result, open_children) in [
+            (Outcome::Timeout, 0),
+            (Outcome::Timeout, 2),
+            (Outcome::Success, 1),
+        ] {
+            let home = Home::new();
+            sh(&home.checkout.dir, "echo two >> a.txt");
+            std::fs::write(
+                home.path(AGENT_OUTPUTS),
+                "{\"type\":\"noop\",\"message\":\"m\"}\n",
+            )
+            .unwrap();
+            let harness = RunResult {
+                open_children,
+                ..harness(result, None)
+            };
+            let change =
+                home.collect_with_harness(&pull, &config::Commit::default(), Some(&harness));
+            let case = format!("{result:?} with {open_children} running");
+            if open_children == 0 {
+                assert!(change.handed_back_patch(), "{case}");
+                assert_eq!(change.requests_dropped, None, "{case}");
+                continue;
+            }
+            let why = format!(
+                "{open_children} subagent session(s) were still running when the session \
+                 ended: none of its requests is taken, nor a change"
+            );
+            assert!(!change.handed_back_patch(), "{case}");
+            assert_eq!(change.requests_dropped.as_deref(), Some(why.as_str()));
+            assert_eq!(
+                change.dropped.as_deref(),
+                Some(format!("changes dropped: {why}").as_str())
+            );
+            assert!(!home.path("safe-outputs").exists(), "{case}");
         }
     }
 

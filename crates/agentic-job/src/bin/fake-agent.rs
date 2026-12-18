@@ -41,6 +41,9 @@
 //!  {"cost": {"usd": 0.01}},
 //!  {"task": "Review the change"},
 //!  {"task_pending": "Review still running"},
+//!  {"subagent": {"id": "child-1", "description": "Review the change"}},
+//!  {"child": {"id": "child-1", "status": "completed"}},
+//!  {"after_turn": [{"sleep": 0.5}, {"say": "text"}]},
 //!  "compact",
 //!  {"context": {"used": 24000, "size": 32768}},
 //!  {"sleep": 1.5},
@@ -54,9 +57,13 @@
 //! ```
 //!
 //! A `task` is a subagent's tool call as opencode reports one, done at
-//! once; `task_pending` leaves it open. A `compact` is a compaction of its
-//! context as Vibe 2.26.1 reports one, and a `context` a `usage_update` of
-//! the context's size.
+//! once; `task_pending` leaves it open. A `subagent` is one as opencode
+//! 2.6.4 reports it: the call is done at once, and the child session it
+//! started is running until a `child` step says otherwise. Steps in
+//! `after_turn` are played once the turn is answered, with no prompt, as
+//! opencode wakes its agent when a subagent finishes. A `compact` is a
+//! compaction of its context as Vibe 2.26.1 reports one, and a `context` a
+//! `usage_update` of the context's size.
 //! A `sleep` (seconds) ends early when the client cancels the turn.
 //! A `stop` ends the turn there with that stop reason, even after a
 //! cancel, as an agent whose last reply was complete when the cancel
@@ -90,6 +97,7 @@ use std::time::{Duration, Instant};
 
 use agentic_job::run::agent::{FAKE_LOG_DIR, GITHUB_TOKEN_VAR};
 use agentic_job::run::launch::github_token;
+use agentic_job::session::digest;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -143,7 +151,7 @@ const REJECT: &str = "reject";
 /// claude-agent-acp's request that puts a message into the running turn.
 const STEER_METHOD: &str = "_session/steering";
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Step {
     Say(String),
@@ -166,6 +174,20 @@ enum Step {
     },
     Task(String),
     TaskPending(String),
+    /// opencode 2.x's background subagent: its call, done at once, and
+    /// the child session it started, still running.
+    Subagent {
+        id: String,
+        description: String,
+    },
+    /// A status of the child session ID, as opencode 2.x reports it.
+    Child {
+        id: String,
+        status: String,
+    },
+    /// Steps played once the turn is answered, with no prompt: as
+    /// opencode wakes its agent for a background subagent's result.
+    AfterTurn(Vec<Step>),
     /// Replay native ACP tool-call transitions, including streamed arguments.
     Update(Value),
     Compact,
@@ -285,6 +307,8 @@ struct Conn {
     fail: Option<(i32, String)>,
     /// The MCP servers `session/new` gave it.
     mcp_servers: Vec<Value>,
+    /// What to play once the turn is answered (`after_turn`).
+    after: Vec<Step>,
 }
 
 impl Conn {
@@ -312,6 +336,7 @@ impl Conn {
             finish: None,
             fail: None,
             mcp_servers: Vec::new(),
+            after: Vec::new(),
         }
     }
 
@@ -466,6 +491,9 @@ fn serve(conn: &mut Conn, mode: &Mode) -> Result<()> {
                 if let Some(status) = conn.finish {
                     std::process::exit(status);
                 }
+                for (i, step) in std::mem::take(&mut conn.after).iter().enumerate() {
+                    play(conn, &format!("after-{i}"), step, &cwd, &|s| s.to_owned())?;
+                }
             }
             // Answered as it arrived.
             Some(STEER_METHOD) => {}
@@ -551,6 +579,15 @@ fn prompt(conn: &mut Conn, mode: &Mode, turn: usize, cwd: &Path, model: &str) ->
     Ok(stop.to_owned())
 }
 
+/// The STATUS of the child session ID, titled TITLE.
+fn child_status(conn: &Conn, id: &str, title: &str, status: &str) {
+    conn.send(
+        json!({"jsonrpc": "2.0", "method": digest::CHILD_UPDATE, "params": {
+        "rootSessionId": SESSION, "childSessionId": id, "parentSessionId": SESSION,
+        "depth": 1, "title": title, "type": "status", "status": status}}),
+    );
+}
+
 fn cost_update(usd: f64) -> Value {
     json!({"sessionUpdate": "usage_update", "used": 0, "size": 0,
         "cost": {"amount": usd, "currency": "USD"}})
@@ -606,6 +643,33 @@ fn play(
                     "title": description, "status": "completed"}),
                 );
             }
+            return Ok(());
+        }
+        Step::Subagent {
+            id: child,
+            description,
+        } => {
+            let mut update = json!({"sessionUpdate": "tool_call", "toolCallId": id,
+                "name": "subagent", "title": "subagent", "kind": "think", "status": "pending",
+                "rawInput": {}});
+            conn.update(update.clone());
+            update["sessionUpdate"] = json!("tool_call_update");
+            update["status"] = json!("in_progress");
+            update["rawInput"] = json!({"agent": "general", "description": description});
+            conn.update(update.clone());
+            child_status(conn, child, description, "created");
+            update["status"] = json!("completed");
+            update["rawOutput"] = json!({"metadata": {"sessionID": child, "status": "running"}});
+            conn.update(update);
+            child_status(conn, child, description, "running");
+            return Ok(());
+        }
+        Step::Child { id: child, status } => {
+            child_status(conn, child, child, status);
+            return Ok(());
+        }
+        Step::AfterTurn(steps) => {
+            conn.after.extend(steps.iter().cloned());
             return Ok(());
         }
         Step::Compact => {
@@ -738,6 +802,9 @@ fn play(
         | Step::Cost { .. }
         | Step::Task(_)
         | Step::TaskPending(_)
+        | Step::Subagent { .. }
+        | Step::Child { .. }
+        | Step::AfterTurn(_)
         | Step::Update(_)
         | Step::Compact
         | Step::Context { .. }

@@ -1061,7 +1061,10 @@ mod tests {
     /// `tests/data/transcripts` is cgwalters-forge/cgwalters-devspace-sandbox
     /// at df1e867bb551ed8e36bd535f6d304a0861f54913, `harness/tests/fixtures`,
     /// without the old runner proxy's `token-usage.jsonl`, which nothing
-    /// reads now.
+    /// reads now. `opencode-2` is this session's run of opencode 2.6.4
+    /// against a scripted Responses API stub on loopback: a subagent that
+    /// ends after the turn that started it. Its temporary paths are
+    /// replaced with neutral ones.
     #[test]
     fn recorded_runs() {
         use crate::run::summary::{Inputs, Measured, read_jsonl, summarize};
@@ -1077,6 +1080,9 @@ mod tests {
             tools: &'static [(&'static str, u64, u64)],
             /// The failure other than tool errors.
             failure: Option<(&'static str, &'static str)>,
+            /// The old tree's mock run, which ends with its own words and
+            /// prints the canary.
+            mock: bool,
         }
         let cases = [
             Case {
@@ -1084,24 +1090,35 @@ mod tests {
                 result: "success",
                 tools: &[("Bash", 4, 2), ("Read", 1, 0), ("Write", 2, 0)],
                 failure: None,
+                mock: true,
             },
             Case {
                 dir: "opencode",
                 result: "success",
                 tools: &[("bash", 4, 2), ("read", 1, 0), ("write", 2, 0)],
                 failure: None,
+                mock: true,
+            },
+            Case {
+                dir: "opencode-2",
+                result: "success",
+                tools: &[("subagent", 1, 0)],
+                failure: None,
+                mock: false,
             },
             Case {
                 dir: "claude-timeout",
                 result: "timeout",
                 tools: &[("Bash", 1, 0)],
                 failure: Some(("timeout", "hit the timeout")),
+                mock: true,
             },
             Case {
                 dir: "claude-budget",
                 result: "budget",
                 tools: &[("Bash", 2, 0), ("Read", 1, 0)],
                 failure: Some(("budget", "over budget: more than 2 tool calls")),
+                mock: true,
             },
         ];
         for c in cases {
@@ -1204,7 +1221,7 @@ mod tests {
                 session
                     .full
                     .contains("\n### Assistant\n\nDone&#58; the mock run finished&#46;\n"),
-                c.failure.is_none(),
+                c.mock && c.failure.is_none(),
                 "{dir}"
             );
             assert_eq!(
@@ -1213,7 +1230,19 @@ mod tests {
                 "{dir}"
             );
             assert!(!session.full.contains(CANARY), "{dir}");
-            assert_eq!(redactor.count() > 0, c.failure.is_none(), "{dir}");
+            assert_eq!(redactor.count() > 0, c.mock && c.failure.is_none(), "{dir}");
+            if !c.mock {
+                // The subagent's start and end, and the turn after it.
+                let mut digest = crate::session::digest::Digest::new();
+                for record in &records {
+                    if let Some(msg) = &record.msg {
+                        digest.feed(record.ts, record.dir, msg);
+                    }
+                }
+                assert_eq!(digest.task_counts(&[]), (1, 0), "{dir}");
+                assert_eq!(digest.open_children(), 0, "{dir}");
+                assert!(session.full.contains("LEAD DONE after child"), "{dir}");
+            }
         }
     }
 
