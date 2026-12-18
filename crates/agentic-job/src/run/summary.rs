@@ -524,12 +524,15 @@ pub fn summarize(inputs: &Inputs) -> Value {
         "handed_back".into(),
         json!(inputs.result.is_some_and(|r| r.handed_back)),
     );
-    // Whether the agent ended its turn without the output the run
-    // requires and was reminded of it once.
+    // Whether the agent was reminded once after its task's turn, and of
+    // what: missing output, a command still running, or both.
     s.insert(
         "reminded".into(),
         json!(inputs.result.is_some_and(|r| r.reminded)),
     );
+    if let Some(reminder) = inputs.result.and_then(|r| r.reminder) {
+        s.insert("reminder".into(), json!(reminder));
+    }
     // How often the task's turn stalled, and was sent again after one.
     s.insert(
         "stalls".into(),
@@ -804,10 +807,18 @@ pub fn markdown(s: &Value) -> String {
         out.extend([String::new(), format!("{stopped}: {handed_back}.")]);
     }
     if s["reminded"] == true {
+        // A result from before reminders had causes was only ever for
+        // missing output.
+        let why = match s["reminder"].as_str() {
+            Some("command") => "with a command still running",
+            Some("output_and_command") => {
+                "without its required output and with a command still running"
+            }
+            _ => "without its required output",
+        };
         out.extend([
             String::new(),
-            "The agent ended its turn without its required output and was reminded once."
-                .to_owned(),
+            format!("The agent ended its turn {why} and was reminded once."),
         ]);
     }
     if let Some(stalls) = s["stalls"].as_u64().filter(|n| *n > 0) {
@@ -1083,8 +1094,8 @@ pub fn markdown(s: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::Limits;
     use crate::session::digest::Dir;
+    use crate::session::{Limits, Reminder};
 
     fn measured() -> Measured {
         Measured {
@@ -1142,6 +1153,7 @@ mod tests {
             },
             handed_back,
             reminded: false,
+            reminder: None,
             no_handback: false,
             item_watch_failed: false,
             stalls: 0,
@@ -2000,20 +2012,43 @@ Replaced 3 inference address or agent-facing token occurrence(s) in the hand-bac
     fn a_reminder_and_a_missing_log_are_said() {
         let records = initialize();
         let mut measured = measured();
-        let reminded = RunResult {
+        let reminded = |reminder| RunResult {
             reminded: true,
-            ..result(Outcome::Failure, Some("no output"), false)
+            reminder,
+            ..result(Outcome::Success, None, false)
         };
+        let missing_log = json!({"dir": "~/.claude/debug", "missing": true});
+        // (the result, its agent's logs, and why it says the agent was
+        // reminded, if it does)
         for (result, logs, said) in [
             (
                 result(Outcome::Success, None, false),
                 measured.agent_logs.clone(),
-                false,
+                None,
+            ),
+            // A result from before reminders had causes.
+            (
+                RunResult {
+                    reminded: true,
+                    ..result(Outcome::Failure, Some("no output"), false)
+                },
+                missing_log.clone(),
+                Some("without its required output and"),
             ),
             (
-                reminded,
-                json!({"dir": "~/.claude/debug", "missing": true}),
-                true,
+                reminded(Some(Reminder::Output)),
+                missing_log.clone(),
+                Some("without its required output and"),
+            ),
+            (
+                reminded(Some(Reminder::Command)),
+                missing_log.clone(),
+                Some("with a command still running and"),
+            ),
+            (
+                reminded(Some(Reminder::OutputAndCommand)),
+                missing_log,
+                Some("without its required output and with a command still running and"),
             ),
         ] {
             measured.agent_logs = logs;
@@ -2024,12 +2059,20 @@ Replaced 3 inference address or agent-facing token occurrence(s) in the hand-bac
                 outcome: &json!({}),
                 usage: None,
             });
-            assert_eq!(s["reminded"], said);
+            assert_eq!(s["reminded"], said.is_some());
             let md = markdown(&s);
-            assert_eq!(md.contains("was reminded once"), said, "{md}");
+            assert_eq!(md.contains("was reminded once"), said.is_some(), "{md}");
+            if let Some(why) = said {
+                assert!(
+                    md.contains(&format!(
+                        "The agent ended its turn {why} was reminded once."
+                    )),
+                    "{md}"
+                );
+            }
             assert_eq!(
                 md.contains("The agent left no log in `~/.claude/debug`."),
-                said,
+                said.is_some(),
                 "{md}"
             );
         }

@@ -157,12 +157,13 @@ the run fails. An incomplete [checkpoint](safe-outputs.md#ready-or-draft) stays
 incomplete even if the turn ends normally.
 
 After a non-listening task turn, the harness can also use that same reminder to
-ask the agent to wait in the foreground for new members of its process group.
-The scan only sees members visible in `/proc`; host policy may hide orphaned
-commands. The reminder uses the run's existing limits. If the agent ends a
-wait-only reminder badly (a prompt error, a refusal, its own turn limit) and the
-task's output still passes, the task's result stands and the harness logs why
-the reminder ended. The run's own limits still end the run.
+ask the agent to finish or stop new members of its process group. The scan only
+sees members visible in `/proc`; host policy may hide orphaned commands. When
+the task's output already passes, or none is required, the task's result is
+settled first and the reminder only advises: it is cancelled near the run's
+limits, and however it ends (an answer, an error, a stop reason, the agent
+exiting or a limit) the result stands unless the output no longer passes, in
+which case the run fails. The harness logs why the reminder ended.
 
 ## Updates of the run's item
 

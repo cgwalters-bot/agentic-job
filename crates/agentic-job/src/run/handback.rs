@@ -2575,6 +2575,7 @@ mod tests {
             },
             handed_back: false,
             reminded: false,
+            reminder: None,
             no_handback: false,
             item_watch_failed: false,
             stalls: 0,

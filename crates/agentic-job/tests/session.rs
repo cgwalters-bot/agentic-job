@@ -3397,6 +3397,12 @@ fn a_turn_that_ends_with_a_command_running() {
         }
         assert_eq!(r.result["stop_reason"], "end_turn", "{}", r.log);
         assert_eq!(r.result["reminded"], reminded, "{}", r.log);
+        let reminder = match (reminded, output) {
+            (false, _) => Value::Null,
+            (true, None) => json!("command"),
+            (true, Some(_)) => json!("output_and_command"),
+        };
+        assert_eq!(r.result["reminder"], reminder, "{}", r.result);
         assert_eq!(r.result["no_handback"], output.is_some(), "{}", r.log);
         assert_eq!(r.notices(), if reminded { &["reminder"][..] } else { &[] });
         if reminded {
@@ -3451,31 +3457,53 @@ fn fake_agent_reaps_finished_background_commands() {
     assert!(r.path("work/reaped").exists(), "{}", r.log);
 }
 
-/// However the agent ends a reminder that only asked it to wait, the
-/// completed task stands while its output does.
+/// A reminder that only asked the agent to wait advises: however its turn
+/// ends, the completed task stands while its output does, and a run whose
+/// agent removed its output in it fails.
 #[test]
-fn a_wait_reminder_the_agent_ends_badly() {
+fn a_wait_reminder_cannot_undo_a_completed_task() {
     const OUTPUT: &str = "work/output.txt";
     let mut steps: Vec<Value> = serde_json::from_str(START_COMMAND).unwrap();
     steps.push(
         json!({"write": {"title": "Write", "path": "{cwd}/output.txt", "content": "noop\n"}}),
     );
     let script = json!(steps).to_string();
-    // (how the agent ends the reminder, what it says, and the run's exit
-    // code and outcome once the agent has removed its output)
-    for (end, said, code, outcome) in [
+    // (how the agent ends the reminder, what the log says of it, the run's
+    // timeout, and its exit code and outcome once the agent has removed
+    // its output)
+    for (end, said, timeout_s, code, outcome) in [
+        (json!({"say": "Done."}), None, 60, 1, "failure"),
         (
             json!({"fail": "HTTP 503: Service Unavailable"}),
-            "HTTP 503: Service Unavailable",
+            Some("wait reminder ended: session/prompt failed: HTTP 503: Service Unavailable"),
+            60,
             1,
             "failure",
         ),
         // ACP's stop at the agent's own turn limit.
         (
             json!({"stop": "max_turn_requests"}),
-            "max_turn_requests",
+            Some("wait reminder ended: the agent stopped: max_turn_requests"),
+            60,
             3,
             "budget",
+        ),
+        // Its transport closes.
+        (
+            json!({"exit": 7}),
+            Some("wait reminder ended: "),
+            60,
+            1,
+            "failure",
+        ),
+        // An agent that never answers, nor its cancellation, until the
+        // run's time is nearly up.
+        (
+            json!({"execute": {"title": "Hang", "command": "sleep 600"}}),
+            Some("cancelling the reminder"),
+            5,
+            124,
+            "timeout",
         ),
     ] {
         for remove in [false, true] {
@@ -3491,7 +3519,7 @@ fn a_wait_reminder_the_agent_ends_badly() {
                 SCRIPT_AND_LATER,
                 Setup {
                     files: &[("script.json", &script), ("later.json", &later)],
-                    timeout_s: 60,
+                    timeout_s,
                     output: Some(OUTPUT),
                     ..Setup::default()
                 },
@@ -3502,28 +3530,32 @@ fn a_wait_reminder_the_agent_ends_badly() {
                 assert_result(&r, 0, "success");
                 assert_eq!(r.result["stop_reason"], "end_turn", "{}", r.log);
                 assert!(r.result["provider_error"].is_null(), "{}", r.result);
-                assert!(
-                    r.log.contains("wait reminder ended: ") && r.log.contains(said),
-                    "{}",
-                    r.log
-                );
             }
+            if let Some(said) = said {
+                assert!(r.log.contains(said), "{}", r.log);
+            }
+            // The reminder's turn is cut short near the limit, not after
+            // a cancellation's full grace.
+            assert!(
+                r.elapsed < Duration::from_secs(timeout_s + 15),
+                "took {:?}",
+                r.elapsed
+            );
             assert_eq!(r.path(OUTPUT).exists(), !remove, "{}", r.log);
             assert_eq!(r.result["reminded"], true, "{}", r.log);
+            assert_eq!(r.result["reminder"], "command", "{}", r.result);
             assert_eq!(r.notices(), &["reminder"]);
-            assert!(
-                r.log.contains(said) || r.result["message"].to_string().contains(said),
-                "{}\n{}",
-                r.log,
-                r.result
-            );
-            assert!(
-                r.result["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("command still running")),
-                "{}",
-                r.result
-            );
+            // No session is left to look for commands after the agent
+            // exits.
+            if end["exit"].is_null() {
+                assert!(
+                    r.result["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("command still running")),
+                    "{}",
+                    r.result
+                );
+            }
         }
     }
 }
