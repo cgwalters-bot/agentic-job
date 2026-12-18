@@ -18,7 +18,7 @@ use std::path::Path;
 use std::process::Command;
 
 use agentic_job::run::agent::{self, CLAUDE_QUIET, Kind};
-use agentic_job::run::launch::OPENCODE_SWITCHES;
+use agentic_job::run::launch::{OPENCODE_SWITCHES, opencode_home};
 use serde_json::Value;
 
 fn worker() -> agentic_job::config::Subagent {
@@ -153,15 +153,25 @@ fn pinned_opencode_finds_the_skills() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, hostile).unwrap();
     }
+    // Skills the home already held, where other agents read them, which
+    // the managed home must leave unread.
+    let inherited = "---\nname: inherited\ndescription: HOME_CANARY\n---\nHOME_CANARY\n";
+    for dir in [".agents", ".claude"] {
+        let path = home.join(dir).join("skills/inherited/SKILL.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, inherited).unwrap();
+    }
     let command = |args: &[&str]| {
         let mut command = Command::new(&opencode);
+        let (name, value) = opencode_home(&home);
         command
             .args(args)
             .current_dir(&work)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", &home)
-            .envs(OPENCODE_SWITCHES.iter().copied());
+            .envs(OPENCODE_SWITCHES.iter().copied())
+            .env(name, value);
         command
     };
     // 2.x lists its skills only as the commands of an ACP session.
@@ -182,10 +192,14 @@ fn pinned_opencode_finds_the_skills() {
             .any(|skill| skill["name"] == "implement" && skill["description"] == description),
         "no skill implement described {description:?}: {skills:?}"
     );
-    assert!(
-        !format!("{skills:?}").contains("PROJECT_CANARY"),
-        "{skills:?}"
-    );
+    for canary in ["PROJECT_CANARY", "HOME_CANARY"] {
+        assert!(!format!("{skills:?}").contains(canary), "{skills:?}");
+    }
+    // Which it would offer from the home HOME names.
+    let mut unmoved = command(&["acp"]);
+    unmoved.env_remove(opencode_home(&home).0);
+    let skills = acp_commands(unmoved, &work);
+    assert!(format!("{skills:?}").contains("HOME_CANARY"), "{skills:?}");
     // Without `--standalone`, it would start a lasting background service.
     let agents = json(&mut command(&["debug", "agents", "--standalone"]));
     let agent = |id: &str| {

@@ -1224,21 +1224,29 @@ The broker must implement the
   caller's, with these pins deprecated in stages that change nothing
   for a caller yet ([who installs the agents](sandbox.md#who-installs-the-agents)).
   A brokered agent with a budget accepts `max-requests: "0"`, but then
-  the run has no request cap.
+  the run has no request cap; OpenCode 2.x does not (below).
 
     `opencode-ai@1.18.35` stays pinned for a caller that names it in
     `setup.agents`. OpenCode 2.x keeps its credentials in its database
     (`opencode.db`, and its write-ahead log) and its background service's
     password in `service.json`: gate admission refuses a home holding any of
-    them. Its subagents always run in the background. Each child session
-    counts against `max-tasks`, whether a `subagent` call, a subagent or a
-    Code Mode script started it, and the agent's own calls to configured
-    workers against `max-worker-tasks` (a worker that a subagent or script
-    starts counts only against `max-tasks`). A task's turn that ends with a
-    subagent still running is not the end of the run: the run waits for it
-    and sends the agent a turn for its result. A session that ends with a
-    subagent still running, at a limit or in a listening session, hands back
-    nothing, since that subagent's work is unfinished.
+    them. Its subagents always run in the background. Each `subagent` call
+    of the agent's, a follow-up to a running subagent included, counts
+    against `max-tasks`, and so does each child session that no such call
+    started, such as one a subagent or a Code Mode script started; the
+    agent's own calls to configured workers count against
+    `max-worker-tasks` (a worker that a subagent or script starts counts
+    only against `max-tasks`). A task's turn, or the reminder's, that ends
+    with a subagent still running is not the end of the run: the run waits
+    for it and sends the agent a turn for its result. A session that ends
+    with a subagent still running, at a limit or in a listening session,
+    hands back nothing, since that subagent's work is unfinished. Since
+    2.x reports what its subagents spent only as a turn ends, a run of it
+    with a budget also needs `max-requests`. It refuses a prompt during a
+    turn, so the run's notices and the item's updates reach it by
+    `_session/steering`, which it says it takes. It reads skills from
+    `~/.agents/skills` whatever its switches say, so the launcher points
+    the home it reads them from at an empty directory.
 
     `agent: vibe` installs `mistral-vibe==2.26.1` into a root-owned Python
     virtual environment before hardening; it does not use the `npm` input.

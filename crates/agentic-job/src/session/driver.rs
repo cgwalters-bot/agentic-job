@@ -2,9 +2,12 @@
 //! goes.
 //!
 //! The session is the task's prompt turn, and what the run's budget
-//! (`budget`) adds to it: notices, sent as prompts of their own while the
-//! turn runs, to the agents that queue them behind the step they are on
-//! (`AgentSpec::notices`; another would end its turn for one); then, near
+//! (`budget`) adds to it: notices, sent while the turn runs to the agents
+//! that take them (`AgentSpec::notices`; another would end its turn for
+//! one), into the turn by `_session/steering` where the agent says at
+//! `initialize` that it takes that (opencode 2.x, which refuses a second
+//! prompt), and otherwise as prompts of their own, which the agent queues
+//! behind the step it is on (opencode 1.x); then, near
 //! a limit, a `session/cancel` of the turn and one more prompt turn in
 //! which the agent hands back; and at the limit a last `session/cancel`.
 //!
@@ -32,7 +35,8 @@
 //!
 //! With a watch of the run's item (`Options::watch`, `steer`), what changes
 //! there is sent into whatever turn is running, by `_session/steering` to
-//! an agent that takes it and otherwise as a notice is; never as a prompt
+//! an agent that takes it (by its entry, or as it says at `initialize`)
+//! and otherwise as a notice is; never as a prompt
 //! that would end the turn, and never to start one.
 //!
 //! An agent whose entry has a `stall-timeout` (`AgentSpec::stall_timeout`)
@@ -1476,7 +1480,7 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
         stalls,
         resends,
     } = signals;
-    let (sid, model_option) = tokio::select! {
+    let (sid, model_option, steering) = tokio::select! {
         r = setup(&cx, task) => match r {
             Ok(started) => started,
             Err(ended) => return ended,
@@ -1498,7 +1502,7 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
         sid: &sid,
         cancelling: &cancelling,
         notices: task.notices,
-        steering: task.steering,
+        steering: task.steering || steering,
         first_request_deadline: task.first_request_deadline,
     };
     if task.wait_for_client {
@@ -1628,19 +1632,7 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
                 return stop_turn(&cx, tap, &sid, &cancelling, why, response.as_mut(), output).await;
             }
             Some(nudge) = nudges.recv() => match nudge {
-                // An agent that would end its turn for a prompt sent
-                // during it goes without: it is still interrupted to hand
-                // back.
-                Nudge::Notice { .. } if !task.notices => {}
-                // The others take it as a message for the model's next
-                // step; its answer comes with the turn's, and one that
-                // refuses it only goes without (the digest says).
-                Nudge::Notice { label, text } => {
-                    let answer = cx.send_request(notice_prompt(&sid, &label, text)).block_task();
-                    tokio::spawn(async move {
-                        let _ = answer.await;
-                    });
-                }
+                Nudge::Notice { label, text } => notice(&link, &label, text),
                 Nudge::HandBack { why, text, window } => break Next::HandBack(why, text, window),
                 Nudge::Item(seen) => from_item(&link, seen, true),
                 Nudge::Timed(timed) => on_time(&link, timed, true),
@@ -1658,13 +1650,10 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
                     });
                 }
             }
-            // Queued as a notice is.
+            // Sent as a notice is.
             Some(text) = restated.recv() => {
                 tap.log(&["⚠ the agent's context was compacted: restating its task".to_owned()]);
-                let answer = cx.send_request(notice_prompt(&sid, LABEL_COMPACTION, text)).block_task();
-                tokio::spawn(async move {
-                    let _ = answer.await;
-                });
+                notice(&link, LABEL_COMPACTION, text);
             }
             // A client that attached during the task's turn is treated as
             // during its own turns.
@@ -1789,15 +1778,7 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
                         .await;
                 return match &task.output {
                     Some(check) if ended.outcome == Outcome::Success => {
-                        let ended = remind(&link, &mut stop, &mut nudges, check, ended).await;
-                        // The reminder's turn may have started subagents too.
-                        let reminded = ended.reminded;
-                        let ended =
-                            await_children(&link, &mut stop, &mut nudges, Some(check), ended).await;
-                        Ended {
-                            reminded: reminded || ended.reminded,
-                            ..ended
-                        }
+                        remind(&link, &mut stop, &mut nudges, check, ended).await
                     }
                     _ => ended,
                 };
@@ -1882,6 +1863,17 @@ fn on_time(link: &Link<'_>, timed: Timed, in_turn: bool) {
     let marks = meta(json!({"notice": timed.label}));
     let what = format!("the {} nudge", timed.label);
     into_turn(link, &what, marks, timed.text, in_turn);
+}
+
+/// A budget notice, or a restatement after a compaction, for the running
+/// turn, sent as an update of the run's item is. An agent that takes no
+/// notice (`AgentSpec::notices`) goes without: it is still interrupted to
+/// hand back.
+fn notice(link: &Link<'_>, label: &str, text: String) {
+    if link.notices {
+        let what = format!("the {label} notice");
+        into_turn(link, &what, meta(json!({"notice": label})), text, true);
+    }
 }
 
 /// Sends TEXT, marked with MARKS, into the running turn (IN_TURN), by
@@ -2138,11 +2130,12 @@ async fn found_by_stop(check: &OutputCheck) -> bool {
 /// every subagent in the background): their work is part of the task,
 /// and a run that ended here would hand back without it, or with it half
 /// written. The session waits for them to finish, and then sends a turn
-/// in which the agent takes up their results, until a turn ends with
-/// none running. opencode wakes the agent for those results itself, in a
-/// turn whose end ACP does not report; the turn sent ends with it. The
-/// limits hold meanwhile: near one the agent hands back, and at one the
-/// run ends, its result counting the subagents still running.
+/// in which the agent takes up their results (`own_turn`), until a turn
+/// ends with none running. opencode wakes the agent for those results
+/// itself, in a turn whose end ACP does not report; the turn sent ends
+/// with it. The limits hold meanwhile: near one the agent hands back, and
+/// at one the run ends, its result counting the subagents still running.
+/// OUTPUT is the check of what the run requires, as for `stop_turn`.
 async fn await_children(
     link: &Link<'_>,
     stop: &mut watch::Receiver<Option<Stop>>,
@@ -2150,15 +2143,10 @@ async fn await_children(
     output: Option<&OutputCheck>,
     mut ended: Ended,
 ) -> Ended {
-    let Link {
-        cx,
-        tap,
-        sid,
-        cancelling,
-        ..
-    } = *link;
+    let tap = link.tap;
     let mut heard = tap.heard();
-    while ended.outcome == Outcome::Success && tap.open_children() > 0 {
+    // A turn the limit ended has had its output checked (`stop_turn`).
+    while ended.outcome == Outcome::Success && stop.borrow().is_none() && tap.open_children() > 0 {
         tap.log(&[format!(
             "⚠ the agent's turn ended with {} subagent session(s) running: waiting for them",
             tap.open_children()
@@ -2190,46 +2178,68 @@ async fn await_children(
             "⚠ the agent's subagent sessions have finished: sending it a turn for their results"
                 .to_owned(),
         ]);
-        let request = notice_prompt(sid, LABEL_SUBAGENTS, SUBAGENTS_DONE.to_owned());
-        let mut response = std::pin::pin!(cx.send_request(request).block_task());
-        ended = loop {
-            tokio::select! {
-                biased;
-                r = &mut response => break prompt_result(r, tap),
-                why = wait_stop(stop) => {
-                    return stop_turn(cx, tap, sid, cancelling, why, response.as_mut(), output).await;
-                }
-                Some(nudge) = nudges.recv() => match nudge {
-                    Nudge::Notice { label, text } if link.notices => {
-                        let answer = cx.send_request(notice_prompt(sid, &label, text)).block_task();
-                        tokio::spawn(async move {
-                            let _ = answer.await;
-                        });
-                    }
-                    Nudge::Notice { .. } => {}
-                    Nudge::Item(seen) => from_item(link, seen, true),
-                    Nudge::Timed(timed) => on_time(link, timed, true),
-                    Nudge::HandBack { why, text, window } => {
-                        tap.log(&[format!(
-                            "⚠ {}: interrupting the agent to hand back",
-                            stopped(&why).1
-                        )]);
-                        return match cancel_turn(cx, sid, cancelling, response.as_mut()).await {
-                            Some(Ok(_)) => hand_back(link, stop, &why, text, window).await,
-                            _ => Ended::stopped(&why, false),
-                        };
-                    }
-                },
-            }
-        };
+        let text = SUBAGENTS_DONE.to_owned();
+        ended = own_turn(link, stop, nudges, LABEL_SUBAGENTS, text, output, true).await;
     }
     ended
 }
 
+/// A turn of the session's own after the task's, labelled LABEL, in which
+/// the agent is sent TEXT: the reminder, or the results of its subagents.
+/// It runs under the same limits as the task's turn: its item's updates,
+/// and the budget's notices where NOTICES, go into it as into that one
+/// (`into_turn`); near a limit it is interrupted for the agent to hand
+/// back, and at one it is ended (`stop_turn`, with OUTPUT).
+async fn own_turn(
+    link: &Link<'_>,
+    stop: &mut watch::Receiver<Option<Stop>>,
+    nudges: &mut mpsc::UnboundedReceiver<Nudge>,
+    label: &str,
+    text: String,
+    output: Option<&OutputCheck>,
+    notices: bool,
+) -> Ended {
+    let Link {
+        cx,
+        tap,
+        sid,
+        cancelling,
+        ..
+    } = *link;
+    let request = notice_prompt(sid, label, text);
+    let mut response = std::pin::pin!(cx.send_request(request).block_task());
+    loop {
+        tokio::select! {
+            biased;
+            r = &mut response => return prompt_result(r, tap),
+            why = wait_stop(stop) => {
+                return stop_turn(cx, tap, sid, cancelling, why, response.as_mut(), output).await;
+            }
+            Some(nudge) = nudges.recv() => match nudge {
+                Nudge::Notice { label, text } if notices => notice(link, &label, text),
+                Nudge::Notice { .. } => {}
+                Nudge::Item(seen) => from_item(link, seen, true),
+                Nudge::Timed(timed) => on_time(link, timed, true),
+                Nudge::HandBack { why, text, window } => {
+                    tap.log(&[format!(
+                        "⚠ {}: interrupting the agent to hand back",
+                        stopped(&why).1
+                    )]);
+                    return match cancel_turn(cx, sid, cancelling, response.as_mut()).await {
+                        Some(Ok(_)) => hand_back(link, stop, &why, text, window).await,
+                        _ => Ended::stopped(&why, false),
+                    };
+                }
+            },
+        }
+    }
+}
+
 /// After the task's turn ENDED well: if the agent left no output that the
 /// run requires, one more turn in which it is reminded, under the same
-/// limits. A run whose agent still left none fails, rather than end well
-/// with nothing to show for it.
+/// limits, and then the subagents that turn started (`await_children`),
+/// whose work may be that output. A run whose agent still left none fails,
+/// rather than end well with nothing to show for it.
 async fn remind(
     link: &Link<'_>,
     stop: &mut watch::Receiver<Option<Stop>>,
@@ -2242,55 +2252,20 @@ async fn remind(
         Ok(Some(reason)) => reason,
         Err(stopped) => return stopped,
     };
-    let Link {
-        cx,
-        tap,
-        sid,
-        cancelling,
-        ..
-    } = *link;
-    tap.log(&[
+    link.tap.log(&[
         "⚠ the agent ended its turn without its required output: reminding it once".to_owned(),
     ]);
-    let request = notice_prompt(sid, LABEL_REMINDER, format!("{REMINDER}\n{reason}"));
-    let mut response = std::pin::pin!(cx.send_request(request).block_task());
-    let answer = loop {
-        tokio::select! {
-            biased;
-            r = &mut response => break prompt_result(r, tap),
-            why = wait_stop(stop) => {
-                break stop_turn(cx, tap, sid, cancelling, why, response.as_mut(), Some(check)).await;
-            }
-            Some(nudge) = nudges.recv() => match nudge {
-                // The reminder is all the agent is to do now; an update
-                // of its item is still new input to it.
-                Nudge::Notice { .. } => {}
-                Nudge::Item(seen) => from_item(link, seen, true),
-                Nudge::Timed(timed) => on_time(link, timed, true),
-                // Near a limit, as in the task's turn: interrupted, it is
-                // asked to hand back.
-                Nudge::HandBack { why, text, window } => {
-                    tap.log(&[format!(
-                        "⚠ {}: interrupting the agent to hand back",
-                        stopped(&why).1
-                    )]);
-                    let ended = match cancel_turn(cx, sid, cancelling, response.as_mut()).await {
-                        Some(Ok(_)) => hand_back(link, stop, &why, text, window).await,
-                        _ => Ended::stopped(&why, false),
-                    };
-                    return Ended {
-                        reminded: true,
-                        ..ended
-                    };
-                }
-            },
-        }
-    };
+    let text = format!("{REMINDER}\n{reason}");
+    // The reminder is all the agent is to do now; an update of its item is
+    // still new input to it.
+    let answer = own_turn(link, stop, nudges, LABEL_REMINDER, text, Some(check), false).await;
+    let answer = await_children(link, stop, nudges, Some(check), answer).await;
     let reminded = Ended {
         reminded: true,
         ..answer
     };
-    if reminded.outcome != Outcome::Success {
+    // A turn the limit ended has had its output checked (`stop_turn`).
+    if reminded.outcome != Outcome::Success || stop.borrow().is_some() {
         return reminded;
     }
     match has_output(check, stop).await {
@@ -2364,7 +2339,6 @@ async fn converse(
         tap,
         sid,
         cancelling,
-        notices,
         ..
     } = *link;
     let Conversation {
@@ -2474,13 +2448,7 @@ async fn converse(
                     return Talked::Ended(ended);
                 }
                 Some(nudge) = nudges.recv() => match nudge {
-                    Nudge::Notice { .. } if !notices => {}
-                    Nudge::Notice { label, text } => {
-                        let answer = cx.send_request(notice_prompt(sid, &label, text)).block_task();
-                        tokio::spawn(async move {
-                            let _ = answer.await;
-                        });
-                    }
+                    Nudge::Notice { label, text } => notice(link, &label, text),
                     Nudge::Item(seen) => from_item(link, seen, true),
                     Nudge::Timed(timed) => on_time(link, timed, true),
                     Nudge::HandBack { why, text, window } => {
@@ -2580,12 +2548,13 @@ where
     }
 }
 
-/// initialize, session/new and the model: the session's id and its model
-/// option, or how it failed.
+/// initialize, session/new and the model: the session's id, its model
+/// option and whether the agent says it takes `_session/steering`, or how
+/// it failed.
 async fn setup(
     cx: &ConnectionTo<Agent>,
     task: &Task<'_>,
-) -> Result<(SessionId, Option<ModelOption>), Ended> {
+) -> Result<(SessionId, Option<ModelOption>, bool), Ended> {
     let fail =
         |what: &str, e: agent_client_protocol::Error| Ended::failure(format!("{what} failed: {e}"));
     // fs and terminal are left unadvertised (the defaults), so agents use
@@ -2604,6 +2573,12 @@ async fn setup(
         .block_task()
         .await
         .map_err(|e| fail("initialize", e))?;
+    // opencode 2.x, which refuses a prompt sent during a turn, says so as
+    // claude-agent-acp does.
+    let steering = initialized.meta.as_ref().is_some_and(|meta| {
+        meta.get(steer::STEERING)
+            .is_some_and(|s| s["supported"] == true)
+    });
     // An agent that cannot take them would run without the tools the
     // task is about, or reach for them some other way.
     if !task.mcp_servers.is_empty() && !initialized.agent_capabilities.mcp_capabilities.http {
@@ -2676,7 +2651,7 @@ async fn setup(
             .await
             .map_err(|e| fail(&format!("setting {id} to {value}"), e))?;
     }
-    Ok((sid, model_option))
+    Ok((sid, model_option, steering))
 }
 
 /// The agent's model session config option, and the model it says the

@@ -39,8 +39,10 @@ steering = true
 stall-timeout = 600
 env = { ANTHROPIC_MODEL = "opus" }
 
-# opencode speaks ACP natively; its model is a session config option. A
-# prompt sent during a turn reaches the model at its next step.
+# opencode speaks ACP natively; its model is a session config option. 1.x
+# takes a prompt sent during a turn at the model's next step. 2.x refuses
+# one, and says at initialize that it takes `_session/steering`, by which
+# the session then sends its notices and the item's updates (driver.rs).
 # One of its model requests hung: a review sent nothing for 70 minutes
 # after its last tool call, and the proxy saw no request after it, until
 # the timeout (#2149). Its own tools have timeouts, and a tool call

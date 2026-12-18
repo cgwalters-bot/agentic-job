@@ -67,6 +67,24 @@ pub const OPENCODE_SWITCHES: &[(&str, &str)] = &[
     ("OPENCODE_DISABLE_DEFAULT_PLUGINS", "1"),
     ("OPENCODE_DISABLE_AUTOUPDATE", "1"),
 ];
+/// Moves the home in which opencode looks for home-level skills and
+/// instructions (`~/.agents`, `~/.claude`), and nothing else: its
+/// configuration and state stay where HOME puts them, and the agent's
+/// commands keep HOME. 2.x reads `~/.agents/skills` whatever
+/// `OPENCODE_DISABLE_EXTERNAL_SKILLS` says, and has no switch of its own
+/// for it; the variable is named for its tests, and `tests/skills.rs`
+/// checks that the pinned version still takes it.
+const OPENCODE_HOME_VAR: &str = "OPENCODE_TEST_HOME";
+/// Under HOME: the home opencode is shown, which nothing creates.
+const OPENCODE_HOME: &str = ".local/share/opencode/home";
+
+/// The variable, and its value for the sandbox user's HOME, that keeps
+/// opencode from the skills and instructions a home already held
+/// ([`OPENCODE_HOME_VAR`]).
+pub fn opencode_home(home: &Path) -> (&'static str, PathBuf) {
+    (OPENCODE_HOME_VAR, home.join(OPENCODE_HOME))
+}
+
 /// Selects an opencode configuration merged over the global one.
 const OPENCODE_CONFIG_VAR: &str = "OPENCODE_CONFIG";
 /// The variables `gh` takes a GitHub token from: only the run's is
@@ -187,6 +205,8 @@ fn environment(
             if foreground_only {
                 set("OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS", "false");
             }
+            let (name, value) = opencode_home(home);
+            env.insert(name.into(), value.into());
             // Where there is no profile, opencode's own choice of its
             // global configuration is left alone.
             let profile = home.join(OPENCODE_PROFILE_FILE);
@@ -414,6 +434,7 @@ mod tests {
             ("OPENCODE_DISABLE_DEFAULT_PLUGINS", "0"),
             ("OPENCODE_DISABLE_AUTOUPDATE", "0"),
             ("OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS", "true"),
+            ("OPENCODE_TEST_HOME", "/tmp/elsewhere"),
             ("ANTHROPIC_API_KEY", "ambient"),
             ("CLAUDE_CONFIG_DIR", "/tmp/x"),
             ("XDG_CONFIG_HOME", "/tmp/xdg"),
@@ -431,6 +452,10 @@ mod tests {
             ("OPENCODE_DISABLE_CLAUDE_CODE", "1"),
             ("OPENCODE_DISABLE_DEFAULT_PLUGINS", "1"),
             ("OPENCODE_DISABLE_AUTOUPDATE", "1"),
+            (
+                "OPENCODE_TEST_HOME",
+                "/home/agent/.local/share/opencode/home",
+            ),
         ]);
         let env = environment(
             Kind::Opencode,

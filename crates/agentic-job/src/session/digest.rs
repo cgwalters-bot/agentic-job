@@ -30,6 +30,9 @@ pub const CHILD_UPDATE: &str = "opencode/session/child_update";
 /// The statuses that end a child session's run of work; `created` and
 /// `running`, and any other, leave it running.
 const CHILD_ENDED: &[&str] = &["completed", "interrupted", "failed"];
+/// Where opencode 2.x's `subagent` call names a child session: in its
+/// input, one it continues; in its output's metadata, the one it started.
+const SESSION_ID: &str = "sessionID";
 /// The kinds both report one as; a shell command that happens to be
 /// titled "task" is not one.
 const TASK_KINDS: &[&str] = &["think", "other", ""];
@@ -69,10 +72,25 @@ pub struct ToolCall {
     first_title: String,
     /// It starts a subagent (TASK_TOOLS), as it was when first seen.
     task: bool,
+    /// The child session it started (`Child::call`).
+    child: Option<String>,
     pending: bool,
     raw_input: Value,
     raw_output: Value,
     content: Value,
+}
+
+/// A child session the agent reported ([`CHILD_UPDATE`]).
+#[derive(Debug)]
+struct Child {
+    /// Its work has not ended.
+    open: bool,
+    /// It is a child of the session's, not of another child.
+    own: bool,
+    /// The session's own subagent call that started it, by its index in
+    /// `calls`: the one that names it in its output, or until one does,
+    /// a call running as it started, for a child of the session's own.
+    call: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -88,13 +106,11 @@ impl Digest {
     /// including failed calls with absent/unknown targets. Legacy runs retain
     /// their original immediate counting behavior.
     ///
-    /// A child session counts as a task too, once, whichever way it was
-    /// started: the calls and the children are two counts of the same
-    /// tasks, and the larger is taken. A call that continues a child
-    /// starts none but still counts where calls are more, and a child a
-    /// subagent or a script started has no call of the session's; the
-    /// child's start arrives after its call, so neither is counted twice
-    /// meanwhile.
+    /// A child session ([`CHILD_UPDATE`]) counts as a task too, unless it
+    /// is one the session's own call started, which is counted as that
+    /// call (`Child::call`): a call that continues a child starts none and
+    /// counts all the same, and a child a subagent or a script started has
+    /// no call of the session's.
     pub fn task_counts(&self, names: &[String]) -> (usize, usize) {
         let calls = if names.is_empty() {
             self.tasks
@@ -104,12 +120,13 @@ impl Digest {
                 .filter(|call| call.task && !call.pending)
                 .count()
         };
-        (calls.max(self.children.len()), self.worker_tasks(names))
+        let unmatched = self.children.values().filter(|c| c.call.is_none()).count();
+        (calls + unmatched, self.worker_tasks(names))
     }
 
     /// The child sessions ([`CHILD_UPDATE`]) whose work has not ended.
     pub fn open_children(&self) -> usize {
-        self.children.values().filter(|open| **open).count()
+        self.children.values().filter(|c| c.open).count()
     }
 
     pub fn worker_tasks(&self, names: &[String]) -> usize {
@@ -155,9 +172,8 @@ pub struct Digest {
     pub denied: Vec<Denial>,
     /// The subagent tasks the agent started (TASK_TOOLS).
     pub tasks: usize,
-    /// The child sessions the agent reported ([`CHILD_UPDATE`]), by id,
-    /// with whether their work is still running.
-    children: HashMap<String, bool>,
+    /// The child sessions the agent reported ([`CHILD_UPDATE`]), by id.
+    children: HashMap<String, Child>,
     /// The latest run of finished tool calls that were the same call
     /// with the same result, for `limits.max-repeats`.
     pub repeats: Repeats,
@@ -271,6 +287,7 @@ impl ToolCall {
             title: String::new(),
             first_title: String::new(),
             task: false,
+            child: None,
             pending: false,
             raw_input: Value::Null,
             raw_output: Value::Null,
@@ -330,6 +347,12 @@ impl ToolCall {
             first_line(&self.title).to_owned()
         };
         self.summary = cut(&summary);
+    }
+
+    /// It continues a child session its input names (opencode 2.x's
+    /// follow-up to a subagent), and so starts none.
+    fn continues(&self) -> bool {
+        self.raw_input[SESSION_ID].is_string()
     }
 
     /// Its name, else its first title if that looks like a name, else its
@@ -579,12 +602,14 @@ impl Digest {
                     call.task = true;
                     self.tasks += 1;
                 }
+                self.claim(i);
                 self.tool_status(i, ts, update, out);
             }
             "tool_call_update" => {
                 let id = update["toolCallId"].as_str().unwrap_or_default();
                 if let Some(&i) = self.index.get(id) {
                     self.calls[i].merge(update);
+                    self.claim(i);
                     self.tool_status(i, ts, update, out);
                 }
             }
@@ -618,10 +643,67 @@ impl Digest {
         let open = !CHILD_ENDED.contains(&status);
         let title = params["title"].as_str().unwrap_or_default();
         self.flush_text(out);
-        match self.children.insert(id.to_owned(), open) {
-            None => out.push(cut(&format!("▶ subagent session started: {title}"))),
-            Some(true) if !open => out.push(cut(&format!("▶ subagent session {status}: {title}"))),
-            _ => {}
+        if let Some(child) = self.children.get_mut(id) {
+            if std::mem::replace(&mut child.open, open) && !open {
+                out.push(cut(&format!("▶ subagent session {status}: {title}")));
+            }
+            return;
+        }
+        // The call that says it started this child, or else, for a child
+        // of the session's own, the first of its calls running that may
+        // have: its start comes before the call's output names it.
+        let own = params["parentSessionId"] == params["rootSessionId"];
+        let call = (self.calls.iter())
+            .position(|c| c.child.as_deref() == Some(id))
+            .or_else(|| self.free_call().filter(|_| own));
+        if let Some(i) = call {
+            self.calls[i].child = Some(id.to_owned());
+        }
+        self.children
+            .insert(id.to_owned(), Child { open, own, call });
+        out.push(cut(&format!("▶ subagent session started: {title}")));
+    }
+
+    /// The first of the session's subagent calls running that may have
+    /// started a child of the session's own and has none yet.
+    fn free_call(&self) -> Option<usize> {
+        self.calls.iter().position(|c| {
+            c.task && !c.pending && c.end.is_none() && c.child.is_none() && !c.continues()
+        })
+    }
+
+    /// The child session the subagent call I names in its output as the
+    /// one it started, matched to it, in place of any other matched by
+    /// its timing alone (`child`), which goes to another call running
+    /// that may have started it: calls run side by side, and their
+    /// children may start in another order.
+    fn claim(&mut self, i: usize) {
+        let call = &self.calls[i];
+        let Some(named) = call.raw_output["metadata"][SESSION_ID].as_str() else {
+            return;
+        };
+        if !call.task || call.continues() || call.child.as_deref() == Some(named) {
+            return;
+        }
+        let named = named.to_owned();
+        let old = self.calls[i].child.take();
+        if let Some(child) = old.as_ref().and_then(|old| self.children.get_mut(old)) {
+            child.call = None;
+        }
+        if let Some(child) = self.children.get_mut(&named)
+            && let Some(j) = child.call.replace(i)
+        {
+            self.calls[j].child = None;
+        }
+        self.calls[i].child = Some(named);
+        if let Some(old) = old
+            && self.children.get(&old).is_some_and(|c| c.own)
+            && let Some(j) = self.free_call()
+        {
+            self.calls[j].child = Some(old.clone());
+            if let Some(child) = self.children.get_mut(&old) {
+                child.call = Some(j);
+            }
         }
     }
 
@@ -811,6 +893,8 @@ fn current_model(result: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use serde_json::json;
 
@@ -1259,8 +1343,10 @@ mod tests {
     }
 
     /// opencode 2.6.4's subagents, as it reports them: the `subagent`
-    /// call, which ends as its child starts, and the child's status in
-    /// `opencode/session/child_update`, which may end after the turn.
+    /// call, which ends as its child starts and names it, and the child's
+    /// status in `opencode/session/child_update`, which may end after the
+    /// turn. Each call is a task, and so is each child no call of the
+    /// session's started.
     #[test]
     fn child_sessions() {
         let call = |id: &str, status: &str, input: Value| {
@@ -1269,31 +1355,33 @@ mod tests {
                 "title": "subagent", "kind": "think", "status": status, "rawInput": input}),
             )
         };
-        let done = |id: &str| {
+        let done = |id: &str, child: &str| {
             update(
                 json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
-                "status": "completed", "rawOutput": {"metadata": {"sessionID": id}}}),
+                "status": "completed", "rawOutput": {"metadata": {"sessionID": child}}}),
             )
         };
-        let child = |id: &str, depth: u64, status: &str| {
+        let child = |id: &str, parent: &str, status: &str| {
             (
                 Dir::Recv,
                 json!({"jsonrpc": "2.0", "method": CHILD_UPDATE, "params": {"rootSessionId": "s",
-                    "childSessionId": id, "parentSessionId": "s", "depth": depth,
+                    "childSessionId": id, "parentSessionId": parent,
                     "title": format!("child {id}"), "type": "status", "status": status}}),
             )
         };
         let worker = json!({"agent": "worker", "description": "d", "prompt": "p"});
+        let general = json!({"agent": "general", "description": "d", "prompt": "p"});
         let workers = ["worker".to_owned()];
         // (message, tasks, worker tasks, open children)
         let steps = [
             (call("c1", "pending", json!({})), 0, 0, 0),
             (call("c1", "in_progress", worker.clone()), 1, 1, 0),
-            (child("a", 1, "created"), 1, 1, 1),
-            (child("a", 1, "running"), 1, 1, 1),
-            (done("c1"), 1, 1, 1),
+            // The child the call starts, before the call names it.
+            (child("a", "s", "created"), 1, 1, 1),
+            (child("a", "s", "running"), 1, 1, 1),
+            (done("c1", "a"), 1, 1, 1),
             // A subagent's own subagent has no call of the session's.
-            (child("b", 2, "created"), 2, 1, 2),
+            (child("b", "a", "created"), 2, 1, 2),
             // Its child's updates are not the session's tool calls.
             (
                 (
@@ -1306,24 +1394,34 @@ mod tests {
                 1,
                 2,
             ),
-            (child("b", 2, "failed"), 2, 1, 1),
-            // A follow-up to a child is a call that starts no child.
+            (child("b", "a", "failed"), 2, 1, 1),
+            // A follow-up to a child is a call that starts none: the lead
+            // created A, followed A up, and A created B.
             (
                 call("c2", "in_progress", json!({"sessionID": "a"})),
-                2,
-                1,
-                1,
-            ),
-            (
-                call("c3", "in_progress", json!({"sessionID": "a"})),
                 3,
                 1,
                 1,
             ),
-            (child("a", 1, "completed"), 3, 1, 0),
+            (child("a", "s", "completed"), 3, 1, 0),
             // Its later work runs again, and is no new task.
-            (child("a", 1, "running"), 3, 1, 1),
-            (child("a", 1, "interrupted"), 3, 1, 0),
+            (child("a", "s", "running"), 3, 1, 1),
+            (child("a", "s", "interrupted"), 3, 1, 0),
+            // A script's child, with no call of the session's starting one.
+            (child("s1", "s", "created"), 4, 1, 1),
+            // One that starts as a call does is taken for the call's until
+            // the call names its own.
+            (call("c3", "in_progress", general.clone()), 5, 1, 1),
+            (child("x", "s", "created"), 5, 1, 2),
+            (child("y", "s", "created"), 6, 1, 3),
+            (done("c3", "y"), 6, 1, 3),
+            // Calls side by side, whose children start in the other order.
+            (call("c4", "in_progress", general.clone()), 7, 1, 3),
+            (call("c5", "in_progress", general), 8, 1, 3),
+            (child("q", "s", "created"), 8, 1, 4),
+            (child("p", "s", "created"), 8, 1, 5),
+            (done("c5", "q"), 8, 1, 5),
+            (done("c4", "p"), 8, 1, 5),
         ];
         let mut d = Digest::new();
         let mut out = Vec::new();
@@ -1332,7 +1430,12 @@ mod tests {
             assert_eq!(d.task_counts(&workers), (tasks, worker_tasks), "step {i}");
             assert_eq!(d.open_children(), open, "step {i}");
         }
-        assert_eq!(d.task_counts(&[]), (3, 0));
+        assert_eq!(d.task_counts(&[]), (8, 0));
+        let unmatched: BTreeSet<&str> = (d.children.iter())
+            .filter(|(_, c)| c.call.is_none())
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(unmatched, BTreeSet::from(["b", "s1", "x"]));
         let children: Vec<&String> = out.iter().filter(|l| l.contains("session")).collect();
         assert_eq!(
             children,
@@ -1342,6 +1445,11 @@ mod tests {
                 "▶ subagent session failed: child b",
                 "▶ subagent session completed: child a",
                 "▶ subagent session interrupted: child a",
+                "▶ subagent session started: child s1",
+                "▶ subagent session started: child x",
+                "▶ subagent session started: child y",
+                "▶ subagent session started: child q",
+                "▶ subagent session started: child p",
             ]
         );
     }

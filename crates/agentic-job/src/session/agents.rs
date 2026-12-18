@@ -46,9 +46,9 @@ pub struct AgentSpec {
     pub env: BTreeMap<String, String>,
     /// The environment variable that selects the agent's model.
     pub model_env: Option<String>,
-    /// Whether the agent takes a `session/prompt` sent during a turn as a
-    /// message for the model's next step of that turn, which is how the
-    /// budget's notices reach it. Off unless the agent is known to: one
+    /// Whether the agent takes the budget's notices during a turn: as a
+    /// `session/prompt` for the model's next step of that turn, or by
+    /// steering (`steering`). Off unless the agent is known to: one
     /// that makes it a turn of its own answers the running turn as ended
     /// (claude-agent-acp does, with `end_turn`), and the run would stop
     /// there as if the task were done.
@@ -57,7 +57,9 @@ pub struct AgentSpec {
     /// Whether the agent takes ACP's `_session/steering` request, which
     /// puts a message into the running turn without ending it, as
     /// claude-agent-acp does: how the run's item's updates reach it
-    /// (`steer`). Preferred to `notices` where both are set.
+    /// (`steer`), and the budget's notices where `notices` is set too.
+    /// An agent that says at `initialize` that it takes it (opencode 2.x)
+    /// is steered without it.
     #[serde(default)]
     pub steering: bool,
     /// What the agent's last message of a turn starts with when it gave up

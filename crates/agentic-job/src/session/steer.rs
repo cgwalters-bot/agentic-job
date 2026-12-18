@@ -59,6 +59,10 @@ pub const LABEL_UPDATE: &str = "update";
 /// The ACP extension request that delivers a message into the running
 /// turn, as claude-agent-acp names it.
 pub const STEER_METHOD: &str = "_session/steering";
+/// The key of the `initialize` result's `_meta` under which an agent says
+/// it takes [`STEER_METHOD`] (`{"supported": true}`), as claude-agent-acp
+/// and opencode 2.x do.
+pub const STEERING: &str = "steering";
 /// What every update starts with, so that the agent can tell it from the
 /// task.
 pub const UPDATE_PREFIX: &str = "[item update]";

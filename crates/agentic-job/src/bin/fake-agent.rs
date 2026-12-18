@@ -18,8 +18,13 @@
 //! fake-agent script FILE [LATER]
 //!                          play the session in FILE, and for every prompt
 //!                          turn after the first the one in LATER (default:
-//!                          one line of text)
-//! fake-agent no-mcp FILE   play the session in FILE as an agent that does
+//!                          one line of text), or, where LATER is a list of
+//!                          sessions, each in turn and then the last
+//! fake-agent steered FILE LATER
+//!                          the same, as an agent that refuses a prompt
+//!                          during a turn and says at initialize that it
+//!                          takes `_session/steering`, as opencode 2.6.4
+//! fake-agent no-mcp FILE  play the session in FILE as an agent that does
 //!                          not take MCP servers over HTTP
 //! fake-agent fs            send fs/* and terminal/* requests the client
 //!                          doesn't advertise, expecting each answered
@@ -42,6 +47,8 @@
 //!  {"task": "Review the change"},
 //!  {"task_pending": "Review still running"},
 //!  {"subagent": {"id": "child-1", "description": "Review the change"}},
+//!  {"subagent": {"id": "child-1", "description": "Also X", "follow_up": true}},
+//!  {"child": {"id": "child-2", "status": "created", "parent": "child-1"}},
 //!  {"child": {"id": "child-1", "status": "completed"}},
 //!  {"after_turn": [{"sleep": 0.5}, {"say": "text"}]},
 //!  "compact",
@@ -59,7 +66,8 @@
 //! A `task` is a subagent's tool call as opencode reports one, done at
 //! once; `task_pending` leaves it open. A `subagent` is one as opencode
 //! 2.6.4 reports it: the call is done at once, and the child session it
-//! started is running until a `child` step says otherwise. Steps in
+//! started, or sent a `follow_up`, is running until a `child` step says
+//! otherwise; a `child` with a `parent` is that child session's own. Steps in
 //! `after_turn` are played once the turn is answered, with no prompt, as
 //! opencode wakes its agent when a subagent finishes. A `compact` is a
 //! compaction of its context as Vibe 2.26.1 reports one, and a `context` a
@@ -150,6 +158,8 @@ const ALLOW: &str = "allow";
 const REJECT: &str = "reject";
 /// claude-agent-acp's request that puts a message into the running turn.
 const STEER_METHOD: &str = "_session/steering";
+/// How opencode 2.6.4 refuses a prompt sent during a turn.
+const PROMPT_ACTIVE: &str = "Session already has an active ACP prompt";
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -179,11 +189,19 @@ enum Step {
     Subagent {
         id: String,
         description: String,
+        /// The call sends the running child ID a follow-up, rather than
+        /// start it.
+        #[serde(default)]
+        follow_up: bool,
     },
     /// A status of the child session ID, as opencode 2.x reports it.
     Child {
         id: String,
         status: String,
+        /// The child session that started it: by default the session's
+        /// own.
+        #[serde(default)]
+        parent: Option<String>,
     },
     /// Steps played once the turn is answered, with no prompt: as
     /// opencode wakes its agent for a background subagent's result.
@@ -208,9 +226,16 @@ enum Step {
     },
 }
 
+/// The steps of each later prompt turn in turn, the last for every one
+/// after (`parse_later`).
+type Later = Vec<Vec<Step>>;
+
 enum Mode {
-    /// The first prompt turn's steps, and every later one's.
-    Script(Vec<Step>, Vec<Step>),
+    /// The first prompt turn's steps, and the later ones'.
+    Script(Vec<Step>, Later),
+    /// A script, played by an agent that refuses a prompt during a turn
+    /// and says it takes `_session/steering`, as opencode 2.6.4 does.
+    Steered(Vec<Step>, Later),
     /// A script, played by an agent without HTTP MCP servers.
     NoMcp(Vec<Step>),
     Fs,
@@ -227,15 +252,16 @@ fn parse_mode(args: &[String]) -> Result<Mode> {
             Mode::Script(demo_script()?, demo_later()?)
         }
         ["script", file] => Mode::Script(read_script(file)?, later_default()),
-        ["script", file, later] => Mode::Script(read_script(file)?, read_script(later)?),
+        ["script", file, later] => Mode::Script(read_script(file)?, read_later(later)?),
+        ["steered", file, later] => Mode::Steered(read_script(file)?, read_later(later)?),
         ["no-mcp", file] => Mode::NoMcp(read_script(file)?),
         ["fs"] => Mode::Fs,
         ["flood", n] => Mode::Flood(n.parse().with_context(|| format!("flood: bad count {n}"))?),
         ["grace"] => Mode::Grace,
         ["slow-init"] => Mode::SlowInit,
         _ => bail!(
-            "usage: {NAME} demo | script FILE [LATER] | no-mcp FILE | fs | flood N | grace | \
-             slow-init"
+            "usage: {NAME} demo | script FILE [LATER] | steered FILE LATER | no-mcp FILE | fs | \
+             flood N | grace | slow-init"
         ),
     })
 }
@@ -250,10 +276,10 @@ fn demo_script() -> Result<Vec<Step>> {
 }
 
 /// What `demo` plays in later prompt turns: the user's own if there is one.
-fn demo_later() -> Result<Vec<Step>> {
+fn demo_later() -> Result<Later> {
     let own = std::env::var_os("HOME").map(|home| Path::new(&home).join(LATER_OVERRIDE));
     match own.as_deref().map(std::fs::read_to_string) {
-        Some(Ok(text)) => parse_script(&text).with_context(|| format!("in ~/{LATER_OVERRIDE}")),
+        Some(Ok(text)) => parse_later(&text).with_context(|| format!("in ~/{LATER_OVERRIDE}")),
         _ => Ok(later_default()),
     }
 }
@@ -276,8 +302,8 @@ fn write_log() {
     });
 }
 
-fn later_default() -> Vec<Step> {
-    vec![Step::Say(LATER_TEXT.to_owned())]
+fn later_default() -> Later {
+    vec![vec![Step::Say(LATER_TEXT.to_owned())]]
 }
 
 fn read_script(file: &str) -> Result<Vec<Step>> {
@@ -287,6 +313,27 @@ fn read_script(file: &str) -> Result<Vec<Step>> {
 
 fn parse_script(text: &str) -> Result<Vec<Step>> {
     Ok(serde_json::from_str(text)?)
+}
+
+fn read_later(file: &str) -> Result<Later> {
+    let text = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
+    parse_later(&text).with_context(|| format!("in {file}"))
+}
+
+/// A session's later turns: one list of steps for all of them, or a
+/// list of those, one for each later turn in turn and the last for the
+/// rest.
+fn parse_later(text: &str) -> Result<Later> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Turns {
+        All(Vec<Step>),
+        Each(Later),
+    }
+    Ok(match serde_json::from_str(text)? {
+        Turns::All(steps) => vec![steps],
+        Turns::Each(turns) => turns,
+    })
 }
 
 /// The JSON-RPC connection to the client: stdout, and stdin read on a
@@ -309,6 +356,8 @@ struct Conn {
     mcp_servers: Vec<Value>,
     /// What to play once the turn is answered (`after_turn`).
     after: Vec<Step>,
+    /// It refuses a prompt during a turn (`steered`).
+    refuse_prompts: bool,
 }
 
 impl Conn {
@@ -337,6 +386,7 @@ impl Conn {
             fail: None,
             mcp_servers: Vec::new(),
             after: Vec::new(),
+            refuse_prompts: false,
         }
     }
 
@@ -373,7 +423,12 @@ impl Conn {
             self.cancelled = true;
         }
         if self.in_turn && msg["method"] == "session/prompt" {
-            self.queued.push(msg["id"].clone());
+            if self.refuse_prompts {
+                self.send(json!({"jsonrpc": "2.0", "id": msg["id"],
+                    "error": {"code": INTERNAL_ERROR, "message": PROMPT_ACTIVE}}));
+            } else {
+                self.queued.push(msg["id"].clone());
+            }
         }
         // As claude-agent-acp answers one that opts out of starting a turn.
         if msg["method"] == STEER_METHOD {
@@ -424,6 +479,7 @@ fn serve(conn: &mut Conn, mode: &Mode) -> Result<()> {
     let mut cwd = PathBuf::from(".");
     let mut model = DEFAULT_MODEL.to_owned();
     let mut turns = 0;
+    conn.refuse_prompts = matches!(mode, Mode::Steered(..));
     loop {
         let Some(msg) = conn.recv(None) else {
             unreachable!("recv without a timeout exits at the end of stdin")
@@ -435,12 +491,13 @@ fn serve(conn: &mut Conn, mode: &Mode) -> Result<()> {
                     continue;
                 }
                 let http = !matches!(mode, Mode::NoMcp(_));
-                conn.respond(
-                    &id,
-                    json!({"protocolVersion": 1,
-                        "agentCapabilities": {"mcpCapabilities": {"http": http}},
-                        "agentInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")}}),
-                );
+                let mut result = json!({"protocolVersion": 1,
+                    "agentCapabilities": {"mcpCapabilities": {"http": http}},
+                    "agentInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")}});
+                if conn.refuse_prompts {
+                    result["_meta"] = json!({"steering": {"supported": true}});
+                }
+                conn.respond(&id, result);
             }
             Some("session/new") => {
                 if let Some(c) = msg["params"]["cwd"].as_str() {
@@ -509,11 +566,19 @@ fn serve(conn: &mut Conn, mode: &Mode) -> Result<()> {
 /// Runs prompt turn number TURN (from 0) on MODEL; returns its stop reason.
 fn prompt(conn: &mut Conn, mode: &Mode, turn: usize, cwd: &Path, model: &str) -> Result<String> {
     match mode {
-        Mode::Script(..) | Mode::NoMcp(_) => {
+        Mode::Script(..) | Mode::Steered(..) | Mode::NoMcp(_) => {
+            let default = later_default();
+            let later = match mode {
+                Mode::Script(_, later) | Mode::Steered(_, later) => later,
+                _ => &default,
+            };
             let steps = match mode {
-                Mode::Script(first, _) | Mode::NoMcp(first) if turn == 0 => first,
-                Mode::Script(_, later) => later,
-                _ => &later_default(),
+                Mode::Script(first, _) | Mode::Steered(first, _) | Mode::NoMcp(first)
+                    if turn == 0 =>
+                {
+                    first
+                }
+                _ => later.get(turn - 1).or(later.last()).unwrap_or(&default[0]),
             };
             let home = std::env::var("HOME").unwrap_or_default();
             let fill = |s: &str| {
@@ -579,12 +644,12 @@ fn prompt(conn: &mut Conn, mode: &Mode, turn: usize, cwd: &Path, model: &str) ->
     Ok(stop.to_owned())
 }
 
-/// The STATUS of the child session ID, titled TITLE.
-fn child_status(conn: &Conn, id: &str, title: &str, status: &str) {
+/// The STATUS of the child session ID of PARENT, titled TITLE.
+fn child_status(conn: &Conn, id: &str, parent: &str, title: &str, status: &str) {
     conn.send(
         json!({"jsonrpc": "2.0", "method": digest::CHILD_UPDATE, "params": {
-        "rootSessionId": SESSION, "childSessionId": id, "parentSessionId": SESSION,
-        "depth": 1, "title": title, "type": "status", "status": status}}),
+        "rootSessionId": SESSION, "childSessionId": id, "parentSessionId": parent,
+        "title": title, "type": "status", "status": status}}),
     );
 }
 
@@ -648,6 +713,7 @@ fn play(
         Step::Subagent {
             id: child,
             description,
+            follow_up,
         } => {
             let mut update = json!({"sessionUpdate": "tool_call", "toolCallId": id,
                 "name": "subagent", "title": "subagent", "kind": "think", "status": "pending",
@@ -655,17 +721,28 @@ fn play(
             conn.update(update.clone());
             update["sessionUpdate"] = json!("tool_call_update");
             update["status"] = json!("in_progress");
-            update["rawInput"] = json!({"agent": "general", "description": description});
+            update["rawInput"] = if *follow_up {
+                json!({"sessionID": child, "prompt": description})
+            } else {
+                json!({"agent": "general", "description": description})
+            };
             conn.update(update.clone());
-            child_status(conn, child, description, "created");
+            if !follow_up {
+                child_status(conn, child, SESSION, description, "created");
+            }
             update["status"] = json!("completed");
             update["rawOutput"] = json!({"metadata": {"sessionID": child, "status": "running"}});
             conn.update(update);
-            child_status(conn, child, description, "running");
+            child_status(conn, child, SESSION, description, "running");
             return Ok(());
         }
-        Step::Child { id: child, status } => {
-            child_status(conn, child, child, status);
+        Step::Child {
+            id: child,
+            status,
+            parent,
+        } => {
+            let parent = parent.as_deref().unwrap_or(SESSION);
+            child_status(conn, child, parent, child, status);
             return Ok(());
         }
         Step::AfterTurn(steps) => {
@@ -951,5 +1028,14 @@ mod tests {
                 Step::Finish(0)
             ]
         );
+        let say = |s: &str| Step::Say(s.to_owned());
+        for (text, turns) in [
+            (r#"[{"say": "a"}]"#, vec![vec![say("a")]]),
+            (r#"[[{"say": "a"}], []]"#, vec![vec![say("a")], vec![]]),
+            ("[]", vec![vec![]]),
+        ] {
+            assert_eq!(parse_later(text).unwrap(), turns, "{text}");
+        }
+        assert!(parse_later(bad).is_err());
     }
 }

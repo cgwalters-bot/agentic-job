@@ -68,6 +68,10 @@ pub struct Checked {
     pub upload_evidence: bool,
 }
 
+/// What a spec of opencode 2.x's package starts with, in `setup.agents` or
+/// `setup.npm`.
+const OPENCODE_2: &str = "@opencode/cli@";
+
 /// The limits, with the proxy's part in them checked: a cap on model
 /// requests binds only where the proxy counts them.
 fn limits(table: &LimitsTable, endpoint: Option<&Endpoint>) -> Result<Limits> {
@@ -372,6 +376,20 @@ impl Config {
             ensure!(
                 limits.max_requests.is_some(),
                 "vibe needs limits.max-requests: its model has no authoritative local price"
+            );
+        }
+        // opencode 2.x runs its subagents in the background and reports
+        // what they spent only as a prompt of the session's ends, so a
+        // budget alone may see a subagent's spending past it only then.
+        // The proxy counts each model request as it is made.
+        let opencode_2 = (self.setup.agents.iter())
+            .chain(&self.setup.npm)
+            .any(|spec| spec.starts_with(OPENCODE_2));
+        if kind == Kind::Opencode && opencode_2 && limits.budget_aic.is_some() {
+            ensure!(
+                limits.max_requests.is_some(),
+                "opencode 2.x needs limits.max-requests with limits.budget: its background \
+                 subagents' cost is reported only when a turn ends, too late to stop at the budget"
             );
         }
         let child = self.check_child(endpoint.as_ref(), &host.direct, &limits)?;
@@ -1365,6 +1383,37 @@ model = \"m\"
                 (Err(err), Err(want)) => {
                     assert!(format!("{err:#}").contains(want), "{text}: {err:#}");
                 }
+                (got, want) => panic!("{text}: got {got:?}, wanted {want:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn opencode_2_with_a_budget_requires_a_counted_request_cap() {
+        let agent = "[agent]\nname = \"opencode\"\nmodel = \"m\"\n";
+        let error = Some("opencode 2.x needs limits.max-requests with limits.budget");
+        for (setup, limits, want) in [
+            ("agents = [\"@opencode/cli@2.6.4\"]", "budget = 500", error),
+            ("npm = [\"@opencode/cli@2.7.0\"]", "budget = 500", error),
+            (
+                "agents = [\"@opencode/cli@2.6.4\"]",
+                "budget = 500\nmax-requests = 100",
+                None,
+            ),
+            (
+                "agents = [\"@opencode/cli@2.6.4\"]",
+                "max-requests = 100",
+                None,
+            ),
+            ("agents = [\"opencode-ai@1.18.35\"]", "budget = 500", None),
+        ] {
+            let text = format!(
+                "{agent}{PROXY}{OIDC}[limits]\ntimeout-minutes = 10\n{limits}\n{DIRECT}\
+                 [setup]\n{setup}\n"
+            );
+            match (checked(&text), want) {
+                (Ok(_), None) => {}
+                (Err(err), Some(want)) => assert!(format!("{err:#}").contains(want), "{err:#}"),
                 (got, want) => panic!("{text}: got {got:?}, wanted {want:?}"),
             }
         }

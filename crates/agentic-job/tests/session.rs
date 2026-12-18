@@ -1921,6 +1921,68 @@ fn updates_of_the_item_reach_the_turn() {
     }
 }
 
+/// An agent that refuses a prompt during a turn, and says at `initialize`
+/// that it takes `_session/steering` (opencode 2.6.4), is steered: a
+/// budget notice and an update of the run's item both reach its running
+/// turn, which goes on to its end, though its entry says only that it
+/// takes notices.
+#[test]
+fn an_agent_that_says_it_takes_steering_is_steered() {
+    let script = format!(
+        r#"[{}, {{"sleep": 3}}, {{"say": "Done."}}]"#,
+        use_requests(60)
+    );
+    let stub = StubItem::default();
+    let watch = stub.serve("The brief.");
+    let comment = stub.comment(Duration::from_millis(500), 41, "Also do Z.");
+    let r = run(
+        &["steered", "{dir}/script.json", "{dir}/later.json"],
+        Setup {
+            watch: Some(watch),
+            files: &[("script.json", &script), ("later.json", "[]")],
+            timeout_s: 60,
+            count_requests: true,
+            ..Setup::default()
+        },
+    );
+    assert_result(&r, 0, "success");
+    assert_eq!(r.result["stop_reason"], "end_turn");
+    assert!(r.log.contains("» Done."), "{}", r.log);
+    assert!(!r.log.contains("refused"), "{}", r.log);
+    let task_end =
+        r.position(|x| x["dir"] == "recv" && x["msg"]["result"]["stopReason"] == "end_turn");
+    let steered: Vec<&Value> = r
+        .records
+        .iter()
+        .filter(|x| x["dir"] == "send" && x["msg"]["method"] == "_session/steering")
+        .map(|x| &x["msg"])
+        .collect();
+    let labels: Vec<&str> = steered
+        .iter()
+        .map(|m| {
+            m["params"]["_meta"]["botHarness"]["notice"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(labels, ["60%", "update"], "{steered:?}");
+    for m in &steered {
+        let answer = r.position(|x| x["dir"] == "recv" && x["msg"]["id"] == m["id"]);
+        assert_eq!(r.records[answer]["msg"]["result"]["outcome"], "injected");
+        assert!(answer < task_end, "answered after the turn ended");
+    }
+    // Only the task was a prompt.
+    let prompts = r
+        .records
+        .iter()
+        .filter(|x| x["dir"] == "send" && x["msg"]["method"] == "session/prompt")
+        .count();
+    assert_eq!(prompts, 1);
+    let digest = r.digest();
+    assert_eq!(digest.notices, ["60%"]);
+    assert_eq!(digest.updates, [comment.as_str()]);
+}
+
 /// A GitLab issue's notes, with an optional slow history page.
 #[derive(Clone, Default)]
 struct StubGitLabItem(Arc<Mutex<GitLabItemState>>);
@@ -2252,13 +2314,14 @@ fn hand_back_near_a_limit() {
             notices: &["last task", "hand back"],
             handed_back: true,
         },
-        // opencode 2.x's: a child session a subagent started counts too.
+        // opencode 2.x's: the lead starts A and sends it a follow-up, and
+        // A starts B, three tasks.
         Case {
             name: "subagent sessions",
             script: format!(
-                r#"[{}, {}, {{"sleep": 1}}, {{"child": {{"id": "c", "status": "created"}}}}, {{"sleep": 60}}, {{"say": "Not reached."}}]"#,
+                r#"[{}, {}, {{"sleep": 1}}, {{"child": {{"id": "b", "status": "created", "parent": "a"}}}}, {{"sleep": 60}}, {{"say": "Not reached."}}]"#,
                 subagent("a"),
-                subagent("b")
+                r#"{"subagent": {"id": "a", "description": "Also X", "follow_up": true}}"#
             ),
             later: HAND_BACK,
             timeout_s: 60,
@@ -2839,6 +2902,21 @@ fn subagents_that_outlast_the_turn() {
             &["subagents done"][..],
             0,
         ),
+        // The reminder's subagent is waited for too, and its results turn
+        // is the first to leave the output.
+        (
+            "the reminder starts the subagent",
+            r#"[{"say": "Nothing yet."}]"#.to_owned(),
+            format!(
+                r#"[[{START}, {{"say": "Started."}}, {later_done}], [{WRITE}, {{"say": "Handed back."}}]]"#
+            ),
+            Some(OUTPUT),
+            60,
+            0,
+            "success",
+            &["reminder", "subagents done"][..],
+            0,
+        ),
         (
             "the subagent outlasts the run",
             format!(r#"[{START}, {{"say": "Started."}}]"#),
@@ -2863,6 +2941,11 @@ fn subagents_that_outlast_the_turn() {
         );
         assert_result(&r, status, result);
         assert_eq!(r.notices(), notices, "{name}");
+        assert_eq!(
+            r.result["reminded"],
+            notices.contains(&"reminder"),
+            "{name}"
+        );
         assert_eq!(r.result["open_children"], open, "{name}");
         assert!(r.path(OUTPUT).exists(), "{name}");
         assert!(!r.log.contains("Not reached"), "{name}: {}", r.log);
