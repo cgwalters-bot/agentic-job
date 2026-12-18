@@ -7592,7 +7592,16 @@ fn the_request_step_tells_the_policy_command_its_token_and_targets() {
             .iter()
             .position(|arg| *arg == "--max-outputs")
             .unwrap();
-        assert_eq!(given[at + 2..], args, "{case}");
+        let dest = extra
+            .iter()
+            .find_map(|(key, value)| (*key == "OUTPUT_REPO" && !value.is_empty()).then_some(*value))
+            .unwrap_or("o/r");
+        assert_eq!(
+            given[at + 2..at + 4],
+            ["--publication-repo", dest],
+            "{case}"
+        );
+        assert_eq!(given[at + 4..], args, "{case}");
         if extra.iter().any(|(key, _)| *key == "PUSH_ITEM") {
             assert_eq!(
                 policy["safe_outputs"]["push_to_pull_request_branch"]["replacement_base"],

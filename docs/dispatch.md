@@ -102,10 +102,17 @@ without failing; other combinations fail. Ordinary status comments are for
 same-repository non-review runs; blocked reasons can also be posted elsewhere
 with the publication token.
 
-A draft adds `Closes #N` for an issue in the receiving repository or
+A draft for an ordinary repository adds `Closes #N` for an issue in the receiving repository or
 `Refs OWNER/REPO#N` for an issue elsewhere. For partial work in the same
 repository, start a PR body line with `Part of #N` or `Refs #N` instead.
 To batch issues, put the primary issue in `item` and name the rest in `task`.
+
+If the receiving repository matched the caller's organization rule with
+`forks = true` and the `bot-midstream` topic, apply uses one standalone
+`Part of https://github.com/OWNER/FORK/issues/N` line. It removes closing
+references to that issue outside fenced examples and HTML comments. If the
+issue is not in the fork, apply warns that the draft has no source association
+instead of linking the tracker. Pull request text does not select this mode.
 
 For matching `kind`, `repo`, `item-repo` and `item`, a new dispatch replaces
 the waiting run, not the active one.

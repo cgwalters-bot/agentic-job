@@ -119,6 +119,7 @@ impl Job {
             advisory: None,
             context: Vec::new(),
             repo: format!("local/{}", self.name),
+            midstream_repo: None,
             clone_url: clone_url.to_owned(),
             base: "main".to_owned(),
             kind: Kind::Branch,

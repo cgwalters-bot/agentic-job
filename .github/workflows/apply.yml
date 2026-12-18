@@ -692,8 +692,8 @@ jobs:
           mv "$RUNNER_TEMP/marked.json" "$GH_AW_TMP/agent_output.json"
       # A pull request says which issue the caller made the run for, in
       # this file's words. A closing reference lets the scheduler find the
-      # implementation instead of starting duplicate work. Cross-repository
-      # items are references only; existing batch closing lines stay intact.
+      # implementation instead of starting duplicate work. Midstream drafts
+      # need a source link that will not close an issue on promotion.
       # Before the guard, so the name it digests is the same on a re-run.
       # Only a real patch application can open a PR and has the trusted helper
       # checkout; comment-only and staged runs must not require that checkout.
@@ -710,8 +710,13 @@ jobs:
             exit 0
           fi
           chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
-          "$RUNNER_TEMP/apply-binary/agentic-job" link-issue --file "$GH_AW_TMP/agent_output.json" \
-            --item-repo "$ITEM_REPO" --output-repo "${STACK_REPO:-$OUTPUT_REPO}" --issue "$ISSUE"
+          target=${STACK_REPO:-$OUTPUT_REPO}
+          midstream=$(jq -r --arg target "$target" '((.midstream_repo // "") | ascii_downcase) == ($target | ascii_downcase)' "$GH_AW_TMP/policy.json")
+          set -- --file "$GH_AW_TMP/agent_output.json" --item-repo "$ITEM_REPO" --output-repo "$target" --issue "$ISSUE"
+          if [ "$midstream" = true ]; then
+            set -- "$@" --midstream-server-url "$GITHUB_SERVER_URL"
+          fi
+          "$RUNNER_TEMP/apply-binary/agentic-job" link-issue "$@"
       # Test evidence check accepted describes tests of the tree it names:
       # the trial above made the checked patch's, and any other stops the
       # job before anything is published. The pull request then counts each

@@ -197,6 +197,9 @@ pub struct Args {
     /// unless it is `--repo`, where the pull request is
     #[arg(long, value_name = "REPO", allow_hyphen_values = true)]
     pub output_repo: Option<String>,
+    /// Receiving repository for source-link formatting only, not admission.
+    #[arg(long, value_name = "REPO")]
+    pub publication_repo: Option<String>,
     /// The repository the run's item (its issue and status comment) is
     /// in, where that is not the output repository; it must be within
     /// `repos`, as `--repo` must, or the bounds' `item_sources`
@@ -423,7 +426,10 @@ impl Compile for Bounds {
         request: &Request<'_>,
         read: &mut dyn FnMut(&str) -> Result<serde_json::Value>,
     ) -> Result<Policy, Vec<String>> {
-        compile_bounds(self, None, request, &mut Metadata::new(read))
+        let mut metadata = Metadata::new(read);
+        let mut policy = compile_bounds(self, None, request, &mut metadata)?;
+        set_midstream(&mut policy, self, request.output_repo, &mut metadata);
+        Ok(policy)
     }
 }
 
@@ -946,6 +952,7 @@ impl Admit for Bounds {
             allow_http: self.allow_http.clone(),
             context: Vec::new(),
             repo: repo.to_owned(),
+            midstream_repo: None,
             clone_url: clone_url.to_owned(),
             base: base.to_owned(),
             kind,
@@ -1102,6 +1109,37 @@ fn admits_repo(
         "repository {repo:?} does not match organization rules: {}",
         problems.join("; ")
     )
+}
+
+/// Publication prose follows the receiving repo, which need not be the checkout.
+/// Keep this lookup separate from admission: neither an exact allow entry nor
+/// the order of organization rules should decide how a source link is written.
+fn midstream_destination(
+    bounds: &Bounds,
+    repo: &str,
+    read: &mut dyn FnMut(&str) -> Result<serde_json::Value>,
+) -> bool {
+    bounds.forge().is_repo(repo)
+        && !dotted(repo)
+        && bounds.repos.iter().any(|rule| {
+            matches!(rule, RepoRule::Organization(org)
+                if org.forks && org.topics.iter().any(|topic| topic == "bot-midstream"))
+                && admits_repo(std::slice::from_ref(rule), repo, read).unwrap_or(false)
+        })
+}
+
+fn set_midstream(
+    policy: &mut Policy,
+    bounds: &Bounds,
+    dest: Option<&str>,
+    metadata: &mut Metadata<'_>,
+) {
+    if policy.safe_outputs.create_pull_request.is_some()
+        && let Some(dest) = dest
+        && midstream_destination(bounds, dest, &mut |path| metadata.read(path))
+    {
+        policy.midstream_repo = Some(dest.to_owned());
+    }
 }
 
 /// One observation per API path for this policy invocation. A failed read is
@@ -1304,6 +1342,12 @@ pub fn run(args: &Args) -> Result<Exit> {
     let compiled = compile_bounds(&bounds, org_bounds.as_ref(), &request, &mut metadata);
     match compiled {
         Ok(mut policy) => {
+            let dest = stack
+                .as_ref()
+                .map(|(_, base)| base.repo.as_str())
+                .or(args.publication_repo.as_deref())
+                .or(args.output_repo.as_deref());
+            set_midstream(&mut policy, &bounds, dest, &mut metadata);
             if let Some((_, base)) = stack {
                 policy.stack_base = Some(base);
                 policy.validate()?;
@@ -1714,7 +1758,7 @@ missing_data = { max = 3 }
         const FORK: &str = "example-org/fork";
         const TRACKER: &str = "example-org/tracker";
         const OUTPUTS: &str = "create_pull_request,noop,missing_tool,missing_data";
-        let fork_rule = r#"{org = "example-org", forks = true, properties = { origin = "fork" }, topics = ["midstream"]}"#;
+        let fork_rule = r#"{org = "example-org", forks = true, properties = { origin = "fork" }, topics = ["bot-midstream"]}"#;
         let source_rule = r#"{org = "example-org", forks = false, topics = ["issue-source"]}"#;
         let with = |item_sources: &str| {
             let bounds: Bounds = toml::from_str(&BOUNDS.replace(
@@ -1726,7 +1770,7 @@ missing_data = { max = 3 }
         };
         let live = |repo: &str| {
             let (fork, topics) = match repo {
-                FORK => (true, json!(["midstream"])),
+                FORK => (true, json!(["bot-midstream", "other-topic"])),
                 TRACKER => (false, json!(["issue-source"])),
                 _ => (false, json!([])),
             };
@@ -1754,6 +1798,15 @@ missing_data = { max = 3 }
         let pull = policy.safe_outputs.create_pull_request.as_ref().unwrap();
         assert!(pull.draft && !pull.ready_when_complete);
         assert_eq!(policy.repo, FORK);
+        assert!(midstream_destination(&sourced, FORK, &mut { read }));
+        assert!(!midstream_destination(&sourced, TRACKER, &mut { read }));
+        let mut ordinary_fork = sourced.clone();
+        if let RepoRule::Organization(rule) = &mut ordinary_fork.repos[0] {
+            rule.topics = vec!["other-topic".into()];
+        }
+        assert!(!midstream_destination(&ordinary_fork, FORK, &mut { read }));
+        ordinary_fork.repos.extend(sourced.repos.clone());
+        assert!(midstream_destination(&ordinary_fork, FORK, &mut { read }));
         assert!(!policy.safe_outputs.others.contains_key("add_comment"));
 
         let unrelated = "example-org/unrelated";

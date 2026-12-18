@@ -684,6 +684,7 @@ mod tests {
             advisory: None,
             context: Vec::new(),
             repo: repo.into(),
+            midstream_repo: None,
             clone_url: clone_url.into(),
             base: base.into(),
             kind: Kind::Branch,

@@ -1295,16 +1295,19 @@ fn native_policy(case: &Value) -> Value {
 }
 
 /// Replaces gh-aw's directory TMP with this attempt's download of check's
-/// outputs: the items, the configuration, the report and the patch, and
-/// for NATIVE the policy routing types to `agentic-job publish`.
+/// outputs: the items, configuration, report, patch and policy. For NATIVE,
+/// the policy also routes types to `agentic-job publish`.
 fn fresh_tmp(scratch: &Scratch, case: &Value, tmp: &Path, native: bool) {
     if tmp.exists() {
         std::fs::remove_dir_all(tmp).unwrap();
     }
     std::fs::create_dir_all(tmp).unwrap();
-    if native {
-        std::fs::write(tmp.join("policy.json"), native_policy(case).to_string()).unwrap();
-    }
+    let policy = if native {
+        native_policy(case)
+    } else {
+        json!({})
+    };
+    std::fs::write(tmp.join("policy.json"), policy.to_string()).unwrap();
     std::fs::write(tmp.join("config.json"), case["config"].to_string()).unwrap();
     std::fs::write(
         tmp.join("agent_output.json"),

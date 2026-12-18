@@ -127,9 +127,7 @@ function dispatchedInput(key, value) {
   return value;
 }
 
-// An implement run's hand-back, through each step of apply that touches a
-// pull request's body, to what the handlers send: issue #877, where a caller
-// without `issue` had every pull request link nothing.
+// Run the body-editing steps through to what the handlers send (#877).
 async function applyImplement(body, { issue = dispatchedInput('issue', '64'), exit = '0' } = {}) {
   const root = mkdtempSync(join(homedir(), 'apply-test-'));
   try {
@@ -140,6 +138,7 @@ async function applyImplement(body, { issue = dispatchedInput('issue', '64'), ex
     writeFileSync(join(root, 'agent_output.json'), JSON.stringify({ items: [{ ...pull, body }], errors: [] }));
     const contexts = { policy: { issue, 'apply-staged': '', 'proposals-artifact': '', 'external-run-id': '' },
       check: { outputs: { 'has-patch': 'true' } }, agent: { outputs: { exit } } };
+    writeFileSync(join(root, 'policy.json'), JSON.stringify(contexts.policy));
     const env = { GH_AW_TMP: root, REPORT: join(root, 'report.json'), GITHUB_OUTPUT: join(root, 'output'), GITHUB_ENV: join(root, 'env'),
       GITHUB_WORKSPACE: root, RUNNER_TEMP: root, REPO: 'owner/repo', OUTPUT_REPO: 'owner/repo', ITEM_REPO: 'owner/repo', ISSUE: issue };
     const logs = [];

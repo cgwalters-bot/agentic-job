@@ -895,7 +895,8 @@ fn issue_reference_shell_preserves_bodies_and_links_the_callers_issue() {
     let root = dir.path();
     fs::create_dir(root.join("apply-binary")).unwrap();
     fs::copy(BIN, root.join("apply-binary/agentic-job")).unwrap();
-    let refs = |items: Value, item_repo: &str| {
+    let link = |items: Value, item_repo: &str, policy: Value, stack_repo: &str| {
+        json_file(root, "policy.json", &policy);
         json_file(
             root,
             "agent_output.json",
@@ -910,14 +911,17 @@ fn issue_reference_shell_preserves_bodies_and_links_the_callers_issue() {
                     ("RUNNER_TEMP", root.to_str().unwrap()),
                     ("GITHUB_WORKSPACE", root.to_str().unwrap()),
                     ("OUTPUT_REPO", "owner/repo"),
+                    ("STACK_REPO", stack_repo),
                     ("ITEM_REPO", item_repo),
                     ("ISSUE", "64"),
+                    ("GITHUB_SERVER_URL", "https://github.com"),
                 ],
             ),
             0,
         );
         read_json(root, "agent_output.json")["items"].clone()
     };
+    let refs = |items, item_repo| link(items, item_repo, json!({"repo":"owner/repo"}), "");
     let pull = |body: &str| json!({"type":"create_pull_request", "title":"t", "body":body, "branch":"agent-run-7"});
     let comment = json!({"type":"add_comment", "body":"first"});
     let got = refs(json!([pull("change"), comment]), "owner/repo");
@@ -1006,6 +1010,112 @@ fn issue_reference_shell_preserves_bodies_and_links_the_callers_issue() {
         refs(json!([pull("Part of #64")]), "owner/tracker"),
         json!([pull("Part of #64\n\nRefs owner/tracker#64")])
     );
+
+    let source = "Part of https://github.com/owner/repo/issues/64";
+    let midstream = format!("change\n\n{source}");
+    // The checked-out upstream and receiving fork are not necessarily the same.
+    use agentic_job::policy::{Bounds, Compile, Kind, Request};
+    let bounds: Bounds = toml::from_str(r#"
+        hosts = ["github.com"]
+        repos = ["upstream/repo", { org = "owner", forks = true, topics = ["bot-midstream"], properties = { origin = "fork" } }]
+        bases = ["main"]
+        max_outputs = 1
+        [github.outputs]
+        create_pull_request = { max = 1 }
+    "#).unwrap();
+    bounds.validate().unwrap();
+    let policy = bounds.compile_with(&Request {
+        repo: "upstream/repo", clone_url: "https://github.com/upstream/repo", base: "main",
+        kind: Kind::Branch, outputs: "create_pull_request", max_outputs: "1", job_token: false,
+        pull_request: None, pull_author: None, output_repo: Some("OWNER/REPO"), item_repo: None,
+        private: false,
+    }, &mut |path| Ok(match path {
+        "repos/OWNER/REPO" => json!({"full_name":"owner/repo", "owner":{"login":"owner", "type":"Organization"},
+            "archived":false, "fork":true, "parent":{"full_name":"upstream/repo"}, "topics":["bot-midstream"]}),
+        "repos/OWNER/REPO/properties/values" => json!([{"property_name":"origin", "value":"fork"}]),
+        _ => panic!("unexpected metadata request {path}"),
+    })).unwrap();
+    let policy = serde_json::to_value(policy).unwrap();
+    for (body, item_repo, stack_repo, opted_in, expected) in [
+        ("change", "owner/repo", "", true, midstream.as_str()),
+        ("change\n\nCloses #64", "owner/repo", "", true, &midstream),
+        (
+            "> ```text\n> Closes #64\n> ```\n\n    Closes #64\r\n\r\nCloses #64",
+            "owner/repo",
+            "",
+            true,
+            &format!("> ```text\n> Closes #64\n> ```\n\n    Closes #64\r\n\r\n{source}"),
+        ),
+        (
+            "The literal `first line\nwith <!--` is not a comment.\n\nCloses #64",
+            "owner/repo",
+            "",
+            true,
+            &format!("The literal `first line\nwith <!--` is not a comment.\n\n{source}"),
+        ),
+        (
+            "Fixes https://github.com/owner/repo/issues/64#issuecomment-123, which has the reproducer.",
+            "owner/repo",
+            "",
+            true,
+            &format!(
+                "Addresses https://github.com/owner/repo/issues/64#issuecomment-123, which has the reproducer.\n\n{source}"
+            ),
+        ),
+        (
+            "<div title=\"Closes #64\">\nCloses #64\n<pre><code>Closes #64</code></pre>\n</div>",
+            "owner/repo",
+            "",
+            true,
+            &format!(
+                "<div title=\"Closes #64\">\n<pre><code>Closes #64</code></pre>\n</div>\n\n{source}"
+            ),
+        ),
+        (
+            "change\n\nFixes https://github.com/owner/repo/issues/64",
+            "owner/repo",
+            "",
+            true,
+            &midstream,
+        ),
+        (&midstream, "owner/repo", "", true, &midstream),
+        (
+            &midstream,
+            "owner/repo",
+            "",
+            false,
+            &format!("{midstream}\n\nCloses #64"),
+        ),
+        (
+            "change",
+            "owner/stack",
+            "owner/stack",
+            true,
+            "change\n\nCloses #64",
+        ),
+        (
+            "change\n\nCloses owner/tracker#64",
+            "owner/tracker",
+            "",
+            true,
+            "change\n\n",
+        ),
+    ] {
+        assert_eq!(
+            link(
+                json!([pull(body)]),
+                item_repo,
+                if opted_in {
+                    policy.clone()
+                } else {
+                    json!({"repo":"owner/repo"})
+                },
+                stack_repo
+            ),
+            json!([pull(expected)]),
+            "{body:?}, {item_repo}, {stack_repo}, midstream={opted_in}"
+        );
+    }
 }
 
 fn root() -> PathBuf {

@@ -955,7 +955,8 @@ jobs:
           [ -n "$PUSH_ITEM$EXTERNAL_RECEIPT" ] || [ "$PRIVATE" = true ] || [ "${dest,,}" != "${REPO,,}" ] ||
             set -- "$@" --output-repo "$REPO"
           "$JOB_DIR/bin/agentic-job" policy --allow "$ALLOW" --repo "$REPO" --clone-url "https://github.com/$REPO" --context-request "$CONTEXT_REPOS" \
-            --base "$base" --stack-author "$STACK_AUTHOR" --kind "$KIND" --outputs "$OUTPUTS" --max-outputs "$MAX_OUTPUTS" "$@" > "$JOB_DIR/policy.json" ||
+            --base "$base" --stack-author "$STACK_AUTHOR" --kind "$KIND" --outputs "$OUTPUTS" --max-outputs "$MAX_OUTPUTS" \
+            --publication-repo "$dest" "$@" > "$JOB_DIR/policy.json" ||
             { echo "::error::The request was refused; this step's log says why"; exit 1; }
           if [ -n "$PUSH_ITEM" ]; then
             jq --arg base "$REPLACEMENT_BASE" '.safe_outputs.push_to_pull_request_branch.replacement_base = $base' "$JOB_DIR/policy.json" > "$JOB_DIR/policy-base.json"

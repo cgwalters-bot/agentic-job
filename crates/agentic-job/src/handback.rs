@@ -1324,6 +1324,7 @@ mod tests {
             advisory: None,
             context: Vec::new(),
             repo: "o/r".into(),
+            midstream_repo: None,
             clone_url: "https://example.invalid/o/r".into(),
             base: "main".into(),
             kind: Kind::Branch,

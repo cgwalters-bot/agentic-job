@@ -533,10 +533,22 @@ pub fn guide(
              commit, which has no body. Put no line in either that credits a tool or a model \
              (\"Generated with ...\", `Co-Authored-By:`): the run's own configuration adds the \
              commit's trailers. Without one, a pull request is made from the `summary` \
-             below. A run for issue N gets `Closes #N` added to the body; if your change \
-             does only part of the issue, start a line of the body with `Part of #N` \
-             instead, and merging leaves the issue open.\n",
+             below. ",
         );
+        if policy.midstream_repo.is_some() {
+            text.push_str(
+                "Apply uses one standalone `Part of <full issue URL>` line for the fork's own \
+                 issue. Do not use closing keywords, bare issue numbers, or internal tracker \
+                 links. If the fork has no source issue, report the missing association \
+                 instead of guessing.\n",
+            );
+        } else {
+            text.push_str(
+                "A run for issue N gets `Closes #N` added to the body; if your change \
+                 does only part of the issue, start a line of the body with `Part of #N` \
+                 instead, and merging leaves the issue open.\n",
+            );
+        }
     }
     if let Some((target, _)) = second {
         let _ = writeln!(
@@ -654,6 +666,7 @@ mod tests {
             advisory: None,
             context: Vec::new(),
             repo: "o/r".into(),
+            midstream_repo: None,
             clone_url: "https://example.invalid/o/r".into(),
             base: "main".into(),
             kind,
@@ -1065,6 +1078,7 @@ mod brief_tests {
             advisory: None,
             context: Vec::new(),
             repo: "o/r".into(),
+            midstream_repo: None,
             clone_url: "https://example.invalid/o/r".into(),
             base: "main".into(),
             kind: Kind::Branch,

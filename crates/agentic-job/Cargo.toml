@@ -20,6 +20,8 @@ chrono = { workspace = true, features = ["serde"] }
 clap.workspace = true
 flate2.workspace = true
 futures.workspace = true
+html5gum = "0.9"
+pulldown-cmark = { version = "0.13", default-features = false }
 regex.workspace = true
 ring.workspace = true
 rustix.workspace = true
