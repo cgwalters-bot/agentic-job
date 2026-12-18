@@ -156,6 +156,13 @@ without one, the harness normally sends one reminder; if nothing is handed back,
 the run fails. An incomplete [checkpoint](safe-outputs.md#ready-or-draft) stays
 incomplete even if the turn ends normally.
 
+After a non-listening task turn, the harness can also use that same reminder to
+ask the agent to wait in the foreground for new members of its process group.
+The scan only sees members visible in `/proc`; host policy may hide orphaned
+commands. The reminder uses the run's existing limits. If a wait-only reminder
+gets a prompt error and the task's output still passes, the task's result stands
+and the harness logs the reminder error separately.
+
 ## Updates of the run's item
 
 To send new issue or pull request activity into a running turn, opt in with

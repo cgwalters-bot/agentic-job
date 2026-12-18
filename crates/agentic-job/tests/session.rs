@@ -3339,6 +3339,140 @@ fn pending_worker_does_not_spend_the_review_allowance() {
     assert_eq!(r.result["handed_back"], false);
 }
 
+const START_COMMAND: &str = r#"[
+        {"execute": {"title": "Prepare the command", "command": "mkfifo release"}},
+        {"execute": {"title": "Start a command", "background": true,
+         "command": "echo $$ > worker; read -r line < release && touch finished"}}
+    ]"#;
+
+#[test]
+fn a_turn_that_ends_with_a_command_running() {
+    const FINISH: &str = r#"[{"execute": {"title": "Finish the command", "command":
+        "echo done > release; pid=$(cat worker); for try in $(seq 100); do case $(ps -o stat= -p \"$pid\") in ''|Z*) test -f finished; exit ;; esac; sleep 0.02; done; exit 1"}}]"#;
+    const DONE: &str = r#"[{"say": "Done."}]"#;
+    for (script, later, client, output, reminded, finished, still_running) in [
+        (START_COMMAND, FINISH, None, None, true, true, false),
+        (START_COMMAND, DONE, None, None, true, false, true),
+        (
+            START_COMMAND,
+            DONE,
+            None,
+            Some("work/output.txt"),
+            true,
+            false,
+            true,
+        ),
+        (DONE, DONE, None, None, false, false, false),
+        (
+            START_COMMAND,
+            DONE,
+            Some((
+                (|client: &mut Client| {
+                    let sid =
+                        client.request(1, "session/new", json!({}))["result"]["sessionId"].clone();
+                    client.wait_for_the_task(&sid);
+                }) as Play,
+                Duration::from_secs(60),
+            )),
+            None,
+            false,
+            false,
+            false,
+        ),
+    ] {
+        let r = run(
+            SCRIPT_AND_LATER,
+            Setup {
+                files: &[("script.json", script), ("later.json", later)],
+                timeout_s: 60,
+                client,
+                output,
+                ..Setup::default()
+            },
+        );
+        if output.is_some() {
+            assert_result(&r, 1, "failure");
+        } else {
+            assert_result(&r, 0, "success");
+        }
+        assert_eq!(r.result["stop_reason"], "end_turn", "{}", r.log);
+        assert_eq!(r.result["reminded"], reminded, "{}", r.log);
+        assert_eq!(r.result["no_handback"], output.is_some(), "{}", r.log);
+        assert_eq!(r.notices(), if reminded { &["reminder"][..] } else { &[] });
+        if reminded {
+            let prompt = r
+                .records
+                .iter()
+                .find(|record| {
+                    record["msg"]["params"]["_meta"]["botHarness"]["notice"] == "reminder"
+                })
+                .unwrap();
+            let text = prompt["msg"]["params"]["prompt"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(text.contains("in the foreground"), "{text}");
+            assert_eq!(
+                text.contains("No output was left."),
+                output.is_some(),
+                "{text}"
+            );
+        }
+        assert_eq!(r.path("work/finished").exists(), finished, "{}", r.log);
+        let message = r.result["message"].as_str();
+        if still_running {
+            assert!(message.is_some_and(|m| m.contains("command still running")));
+        } else if client.is_none() {
+            assert_eq!(message, None, "{}", r.log);
+        }
+    }
+}
+
+#[test]
+fn a_provider_error_on_the_wait_reminder() {
+    const OUTPUT: &str = "work/output.txt";
+    let mut steps: Vec<Value> = serde_json::from_str(START_COMMAND).unwrap();
+    steps.push(
+        json!({"write": {"title": "Write", "path": "{cwd}/output.txt", "content": "noop\n"}}),
+    );
+    let script = json!(steps).to_string();
+    for remove in [false, true] {
+        let before_error = if remove {
+            r#"{"execute": {"title": "Remove output", "command": "rm output.txt"}},"#
+        } else {
+            ""
+        };
+        let later = format!(r#"[{before_error} {{"fail": "HTTP 503: Service Unavailable"}}]"#);
+        let r = run(
+            SCRIPT_AND_LATER,
+            Setup {
+                files: &[("script.json", &script), ("later.json", &later)],
+                timeout_s: 60,
+                output: Some(OUTPUT),
+                ..Setup::default()
+            },
+        );
+        if remove {
+            assert_result(&r, 1, "failure");
+        } else {
+            assert_result(&r, 0, "success");
+            assert_eq!(r.result["stop_reason"], "end_turn", "{}", r.log);
+            assert!(r.result["provider_error"].is_null(), "{}", r.result);
+            assert!(r.log.contains("wait reminder failed:"), "{}", r.log);
+        }
+        assert_eq!(r.path(OUTPUT).exists(), !remove, "{}", r.log);
+        assert_eq!(r.result["reminded"], true, "{}", r.log);
+        assert_eq!(r.notices(), &["reminder"]);
+        assert!(r.log.contains("HTTP 503: Service Unavailable"), "{}", r.log);
+        assert!(
+            r.result["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("command still running")),
+            "{}",
+            r.result
+        );
+    }
+}
+
 /// A process the agent leaves in its group does not outlive the session;
 /// one that left its session and process group does, since the agent is
 /// this user and nothing kills every process of it (agentic-job#2989).

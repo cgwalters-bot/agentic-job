@@ -7,11 +7,13 @@
 //! wrapper the agent inherits that environment, which is only fit for
 //! tests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::fs::DirEntry;
+use std::io;
 use std::os::fd::OwnedFd;
 use std::process::{ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -23,8 +25,9 @@ use tokio::process::{Child, Command};
 const KILL_GRACE: Duration = Duration::from_secs(10);
 const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(2);
 const DIAGNOSTIC_BYTES: u64 = 8192;
+const GROUP_SCAN_TIMEOUT: Duration = Duration::from_secs(1);
 /// The state of a zombie in `/proc/PID/stat`.
-const ZOMBIE: &str = "Z";
+const ZOMBIE: &[u8] = b"Z";
 /// Variables of this process that nothing it starts may inherit: what
 /// lets a process ask for the job's identity token and use the CI
 /// system's own services (`ACTIONS_*`), and what selects an agent's
@@ -261,18 +264,79 @@ impl Diagnostics {
     }
 }
 
+/// Group members already present after setup, such as an adapter started
+/// by a launcher, are not commands left running by the task.
+pub(super) struct GroupCheck {
+    group: Pid,
+    initial: HashSet<i32>,
+}
+
+impl GroupCheck {
+    pub(super) async fn start(group: Pid) -> Option<Self> {
+        let initial = group_children(group).await?;
+        Some(Self { group, initial })
+    }
+
+    pub(super) async fn has_work(&self) -> bool {
+        group_children(self.group)
+            .await
+            .is_some_and(|children| !children.is_subset(&self.initial))
+    }
+}
+
+/// Live members of the agent's group visible in `/proc`, other than its
+/// leader. This is a best-effort check for unfinished work, not a
+/// confinement boundary; host policy can hide orphaned group members.
+async fn group_children(group: Pid) -> Option<HashSet<i32>> {
+    let group = group.as_raw_nonzero().get();
+    let deadline = Instant::now() + GROUP_SCAN_TIMEOUT;
+    let scan = tokio::task::spawn_blocking(move || {
+        let mut children = HashSet::new();
+        for (pid, entry) in proc_entries().ok()? {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            if pid != group
+                && let Ok(stat) = std::fs::read(entry.path().join("stat"))
+                && let Some((state, pgrp)) = stat_state_and_group(&stat)
+                && state != ZOMBIE
+                && pgrp == group
+            {
+                children.insert(pid);
+            }
+        }
+        Some(children)
+    });
+    tokio::time::timeout(GROUP_SCAN_TIMEOUT, scan)
+        .await
+        .ok()?
+        .ok()?
+}
+
+pub(super) fn proc_entries() -> io::Result<impl Iterator<Item = (i32, DirEntry)>> {
+    Ok(std::fs::read_dir("/proc")?.flatten().filter_map(|entry| {
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        Some((pid, entry))
+    }))
+}
+
+pub(super) fn stat_state_and_group(stat: &[u8]) -> Option<(&[u8], i32)> {
+    // The command name can contain parentheses and needn't be valid UTF-8.
+    let after = &stat[stat.iter().rposition(|&byte| byte == b')')? + 1..];
+    let mut fields = after
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let state = fields.next()?;
+    let group = std::str::from_utf8(fields.nth(1)?).ok()?.parse().ok()?;
+    Some((state, group))
+}
+
 /// Whether process PID exists and is more than a zombie nobody has
 /// collected yet. For tests of what a session leaves behind.
 pub fn is_running(pid: u32) -> bool {
-    // The state follows the command name, which is in parentheses and may
-    // itself hold any character.
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+    std::fs::read(format!("/proc/{pid}/stat"))
         .ok()
-        .and_then(|stat| {
-            let (_, after) = stat.rsplit_once(')')?;
-            after.split_whitespace().next().map(|state| state != ZOMBIE)
-        })
-        .unwrap_or(false)
+        .is_some_and(|stat| stat_state_and_group(&stat).is_some_and(|(state, _)| state != ZOMBIE))
 }
 
 #[cfg(test)]

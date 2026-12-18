@@ -19,9 +19,10 @@
 //! the same limits, until the client leaves or sends none for the idle
 //! timeout (`conversation`).
 //!
-//! A task run whose turn ends well without the output the run requires
-//! (`Options::output`) is not done either: the agent gets one reminder
-//! turn, and the run fails if it still left none (`remind`).
+//! A task run whose turn ends well with a command still running or without
+//! the output the run requires (`Options::output`) gets one reminder turn
+//! (`remind`). Missing output still fails the run; remaining commands are
+//! reported before the usual process group cleanup.
 //!
 //! An agent whose context is compacted during the task's turn may lose
 //! what it was doing and where it hands back: agents have ended their
@@ -143,6 +144,10 @@ const REMINDER: &str = "You ended your turn without the output this run requires
                         hand back, say why in a request the brief allows.";
 const NO_OUTPUT: &str = "the agent ended its turn without the output the run requires, even \
                          after a reminder";
+const WAIT_IN_FOREGROUND: &str = "A command in your process group is still running. Wait for it \
+                                  in the foreground, then finish the hand-back.";
+const COMMAND_STILL_RUNNING: &str =
+    "the agent ended its turn with a command still running, even after a reminder";
 /// What a run that failed on a stalled turn says first, which tells it
 /// from a run whose agent failed by itself.
 pub const STALLED: &str = "the agent stalled";
@@ -271,8 +276,8 @@ pub struct RunResult {
     /// finished a turn in which it was asked to hand back.
     #[serde(default)]
     pub handed_back: bool,
-    /// The agent ended its task's turn without the output the run
-    /// requires, and was reminded once.
+    /// The agent ended its task's turn with a command still running or
+    /// without required output, and was reminded once.
     #[serde(default)]
     pub reminded: bool,
     /// The run failed because the agent, reminded, still left none of the
@@ -956,6 +961,7 @@ async fn drive(
     let permission_stop = signals.stop.clone();
     let permission_cancelling = signals.cancelling.clone();
     let after = signals.after_error.clone();
+    let group = agent.group();
     let connection = Client
         .builder()
         .name(CLIENT_NAME)
@@ -991,7 +997,7 @@ async fn drive(
             agent_client_protocol::on_receive_dispatch!(),
         )
         .connect_with(transport, async |cx: ConnectionTo<Agent>| {
-            Ok(session(cx, tap, &task, signals).await)
+            Ok(session(cx, tap, &task, signals, group).await)
         });
     let mut connection = std::pin::pin!(connection);
     // The error a failed turn ended on, while the agent is to hand back
@@ -1089,7 +1095,7 @@ struct Ended {
     /// The agent answered its turn with an error, or said the provider
     /// refused its request: it may still be able to hand back.
     errored: bool,
-    /// The agent was reminded of the output the run requires.
+    /// The agent was reminded to wait for a command or leave required output.
     reminded: bool,
     /// The agent ended its reminder's turn still without that output.
     no_handback: bool,
@@ -1320,6 +1326,20 @@ async fn wait_stop(stop: &mut watch::Receiver<Option<Stop>>) -> Option<Stop> {
         .and_then(|s| s.clone())
 }
 
+async fn before_stop<T>(
+    stop: &mut watch::Receiver<Option<Stop>>,
+    check: impl Future<Output = T>,
+) -> Result<T, Ended> {
+    tokio::select! {
+        biased;
+        why = wait_stop(stop) => Err(match why {
+            Some(why) => Ended::stopped(&why, false),
+            None => Ended::failure(LOST_STOP_SIGNAL.to_owned()),
+        }),
+        result = check => Ok(result),
+    }
+}
+
 /// A `session/prompt` response still on its way.
 type Turn<'a, F> = Pin<&'a mut F>;
 
@@ -1451,7 +1471,13 @@ where
 
 /// initialize, session/new, then the task's prompt turn and what the
 /// budget adds to it, all raced against the timeout and the budget.
-async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: Signals) -> Ended {
+async fn session(
+    cx: ConnectionTo<Agent>,
+    tap: &Tap,
+    task: &Task<'_>,
+    signals: Signals,
+    group: Option<rustix::process::Pid>,
+) -> Ended {
     let Signals {
         mut stop,
         mut nudges,
@@ -1498,6 +1524,15 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
             }
         };
     }
+    let group_check = match group {
+        Some(group) if conversation.is_none() => {
+            match before_stop(&mut stop, process::GroupCheck::start(group)).await {
+                Ok(check) => check,
+                Err(stopped) => return stopped,
+            }
+        }
+        _ => None,
+    };
     let request = PromptRequest::new(
         sid.clone(),
         vec![ContentBlock::Text(TextContent::new(task.prompt.to_owned()))],
@@ -1769,11 +1804,18 @@ async fn session(cx: ConnectionTo<Agent>, tap: &Tap, task: &Task<'_>, signals: S
             let Some(talk) = conversation.take().filter(|_| goes_on) else {
                 // A conversation's client sees for itself what the
                 // agent left; a task run's turn is the run.
-                return match &task.output {
-                    Some(check) if ended.outcome == Outcome::Success => {
-                        remind(&link, &mut stop, &mut nudges, check, ended).await
-                    }
-                    _ => ended,
+                return if ended.outcome == Outcome::Success {
+                    remind(
+                        &link,
+                        &mut stop,
+                        &mut nudges,
+                        task.output.as_ref(),
+                        group_check.as_ref(),
+                        ended,
+                    )
+                    .await
+                } else {
+                    ended
                 };
             };
             return match converse(&link, &mut stop, &mut nudges, talk, None).await {
@@ -2107,22 +2149,52 @@ async fn found_by_stop(check: &OutputCheck) -> bool {
     matches!(found, Ok(Ok(None)))
 }
 
-/// After the task's turn ENDED well: if the agent left no output that the
-/// run requires, one more turn in which it is reminded, under the same
-/// limits. A run whose agent still left none fails, rather than end well
-/// with nothing to show for it.
+/// After the task's turn ended well, give the agent at most one more turn
+/// under the same limits to wait for its commands and leave required output.
 async fn remind(
     link: &Link<'_>,
     stop: &mut watch::Receiver<Option<Stop>>,
     nudges: &mut mpsc::UnboundedReceiver<Nudge>,
-    check: &OutputCheck,
+    check: Option<&OutputCheck>,
+    group: Option<&process::GroupCheck>,
     ended: Ended,
 ) -> Ended {
-    let reason = match has_output(check, stop).await {
-        Ok(None) => return ended,
-        Ok(Some(reason)) => reason,
+    let output = async |stop: &mut watch::Receiver<Option<Stop>>| match check {
+        Some(check) => has_output(check, stop).await,
+        None => Ok(None),
+    };
+    let work = async || match group {
+        Some(group) => group.has_work().await,
+        None => false,
+    };
+    let missing = match output(stop).await {
+        Ok(missing) => missing,
         Err(stopped) => return stopped,
     };
+    let mut notes = Vec::new();
+    let running = match before_stop(stop, work()).await {
+        Ok(running) => running,
+        // A limit can prevent a reminder but the scan cannot undo a
+        // completed task.
+        Err(_) if missing.is_none() => return ended,
+        Err(stopped) => return stopped,
+    };
+    if running {
+        notes.push(WAIT_IN_FOREGROUND.to_owned());
+        link.tap.log(&[
+            "⚠ the agent ended its turn with a command still running: reminding it once".to_owned(),
+        ]);
+    }
+    let wait_only = missing.is_none();
+    if let Some(reason) = missing {
+        notes.push(format!("{REMINDER}\n{reason}"));
+        link.tap.log(&[
+            "⚠ the agent ended its turn without its required output: reminding it once".to_owned(),
+        ]);
+    }
+    if notes.is_empty() {
+        return ended;
+    }
     let Link {
         cx,
         tap,
@@ -2130,17 +2202,14 @@ async fn remind(
         cancelling,
         ..
     } = *link;
-    tap.log(&[
-        "⚠ the agent ended its turn without its required output: reminding it once".to_owned(),
-    ]);
-    let request = notice_prompt(sid, LABEL_REMINDER, format!("{REMINDER}\n{reason}"));
+    let request = notice_prompt(sid, LABEL_REMINDER, notes.join("\n\n"));
     let mut response = std::pin::pin!(cx.send_request(request).block_task());
     let answer = loop {
         tokio::select! {
             biased;
             r = &mut response => break prompt_result(r, tap),
             why = wait_stop(stop) => {
-                break stop_turn(cx, tap, sid, cancelling, why, response.as_mut(), Some(check)).await;
+                break stop_turn(cx, tap, sid, cancelling, why, response.as_mut(), check).await;
             }
             Some(nudge) = nudges.recv() => match nudge {
                 // The reminder is all the agent is to do now; an update
@@ -2171,22 +2240,45 @@ async fn remind(
         reminded: true,
         ..answer
     };
-    if reminded.outcome != Outcome::Success {
-        return reminded;
+    // A wait-only prompt error is advisory if the task's output still
+    // passes. Limits and unsuccessful attempts to supply missing output
+    // still decide the result as before.
+    let wait_error = wait_only && reminded.errored;
+    let mut ended = if reminded.outcome == Outcome::Success || wait_error {
+        match output(stop).await {
+            Ok(None) if wait_error => {
+                if let Some(error) = reminded.message {
+                    tap.log(&[digest::cut(&format!("⚠ wait reminder failed: {error}"))]);
+                }
+                Ended {
+                    reminded: true,
+                    ..ended
+                }
+            }
+            Ok(Some(_)) if !wait_error => Ended {
+                reminded: true,
+                no_handback: true,
+                stop_reason: reminded.stop_reason,
+                ..Ended::failure(NO_OUTPUT.to_owned())
+            },
+            Ok(_) => reminded,
+            Err(stopped) => Ended {
+                reminded: true,
+                ..stopped
+            },
+        }
+    } else {
+        reminded
+    };
+    // The scan is bounded and diagnostic only; the outcome is settled.
+    if work().await {
+        tap.log(&[format!("⚠ {COMMAND_STILL_RUNNING}")]);
+        ended.message = Some(match ended.message {
+            Some(message) => format!("{message}; {COMMAND_STILL_RUNNING}"),
+            None => COMMAND_STILL_RUNNING.to_owned(),
+        });
     }
-    match has_output(check, stop).await {
-        Ok(None) => reminded,
-        Ok(Some(_)) => Ended {
-            reminded: true,
-            no_handback: true,
-            stop_reason: reminded.stop_reason,
-            ..Ended::failure(NO_OUTPUT.to_owned())
-        },
-        Err(stopped) => Ended {
-            reminded: true,
-            ..stopped
-        },
-    }
+    ended
 }
 
 /// Answers each of the client's prompts with HANDING_BACK until it

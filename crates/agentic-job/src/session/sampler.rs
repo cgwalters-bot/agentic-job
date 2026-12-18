@@ -30,6 +30,8 @@ use rustix::process::Pid;
 use serde::Serialize;
 use tokio::time::{Instant, MissedTickBehavior};
 
+use super::process::{proc_entries, stat_state_and_group};
+
 /// In the transcript.
 pub const RESOURCES_FILE: &str = "resources.jsonl";
 /// The runs were lost 46 to 48 minutes into the agent's step.
@@ -37,7 +39,6 @@ const FROM: Duration = Duration::from_secs(40 * 60);
 const EVERY: Duration = Duration::from_secs(2 * 60);
 /// Minutes 40 to 360, the default job's: the file stays near 50 KiB.
 const MAX_SNAPSHOTS: u32 = 160;
-const PROC: &str = "/proc";
 const KIB_PER_MIB: u64 = 1024;
 const MIB: u64 = 1 << 20;
 
@@ -173,24 +174,17 @@ fn processes(group: Option<Pid>) -> (usize, usize, u64) {
     let uid = rustix::process::getuid().as_raw();
     let group = group.map(|g| g.as_raw_nonzero().get());
     let (mut agent, mut user, mut rss_kib) = (0, 0, 0);
-    let Ok(entries) = std::fs::read_dir(PROC) else {
+    let Ok(entries) = proc_entries() else {
         return (0, 0, 0);
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if !name
-            .to_str()
-            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
-        {
-            continue;
-        }
+    for (_, entry) in entries {
         if entry.metadata().is_ok_and(|m| m.uid() == uid) {
             user += 1;
         }
         let dir = entry.path();
-        let in_group = std::fs::read_to_string(dir.join("stat"))
+        let in_group = std::fs::read(dir.join("stat"))
             .ok()
-            .and_then(|stat| stat_group(&stat))
+            .and_then(|stat| stat_state_and_group(&stat).map(|(_, group)| group))
             .is_some_and(|g| Some(g) == group);
         if in_group {
             agent += 1;
@@ -199,13 +193,6 @@ fn processes(group: Option<Pid>) -> (usize, usize, u64) {
         }
     }
     (agent, user, rss_kib / KIB_PER_MIB)
-}
-
-/// The process group in `/proc/PID/stat`: the third field after the
-/// command, whose parentheses may hold anything.
-fn stat_group(stat: &str) -> Option<i32> {
-    let (_, after) = stat.rsplit_once(')')?;
-    after.split_whitespace().nth(2)?.parse().ok()
 }
 
 /// A `KEY: N kB` line of `/proc/meminfo` or `/proc/PID/status`.
@@ -266,7 +253,11 @@ mod tests {
             ("42 (node", None),
         ];
         for (stat, want) in cases {
-            assert_eq!(stat_group(stat), want, "{stat}");
+            assert_eq!(
+                stat_state_and_group(stat.as_bytes()).map(|(_, group)| group),
+                want,
+                "{stat}"
+            );
         }
     }
 

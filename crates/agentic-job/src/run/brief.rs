@@ -403,7 +403,10 @@ pub fn guide(
         .filter(|_| carrier.is_some_and(|(kind, _)| kind == PUSH_TO_PULL_REQUEST_BRANCH));
     let mut text = String::from(
         "How this run hands back its results. Nothing else leaves this machine, and all of it \
-         is published.\n\n",
+         is published.\n\nA non-listening task run can end as soon as its turn ends, so run long \
+         commands in the foreground and wait for them to finish. The harness can send one \
+         reminder for new process-group members visible in `/proc`; host policy can hide \
+         orphaned commands, so do not rely on the reminder.\n\n",
     );
     let tree = if let Some((_, rules)) = &carrier {
         let proposed = match push {

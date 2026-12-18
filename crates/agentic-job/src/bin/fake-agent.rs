@@ -84,7 +84,7 @@
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -150,6 +150,9 @@ enum Step {
     Execute {
         title: String,
         command: String,
+        /// Keep the process parented by the fake agent across turns.
+        #[serde(default)]
+        background: bool,
     },
     Read {
         title: String,
@@ -652,7 +655,9 @@ fn play(
         Step::Stop(_) | Step::Exit(_) | Step::Fail(_) | Step::RateLimit(_) | Step::Finish(_) => {
             return Ok(());
         }
-        Step::Execute { title, command } => (title, "execute", json!({"command": fill(command)})),
+        Step::Execute { title, command, .. } => {
+            (title, "execute", json!({"command": fill(command)}))
+        }
         Step::Read { title, path, lines } => {
             (title, "read", json!({"path": fill(path), "lines": lines}))
         }
@@ -682,7 +687,7 @@ fn play(
         json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "in_progress"}),
     );
     let (ok, text, raw_output) = match step {
-        Step::Execute { .. } => {
+        Step::Execute { background, .. } => {
             let command = input["command"].as_str().unwrap_or_default();
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let token = match home {
@@ -694,22 +699,36 @@ fn play(
             if let Some(token) = token {
                 sh.env(GITHUB_TOKEN_VAR, token);
             }
-            match sh.output() {
-                Ok(out) => {
-                    let code = out.status.code().unwrap_or(-1);
-                    let (stdout, stderr) = (
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr),
-                    );
-                    // A failure's first line is what the log shows: its error.
-                    let text = if code == 0 {
-                        format!("{stdout}{stderr}")
-                    } else {
-                        format!("{stderr}{stdout}")
-                    };
-                    (code == 0, text, json!({"exit_code": code}))
+            if *background {
+                let child = sh
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("starting background command")?;
+                (
+                    true,
+                    "started command".to_owned(),
+                    json!({"pid": child.id()}),
+                )
+            } else {
+                match sh.output() {
+                    Ok(out) => {
+                        let code = out.status.code().unwrap_or(-1);
+                        let (stdout, stderr) = (
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr),
+                        );
+                        // A failure's first line is what the log shows: its error.
+                        let text = if code == 0 {
+                            format!("{stdout}{stderr}")
+                        } else {
+                            format!("{stderr}{stdout}")
+                        };
+                        (code == 0, text, json!({"exit_code": code}))
+                    }
+                    Err(e) => (false, format!("running sh: {e}"), Value::Null),
                 }
-                Err(e) => (false, format!("running sh: {e}"), Value::Null),
             }
         }
         Step::Read { lines, .. } => {
