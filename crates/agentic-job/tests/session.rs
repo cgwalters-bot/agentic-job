@@ -3345,37 +3345,91 @@ const START_COMMAND: &str = r#"[
          "command": "echo $$ > worker; read -r line < release && touch finished"}}
     ]"#;
 
+/// A task's turn that left its output, or needs none, gets no further
+/// turn, and a command it left running is only recorded; one that left
+/// none is reminded once, and of a running command too.
 #[test]
 fn a_turn_that_ends_with_a_command_running() {
+    const OUTPUT: &str = "work/output.txt";
     const FINISH: &str = r#"[{"execute": {"title": "Finish the command", "command":
         "echo done > release; pid=$(cat worker); for try in $(seq 100); do case $(ps -o stat= -p \"$pid\") in ''|Z*) test -f finished; exit ;; esac; sleep 0.02; done; exit 1"}}]"#;
     const DONE: &str = r#"[{"say": "Done."}]"#;
-    for (script, later, client, output, reminded, finished, still_running) in [
-        (START_COMMAND, FINISH, None, None, true, true, false),
-        (START_COMMAND, DONE, None, None, true, false, true),
+    let write_output = |steps: &str| {
+        let mut steps: Vec<Value> = serde_json::from_str(steps).unwrap();
+        steps.push(
+            json!({"write": {"title": "Write", "path": "{cwd}/output.txt", "content": "noop\n"}}),
+        );
+        json!(steps).to_string()
+    };
+    let (start_and_write, finish_and_write) = (write_output(START_COMMAND), write_output(FINISH));
+    let listening = || {
+        Some((
+            (|client: &mut Client| {
+                let sid =
+                    client.request(1, "session/new", json!({}))["result"]["sessionId"].clone();
+                client.wait_for_the_task(&sid);
+            }) as Play,
+            Duration::from_secs(60),
+        ))
+    };
+    // (the task's turn, any later one's, a listening client, the output
+    // the run requires, whether it succeeds, what the agent is reminded
+    // of, whether the command finished, and whether one is recorded as
+    // still running)
+    for (script, later, client, output, success, reminder, finished, still_running) in [
+        // Output passing with a command running.
         (
-            START_COMMAND,
+            start_and_write.as_str(),
             DONE,
             None,
-            Some("work/output.txt"),
+            Some(OUTPUT),
             true,
+            None,
             false,
             true,
         ),
-        (DONE, DONE, None, None, false, false, false),
+        // No output required, with a command running.
+        (START_COMMAND, DONE, None, None, true, None, false, true),
+        // Output missing with a command running: one combined reminder.
         (
             START_COMMAND,
             DONE,
-            Some((
-                (|client: &mut Client| {
-                    let sid =
-                        client.request(1, "session/new", json!({}))["result"]["sessionId"].clone();
-                    client.wait_for_the_task(&sid);
-                }) as Play,
-                Duration::from_secs(60),
-            )),
             None,
+            Some(OUTPUT),
             false,
+            Some("output_and_command"),
+            false,
+            true,
+        ),
+        (
+            START_COMMAND,
+            finish_and_write.as_str(),
+            None,
+            Some(OUTPUT),
+            true,
+            Some("output_and_command"),
+            true,
+            false,
+        ),
+        // Output missing with none running, as before.
+        (
+            DONE,
+            DONE,
+            None,
+            Some(OUTPUT),
+            false,
+            Some("output"),
+            false,
+            false,
+        ),
+        (DONE, DONE, None, None, true, None, false, false),
+        (
+            START_COMMAND,
+            DONE,
+            listening(),
+            None,
+            true,
+            None,
             false,
             false,
         ),
@@ -3390,22 +3444,22 @@ fn a_turn_that_ends_with_a_command_running() {
                 ..Setup::default()
             },
         );
-        if output.is_some() {
-            assert_result(&r, 1, "failure");
-        } else {
+        if success {
             assert_result(&r, 0, "success");
+        } else {
+            assert_result(&r, 1, "failure");
         }
         assert_eq!(r.result["stop_reason"], "end_turn", "{}", r.log);
-        assert_eq!(r.result["reminded"], reminded, "{}", r.log);
-        let reminder = match (reminded, output) {
-            (false, _) => Value::Null,
-            (true, None) => json!("command"),
-            (true, Some(_)) => json!("output_and_command"),
+        assert_eq!(r.result["reminded"], reminder.is_some(), "{}", r.log);
+        assert_eq!(r.result["reminder"], json!(reminder), "{}", r.result);
+        assert_eq!(r.result["no_handback"], !success, "{}", r.log);
+        let notices: &[&str] = if reminder.is_some() {
+            &["reminder"]
+        } else {
+            &[]
         };
-        assert_eq!(r.result["reminder"], reminder, "{}", r.result);
-        assert_eq!(r.result["no_handback"], output.is_some(), "{}", r.log);
-        assert_eq!(r.notices(), if reminded { &["reminder"][..] } else { &[] });
-        if reminded {
+        assert_eq!(r.notices(), notices);
+        if let Some(reminder) = reminder {
             let prompt = r
                 .records
                 .iter()
@@ -3416,18 +3470,22 @@ fn a_turn_that_ends_with_a_command_running() {
             let text = prompt["msg"]["params"]["prompt"][0]["text"]
                 .as_str()
                 .unwrap();
-            assert!(text.contains("in the foreground"), "{text}");
+            assert!(text.contains("No output was left."), "{text}");
             assert_eq!(
-                text.contains("No output was left."),
-                output.is_some(),
+                text.contains("in the foreground"),
+                reminder == "output_and_command",
                 "{text}"
             );
         }
         assert_eq!(r.path("work/finished").exists(), finished, "{}", r.log);
         let message = r.result["message"].as_str();
-        if still_running {
-            assert!(message.is_some_and(|m| m.contains("command still running")));
-        } else if client.is_none() {
+        assert_eq!(
+            message.is_some_and(|m| m.contains("command still running")),
+            still_running,
+            "{}",
+            r.result
+        );
+        if success && !still_running && client.is_none() {
             assert_eq!(message, None, "{}", r.log);
         }
     }
@@ -3455,109 +3513,6 @@ fn fake_agent_reaps_finished_background_commands() {
     );
     assert_result(&r, 0, "success");
     assert!(r.path("work/reaped").exists(), "{}", r.log);
-}
-
-/// A reminder that only asked the agent to wait advises: however its turn
-/// ends, the completed task stands while its output does, and a run whose
-/// agent removed its output in it fails.
-#[test]
-fn a_wait_reminder_cannot_undo_a_completed_task() {
-    const OUTPUT: &str = "work/output.txt";
-    let mut steps: Vec<Value> = serde_json::from_str(START_COMMAND).unwrap();
-    steps.push(
-        json!({"write": {"title": "Write", "path": "{cwd}/output.txt", "content": "noop\n"}}),
-    );
-    let script = json!(steps).to_string();
-    // (how the agent ends the reminder, what the log says of it, the run's
-    // timeout, and its exit code and outcome once the agent has removed
-    // its output)
-    for (end, said, timeout_s, code, outcome) in [
-        (json!({"say": "Done."}), None, 60, 1, "failure"),
-        (
-            json!({"fail": "HTTP 503: Service Unavailable"}),
-            Some("wait reminder ended: session/prompt failed: HTTP 503: Service Unavailable"),
-            60,
-            1,
-            "failure",
-        ),
-        // ACP's stop at the agent's own turn limit.
-        (
-            json!({"stop": "max_turn_requests"}),
-            Some("wait reminder ended: the agent stopped: max_turn_requests"),
-            60,
-            3,
-            "budget",
-        ),
-        // Its transport closes.
-        (
-            json!({"exit": 7}),
-            Some("wait reminder ended: "),
-            60,
-            1,
-            "failure",
-        ),
-        // An agent that never answers, nor its cancellation, until the
-        // run's time is nearly up.
-        (
-            json!({"execute": {"title": "Hang", "command": "sleep 600"}}),
-            Some("cancelling the reminder"),
-            5,
-            124,
-            "timeout",
-        ),
-    ] {
-        for remove in [false, true] {
-            let mut later = vec![end.clone()];
-            if remove {
-                later.insert(
-                    0,
-                    json!({"execute": {"title": "Remove output", "command": "rm output.txt"}}),
-                );
-            }
-            let later = json!(later).to_string();
-            let r = run(
-                SCRIPT_AND_LATER,
-                Setup {
-                    files: &[("script.json", &script), ("later.json", &later)],
-                    timeout_s,
-                    output: Some(OUTPUT),
-                    ..Setup::default()
-                },
-            );
-            if remove {
-                assert_result(&r, code, outcome);
-            } else {
-                assert_result(&r, 0, "success");
-                assert_eq!(r.result["stop_reason"], "end_turn", "{}", r.log);
-                assert!(r.result["provider_error"].is_null(), "{}", r.result);
-            }
-            if let Some(said) = said {
-                assert!(r.log.contains(said), "{}", r.log);
-            }
-            // The reminder's turn is cut short near the limit, not after
-            // a cancellation's full grace.
-            assert!(
-                r.elapsed < Duration::from_secs(timeout_s + 15),
-                "took {:?}",
-                r.elapsed
-            );
-            assert_eq!(r.path(OUTPUT).exists(), !remove, "{}", r.log);
-            assert_eq!(r.result["reminded"], true, "{}", r.log);
-            assert_eq!(r.result["reminder"], "command", "{}", r.result);
-            assert_eq!(r.notices(), &["reminder"]);
-            // No session is left to look for commands after the agent
-            // exits.
-            if end["exit"].is_null() {
-                assert!(
-                    r.result["message"]
-                        .as_str()
-                        .is_some_and(|m| m.contains("command still running")),
-                    "{}",
-                    r.result
-                );
-            }
-        }
-    }
 }
 
 /// A process the agent leaves in its group does not outlive the session;

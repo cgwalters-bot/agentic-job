@@ -524,8 +524,9 @@ pub fn summarize(inputs: &Inputs) -> Value {
         "handed_back".into(),
         json!(inputs.result.is_some_and(|r| r.handed_back)),
     );
-    // Whether the agent was reminded once after its task's turn, and of
-    // what: missing output, a command still running, or both.
+    // Whether the agent ended its turn without the output the run
+    // requires and was reminded of it once, and of a command still
+    // running too.
     s.insert(
         "reminded".into(),
         json!(inputs.result.is_some_and(|r| r.reminded)),
@@ -807,10 +808,9 @@ pub fn markdown(s: &Value) -> String {
         out.extend([String::new(), format!("{stopped}: {handed_back}.")]);
     }
     if s["reminded"] == true {
-        // A result from before reminders had causes was only ever for
-        // missing output.
+        // A result from before reminders named running commands has no
+        // `reminder`.
         let why = match s["reminder"].as_str() {
-            Some("command") => "with a command still running",
             Some("output_and_command") => {
                 "without its required output and with a command still running"
             }
@@ -2026,7 +2026,7 @@ Replaced 3 inference address or agent-facing token occurrence(s) in the hand-bac
                 measured.agent_logs.clone(),
                 None,
             ),
-            // A result from before reminders had causes.
+            // A result from before reminders named running commands.
             (
                 RunResult {
                     reminded: true,
@@ -2039,11 +2039,6 @@ Replaced 3 inference address or agent-facing token occurrence(s) in the hand-bac
                 reminded(Some(Reminder::Output)),
                 missing_log.clone(),
                 Some("without its required output and"),
-            ),
-            (
-                reminded(Some(Reminder::Command)),
-                missing_log.clone(),
-                Some("with a command still running and"),
             ),
             (
                 reminded(Some(Reminder::OutputAndCommand)),

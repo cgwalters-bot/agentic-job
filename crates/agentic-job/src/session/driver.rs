@@ -20,11 +20,12 @@
 //! timeout (`conversation`).
 //!
 //! A task run whose turn ends well without the output the run requires
-//! (`Options::output`) gets one reminder turn, and fails if it still left
-//! none (`remind`). One that left it, or needs none, but left a command
-//! running gets one advisory turn instead, which cannot change its result
-//! unless it removes that output (`advise`). Remaining commands are
-//! reported before the usual process group cleanup.
+//! (`Options::output`) is not done either: the agent gets one reminder
+//! turn, which also names a command still running in its process group,
+//! and the run fails if it still left none (`remind`). A turn that left
+//! its output gets no further turn. Commands still running when the
+//! session is done with the agent are recorded in its result before the
+//! usual process group cleanup.
 //!
 //! An agent whose context is compacted during the task's turn may lose
 //! what it was doing and where it hands back: agents have ended their
@@ -148,15 +149,10 @@ const NO_OUTPUT: &str = "the agent ended its turn without the output the run req
                          after a reminder";
 /// The process scan cannot tell a task's command from a helper that lives
 /// as long as the session, so the agent is not told to wait for every one.
-const WAIT_IN_FOREGROUND: &str = "A command in your process group is still running. If your work \
-                                  still needs it, finish it in the foreground; if not, stop it. \
-                                  Then finish the hand-back.";
-/// How long an advisory reminder's turn gets to wind down after a limit
-/// cancels it: the task's result is settled, so it is only for the agent to
-/// stop writing before its output is checked again.
-const ADVICE_CANCEL_GRACE: Duration = Duration::from_secs(5);
-const COMMAND_STILL_RUNNING: &str =
-    "the agent ended its turn with a command still running, even after a reminder";
+const WAIT_IN_FOREGROUND: &str = "A command in your process group is still running. Before you \
+                                  hand back, finish it in the foreground if your work still needs \
+                                  it, or stop it if not.";
+const COMMAND_STILL_RUNNING: &str = "the agent ended its turn with a command still running";
 /// What a run that failed on a stalled turn says first, which tells it
 /// from a run whose agent failed by itself.
 pub const STALLED: &str = "the agent stalled";
@@ -265,15 +261,13 @@ impl Outcome {
 /// ([`RunResult::stopped_by_provider`]).
 pub const PROVIDER_STOPPED: &str = "the model provider stopped the run";
 
-/// Why the agent was reminded after its task's turn (`remind`).
+/// What the agent was reminded of after its task's turn (`remind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reminder {
     /// It left none of the output the run requires.
     Output,
-    /// It left a command running in its process group.
-    Command,
-    /// Both.
+    /// It left none, and a command running in its process group.
     OutputAndCommand,
 }
 
@@ -297,8 +291,8 @@ pub struct RunResult {
     /// finished a turn in which it was asked to hand back.
     #[serde(default)]
     pub handed_back: bool,
-    /// The agent ended its task's turn with a command still running or
-    /// without required output, and was reminded once.
+    /// The agent ended its task's turn without the output the run
+    /// requires, and was reminded once.
     #[serde(default)]
     pub reminded: bool,
     /// What the agent was reminded of, if it was.
@@ -808,7 +802,6 @@ pub async fn run(opts: Options) -> Result<RunResult> {
                 cancelling: Arc::new(AtomicBool::new(false)),
                 session_id,
                 after_error: Arc::default(),
-                settled: Arc::default(),
                 conversation,
                 stalls: stalls.clone(),
                 resends: resends.clone(),
@@ -988,8 +981,6 @@ async fn drive(
     let permission_stop = signals.stop.clone();
     let permission_cancelling = signals.cancelling.clone();
     let after = signals.after_error.clone();
-    let settled = signals.settled.clone();
-    let output = task.output.clone();
     let group = agent.group();
     let connection = Client
         .builder()
@@ -1046,41 +1037,18 @@ async fn drive(
     };
     // The agent exiting ends the session, whatever it was waiting for.
     let ended = tokio::select! {
-        r = &mut connection => r.map_err(transport_failed),
+        r = &mut connection => r.unwrap_or_else(transport_failed),
         // Its last answer may still be on its way in: an agent that
         // answers its turn and exits has not failed.
         _ = agent.wait() => match tokio::time::timeout(EXIT_GRACE, &mut connection).await {
-            Ok(r) => r.map_err(transport_failed),
+            Ok(r) => r.unwrap_or_else(transport_failed),
             // One that exits while it is to hand back after an error
             // failed with that error.
-            Err(_) => Err(match pending() {
+            Err(_) => match pending() {
                 Some(Pending { error, class }) => Ended { class, ..Ended::failure(error) },
                 None => Ended::failure(AGENT_EXITED.to_owned()),
-            }),
+            },
         },
-    };
-    // One that exits during an advisory reminder still has its task's
-    // result, as long as its output passes.
-    let settled = settled.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let ended = match (ended, settled) {
-        (Ok(ended), _) | (Err(ended), None) => ended,
-        (Err(failed), Some(settled)) => {
-            let found = match &output {
-                Some(check) => found_by_stop(check).await,
-                None => true,
-            };
-            if let Some(why) = failed.message.as_deref() {
-                tap.log(&[digest::cut(&format!("⚠ wait reminder ended: {why}"))]);
-            }
-            if found {
-                settled
-            } else {
-                Ended {
-                    reminder: settled.reminder,
-                    ..failed
-                }
-            }
-        }
     };
     // A failure is usually the agent having died, and its exit status and
     // last words say more than the request that happened to be waiting.
@@ -1138,7 +1106,6 @@ fn meta(value: Value) -> Map<String, Value> {
 }
 
 /// How a session ended.
-#[derive(Clone)]
 struct Ended {
     outcome: Outcome,
     stop_reason: Option<String>,
@@ -1297,10 +1264,6 @@ struct Signals {
     /// The error the task's turn ended on, while the agent is to hand
     /// back after it, or the task is to be sent again (`after_error`).
     after_error: Arc<Mutex<Option<Pending>>>,
-    /// The task's result once an advisory reminder starts (`advise`): what
-    /// the run ends with if the agent exits or its streams fail before the
-    /// session ends.
-    settled: Arc<Mutex<Option<Ended>>>,
     conversation: Option<Conversation>,
     stalls: Arc<Stalls>,
     resends: Arc<Resends>,
@@ -1519,23 +1482,9 @@ async fn cancel_turn<F>(
 where
     F: Future,
 {
-    cancel_turn_within(cx, sid, cancelling, turn, CANCEL_GRACE).await
-}
-
-/// `cancel_turn`, waiting up to GRACE for the answer.
-async fn cancel_turn_within<F>(
-    cx: &ConnectionTo<Agent>,
-    sid: &SessionId,
-    cancelling: &AtomicBool,
-    turn: Turn<'_, F>,
-    grace: Duration,
-) -> Option<F::Output>
-where
-    F: Future,
-{
     cancelling.store(true, Ordering::Relaxed);
     let _ = cx.send_notification(CancelNotification::new(sid.clone()));
-    let answer = tokio::time::timeout(grace, turn).await.ok();
+    let answer = tokio::time::timeout(CANCEL_GRACE, turn).await.ok();
     cancelling.store(false, Ordering::Relaxed);
     answer
 }
@@ -1555,7 +1504,6 @@ async fn session(
         cancelling,
         session_id,
         after_error: pending_error,
-        settled,
         mut conversation,
         stalls,
         resends,
@@ -1883,7 +1831,6 @@ async fn session(
                         &mut nudges,
                         task.output.as_ref(),
                         group_check.as_ref(),
-                        &settled,
                         ended,
                     )
                     .await
@@ -2222,20 +2169,22 @@ async fn found_by_stop(check: &OutputCheck) -> bool {
     matches!(found, Ok(Ok(None)))
 }
 
-/// After the task's turn ENDED well: one more turn under the same limits
-/// if the agent left none of the output the run requires (CHECK), or a
-/// command running in its process group (GROUP). Commands still running
-/// after it are reported; the process group is killed after the session.
+/// After the task's turn ENDED well: if the agent left no output that the
+/// run requires (CHECK), one more turn in which it is reminded, under the
+/// same limits, and told of a command still running in its process group
+/// (GROUP). A run whose agent still left none fails, rather than end well
+/// with nothing to show for it. Commands still running when the session
+/// is done with the agent are recorded in its result; the process group is
+/// killed after the session.
 async fn remind(
     link: &Link<'_>,
     stop: &mut watch::Receiver<Option<Stop>>,
     nudges: &mut mpsc::UnboundedReceiver<Nudge>,
     check: Option<&OutputCheck>,
     group: Option<&process::GroupCheck>,
-    settled: &Mutex<Option<Ended>>,
     ended: Ended,
 ) -> Ended {
-    let work = async || match group {
+    let running = async || match group {
         Some(group) => group.has_work().await,
         None => false,
     };
@@ -2246,67 +2195,42 @@ async fn remind(
         },
         None => None,
     };
-    let running = match before_stop(stop, work()).await {
-        Ok(running) => running,
-        // A limit can prevent a reminder but the scan cannot undo a
-        // completed task.
-        Err(_) if missing.is_none() => return ended,
-        Err(stopped) => return stopped,
-    };
-    if running {
-        link.tap.log(&[
-            "⚠ the agent ended its turn with a command still running: reminding it once".to_owned(),
-        ]);
-    }
-    let mut ended = match missing {
+    let ended = match missing {
         Some((check, reason)) => {
-            link.tap.log(&[
-                "⚠ the agent ended its turn without its required output: reminding it once"
-                    .to_owned(),
-            ]);
-            let text = format!("{REMINDER}\n{reason}");
-            let (text, cause) = if running {
-                (
-                    format!("{WAIT_IN_FOREGROUND}\n\n{text}"),
-                    Reminder::OutputAndCommand,
-                )
+            let reminder = if running().await {
+                Reminder::OutputAndCommand
             } else {
-                (text, Reminder::Output)
+                Reminder::Output
             };
-            match remind_output(link, stop, nudges, check, text, cause).await {
-                // Near a limit, as in the task's turn: the agent was
-                // asked to hand back instead.
-                Err(ended) => return ended,
-                Ok(ended) => ended,
-            }
+            remind_output(link, stop, nudges, check, reason, reminder).await
         }
-        None if running => advise(link, stop, nudges, check, settled, ended).await,
-        None => return ended,
+        None => ended,
     };
-    // The scan is bounded and diagnostic only; the outcome is settled.
-    if work().await {
-        link.tap.log(&[format!("⚠ {COMMAND_STILL_RUNNING}")]);
-        ended.message = Some(match ended.message {
+    // The scan is bounded and diagnostic only: it never changes the outcome.
+    if !running().await {
+        return ended;
+    }
+    link.tap.log(&[format!("⚠ {COMMAND_STILL_RUNNING}")]);
+    Ended {
+        message: Some(match ended.message {
             Some(message) => format!("{message}; {COMMAND_STILL_RUNNING}"),
             None => COMMAND_STILL_RUNNING.to_owned(),
-        });
+        }),
+        ..ended
     }
-    ended
 }
 
-/// The reminder's turn, TEXT, for an agent that left none of the output
-/// the run requires (CHECK), for CAUSE. A run whose agent still left none
-/// fails, rather than end well with nothing to show for it. Near a limit,
-/// the agent is interrupted to hand back, and how that ends is the error.
+/// The reminder's turn for an agent that left none of the output the run
+/// requires (CHECK), for REASON, and told of a running command if that is
+/// part of the REMINDER.
 async fn remind_output(
     link: &Link<'_>,
     stop: &mut watch::Receiver<Option<Stop>>,
     nudges: &mut mpsc::UnboundedReceiver<Nudge>,
     check: &OutputCheck,
-    text: String,
-    cause: Reminder,
-) -> Result<Ended, Ended> {
-    let reminder = Some(cause);
+    reason: String,
+    reminder: Reminder,
+) -> Ended {
     let Link {
         cx,
         tap,
@@ -2314,6 +2238,17 @@ async fn remind_output(
         cancelling,
         ..
     } = *link;
+    let (cause, text) = match reminder {
+        Reminder::Output => ("", format!("{REMINDER}\n{reason}")),
+        Reminder::OutputAndCommand => (
+            " and with a command still running",
+            format!("{WAIT_IN_FOREGROUND}\n\n{REMINDER}\n{reason}"),
+        ),
+    };
+    tap.log(&[format!(
+        "⚠ the agent ended its turn without its required output{cause}: reminding it once"
+    )]);
+    let reminder = Some(reminder);
     let request = notice_prompt(sid, LABEL_REMINDER, text);
     let mut response = std::pin::pin!(cx.send_request(request).block_task());
     let answer = loop {
@@ -2340,122 +2275,27 @@ async fn remind_output(
                         Some(Ok(_)) => hand_back(link, stop, &why, text, window).await,
                         _ => Ended::stopped(&why, false),
                     };
-                    return Err(Ended { reminder, ..ended });
+                    return Ended { reminder, ..ended };
                 }
             },
         }
     };
     let reminded = Ended { reminder, ..answer };
     if reminded.outcome != Outcome::Success {
-        return Ok(reminded);
+        return reminded;
     }
-    Ok(match has_output(check, stop).await {
+    match has_output(check, stop).await {
         Ok(None) => reminded,
-        Ok(Some(_)) => failed_reminder(reminded, cause),
+        Ok(Some(_)) => Ended {
+            reminder,
+            no_handback: true,
+            stop_reason: reminded.stop_reason,
+            ..Ended::failure(NO_OUTPUT.to_owned())
+        },
         Err(stopped) => Ended {
             reminder,
             ..stopped
         },
-    })
-}
-
-/// A reminder's turn, for CAUSE, that the agent ANSWERED well, with no
-/// output left.
-fn failed_reminder(answered: Ended, cause: Reminder) -> Ended {
-    Ended {
-        reminder: Some(cause),
-        no_handback: true,
-        stop_reason: answered.stop_reason,
-        ..Ended::failure(NO_OUTPUT.to_owned())
-    }
-}
-
-/// The task's turn ENDED well with the output the run requires (CHECK),
-/// or none required, but a command still running: one turn that asks the
-/// agent to finish or stop it. The task's result is settled before the
-/// turn starts (kept in SETTLED for `drive`, should the agent exit or its
-/// streams fail before the session ends), and the turn only advises. However it ends (an
-/// answer, an error, a stop reason, or a limit, at which it is cancelled
-/// without a hand-back), the result stands unless the output no longer
-/// passes; then the run fails as after a reminder for missing output.
-async fn advise(
-    link: &Link<'_>,
-    stop: &mut watch::Receiver<Option<Stop>>,
-    nudges: &mut mpsc::UnboundedReceiver<Nudge>,
-    check: Option<&OutputCheck>,
-    settled: &Mutex<Option<Ended>>,
-    ended: Ended,
-) -> Ended {
-    let Link {
-        cx,
-        tap,
-        sid,
-        cancelling,
-        ..
-    } = *link;
-    let reminder = Some(Reminder::Command);
-    let ended = Ended { reminder, ..ended };
-    // Left there until the session ends: the output check and the scan
-    // after the turn take time an agent that exits meanwhile is not given.
-    *settled.lock().unwrap_or_else(|e| e.into_inner()) = Some(ended.clone());
-    let request = notice_prompt(sid, LABEL_REMINDER, WAIT_IN_FOREGROUND.to_owned());
-    let mut response = std::pin::pin!(cx.send_request(request).block_task());
-    // The agent's answer, or what the limit that cut the turn short would
-    // make of a run without its output.
-    let answer = loop {
-        let why = tokio::select! {
-            biased;
-            r = &mut response => break Ok(prompt_result(r, tap)),
-            why = wait_stop(stop) => why,
-            Some(nudge) = nudges.recv() => match nudge {
-                Nudge::Notice { .. } => continue,
-                Nudge::Item(seen) => {
-                    from_item(link, seen, true);
-                    continue;
-                }
-                Nudge::Timed(timed) => {
-                    on_time(link, timed, true);
-                    continue;
-                }
-                // Near a limit: its output passed, so there is nothing
-                // more to hand back.
-                Nudge::HandBack { why, .. } => Some(why),
-            },
-        };
-        let limited = match why {
-            Some(why) => {
-                tap.log(&[format!("⚠ {}: cancelling the reminder", stopped(&why).1)]);
-                Ended::stopped(&why, false)
-            }
-            None => Ended::failure(LOST_STOP_SIGNAL.to_owned()),
-        };
-        let cancel =
-            cancel_turn_within(cx, sid, cancelling, response.as_mut(), ADVICE_CANCEL_GRACE);
-        let _ = cancel.await;
-        break Err(limited);
-    };
-    if let Ok(Ended {
-        outcome,
-        message: Some(why),
-        ..
-    }) = &answer
-        && *outcome != Outcome::Success
-    {
-        tap.log(&[digest::cut(&format!("⚠ wait reminder ended: {why}"))]);
-    }
-    let found = match check {
-        Some(check) => match has_output(check, stop).await {
-            Ok(missing) => missing.is_none(),
-            Err(_) => found_by_stop(check).await,
-        },
-        None => true,
-    };
-    match answer {
-        _ if found => ended,
-        Ok(answer) if answer.outcome == Outcome::Success => {
-            failed_reminder(answer, Reminder::Command)
-        }
-        Ok(failed) | Err(failed) => Ended { reminder, ..failed },
     }
 }
 

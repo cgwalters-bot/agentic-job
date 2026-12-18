@@ -156,14 +156,11 @@ without one, the harness normally sends one reminder; if nothing is handed back,
 the run fails. An incomplete [checkpoint](safe-outputs.md#ready-or-draft) stays
 incomplete even if the turn ends normally.
 
-After a non-listening task turn, the harness can also use that same reminder to
-ask the agent to finish or stop new members of its process group. The scan only
-sees members visible in `/proc`; host policy may hide orphaned commands. When
-the task's output already passes, or none is required, the task's result is
-settled first and the reminder only advises: it is cancelled near the run's
-limits, and however it ends (an answer, an error, a stop reason, the agent
-exiting or a limit) the result stands unless the output no longer passes, in
-which case the run fails. The harness logs why the reminder ended.
+After a non-listening task turn, that reminder also asks the agent to finish or
+stop new members of its process group that are still running. A turn that left
+its output, or needs none, gets no further turn: such commands are only logged
+and recorded in the result before the process group is killed. The scan only
+sees members visible in `/proc`; host policy may hide orphaned commands.
 
 ## Updates of the run's item
 
