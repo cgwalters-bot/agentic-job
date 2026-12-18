@@ -728,6 +728,7 @@ pub async fn run(opts: Options) -> Result<RunResult> {
         first_request_deadline: &first_request_deadline,
         notices: spec.notices,
         steering: spec.steering,
+        spend_only: limits.budget_aic.is_some() && limits.max_requests.is_none(),
         hand_back_window: Budget::new(limits.clone()).hand_back_window(),
         stall: spec.stall_timeout.map(Duration::from_secs),
         rate_limit_code: spec.rate_limit_code,
@@ -940,6 +941,8 @@ struct Task<'a> {
     notices: bool,
     /// The agent takes `_session/steering` (`AgentSpec::steering`).
     steering: bool,
+    /// A budget is the run's only limit on spending: no request cap.
+    spend_only: bool,
     /// How long the agent gets to hand back after its turn ended on an
     /// error: as long as near a limit.
     hand_back_window: Duration,
@@ -2579,6 +2582,25 @@ async fn setup(
         meta.get(steer::STEERING)
             .is_some_and(|s| s["supported"] == true)
     });
+    // An agent with background child sessions (opencode 2.x) reports what
+    // they spent only when the parent's prompt ends, and the session waits
+    // for them, so a budget alone would see their spending only past it.
+    // Checked against the agent that started, whatever installed it,
+    // before it can spend anything.
+    let background = (initialized.agent_capabilities.meta.as_ref())
+        .and_then(|meta| meta.get(digest::CHILD_SESSION_UPDATES))
+        .is_some_and(|v| v == true);
+    if background && task.spend_only {
+        let agent = (initialized.agent_info.as_ref()).map_or_else(
+            || "the agent".to_owned(),
+            |i| format!("{} {}", i.name, i.version),
+        );
+        return Err(Ended::failure(format!(
+            "{agent} runs subagents in the background and reports their cost only when a turn \
+             ends, too late for limits.budget alone: set limits.max-requests, which the inference \
+             proxy counts as requests are made, or run opencode 1.x"
+        )));
+    }
     // An agent that cannot take them would run without the tools the
     // task is about, or reach for them some other way.
     if !task.mcp_servers.is_empty() && !initialized.agent_capabilities.mcp_capabilities.http {

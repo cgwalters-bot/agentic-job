@@ -1213,7 +1213,8 @@ The broker must implement the
   workflow it runs in. See [inference admission](inference.md#which-workflows-a-broker-admits).
 - **Agent programs and limits:** `agent: claude` defaults to
   `@agentclientprotocol/claude-agent-acp@0.88.0` (the ACP adapter, which brings
-  the Claude Agent SDK); `agent: opencode` defaults to `@opencode/cli@2.6.4`.
+  the Claude Agent SDK); `agent: opencode` defaults to `@opencode/cli@2.6.4`,
+  or to `opencode-ai@1.18.35` with `max-requests` `"0"` or empty.
   Both come from tarballs pinned in the binary, every dependency included,
   installed without npm or install scripts (`setup.agents`, see
   [the sandbox](sandbox.md#what-setup-does-for-an-agent)), and are for x86-64
@@ -1224,7 +1225,8 @@ The broker must implement the
   caller's, with these pins deprecated in stages that change nothing
   for a caller yet ([who installs the agents](sandbox.md#who-installs-the-agents)).
   A brokered agent with a budget accepts `max-requests: "0"`, but then
-  the run has no request cap; OpenCode 2.x does not (below).
+  the run has no request cap; OpenCode 2.x does not (below), so that
+  default stays 1.x.
 
     `opencode-ai@1.18.35` stays pinned for a caller that names it in
     `setup.agents`. OpenCode 2.x keeps its credentials in its database
@@ -1242,7 +1244,9 @@ The broker must implement the
     with a subagent still running, at a limit or in a listening session,
     hands back nothing, since that subagent's work is unfinished. Since
     2.x reports what its subagents spent only as a turn ends, a run of it
-    with a budget also needs `max-requests`. It refuses a prompt during a
+    with a budget also needs `max-requests`: the session refuses to start
+    one that says it has background subagents without it, however it was
+    installed. It refuses a prompt during a
     turn, so the run's notices and the item's updates reach it by
     `_session/steering`, which it says it takes. It reads skills from
     `~/.agents/skills` whatever its switches say, so the launcher points

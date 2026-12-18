@@ -707,11 +707,26 @@ impl Digest {
         }
     }
 
+    /// A call I that ends without naming a child it started, a failed one
+    /// say, started none: the child its timing alone matched to it
+    /// (`child`) counts on its own, until a call names it.
+    fn release(&mut self, i: usize) {
+        if self.calls[i].raw_output["metadata"][SESSION_ID].is_string() {
+            return;
+        }
+        if let Some(old) = self.calls[i].child.take()
+            && let Some(child) = self.children.get_mut(&old)
+        {
+            child.call = None;
+        }
+    }
+
     fn tool_status(&mut self, i: usize, ts: f64, update: &Value, out: &mut Vec<String>) {
         let status = update["status"].as_str().unwrap_or_default();
         if !matches!(status, "completed" | "failed") || self.calls[i].end.is_some() {
             return;
         }
+        self.release(i);
         let cwd = self.cwd.clone();
         let call = &mut self.calls[i];
         call.finish_summary(&cwd);
@@ -1417,11 +1432,23 @@ mod tests {
             (done("c3", "y"), 6, 1, 3),
             // Calls side by side, whose children start in the other order.
             (call("c4", "in_progress", general.clone()), 7, 1, 3),
-            (call("c5", "in_progress", general), 8, 1, 3),
+            (call("c5", "in_progress", general.clone()), 8, 1, 3),
             (child("q", "s", "created"), 8, 1, 4),
             (child("p", "s", "created"), 8, 1, 5),
             (done("c5", "q"), 8, 1, 5),
             (done("c4", "p"), 8, 1, 5),
+            // A call that fails without naming a child started none: the
+            // child taken for it by its timing is a task of its own.
+            (call("c6", "in_progress", general), 9, 1, 5),
+            (child("z", "s", "created"), 9, 1, 6),
+            (
+                update(
+                    json!({"sessionUpdate": "tool_call_update", "toolCallId": "c6", "status": "failed"}),
+                ),
+                10,
+                1,
+                6,
+            ),
         ];
         let mut d = Digest::new();
         let mut out = Vec::new();
@@ -1430,12 +1457,12 @@ mod tests {
             assert_eq!(d.task_counts(&workers), (tasks, worker_tasks), "step {i}");
             assert_eq!(d.open_children(), open, "step {i}");
         }
-        assert_eq!(d.task_counts(&[]), (8, 0));
+        assert_eq!(d.task_counts(&[]), (10, 0));
         let unmatched: BTreeSet<&str> = (d.children.iter())
             .filter(|(_, c)| c.call.is_none())
             .map(|(id, _)| id.as_str())
             .collect();
-        assert_eq!(unmatched, BTreeSet::from(["b", "s1", "x"]));
+        assert_eq!(unmatched, BTreeSet::from(["b", "s1", "x", "z"]));
         let children: Vec<&String> = out.iter().filter(|l| l.contains("session")).collect();
         assert_eq!(
             children,
@@ -1450,6 +1477,7 @@ mod tests {
                 "▶ subagent session started: child y",
                 "▶ subagent session started: child q",
                 "▶ subagent session started: child p",
+                "▶ subagent session started: child z",
             ]
         );
     }

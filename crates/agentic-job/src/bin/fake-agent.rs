@@ -23,7 +23,8 @@
 //! fake-agent steered FILE LATER
 //!                          the same, as an agent that refuses a prompt
 //!                          during a turn and says at initialize that it
-//!                          takes `_session/steering`, as opencode 2.6.4
+//!                          takes `_session/steering` and reports child
+//!                          sessions, as opencode 2.6.4
 //! fake-agent no-mcp FILE  play the session in FILE as an agent that does
 //!                          not take MCP servers over HTTP
 //! fake-agent fs            send fs/* and terminal/* requests the client
@@ -234,7 +235,8 @@ enum Mode {
     /// The first prompt turn's steps, and the later ones'.
     Script(Vec<Step>, Later),
     /// A script, played by an agent that refuses a prompt during a turn
-    /// and says it takes `_session/steering`, as opencode 2.6.4 does.
+    /// and says it takes `_session/steering` and reports child sessions,
+    /// as opencode 2.6.4 does.
     Steered(Vec<Step>, Later),
     /// A script, played by an agent without HTTP MCP servers.
     NoMcp(Vec<Step>),
@@ -496,6 +498,8 @@ fn serve(conn: &mut Conn, mode: &Mode) -> Result<()> {
                     "agentInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")}});
                 if conn.refuse_prompts {
                     result["_meta"] = json!({"steering": {"supported": true}});
+                    result["agentCapabilities"]["_meta"] =
+                        json!({"opencode/child-session-updates": true});
                 }
                 conn.respond(&id, result);
             }

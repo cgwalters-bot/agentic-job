@@ -148,7 +148,8 @@ Set at least one of `max-requests` and `budget` unless you opt out with
 `uncapped = true`. Vibe requires `max-requests` and broker registration with
 request accounting; a spending budget alone isn't enough. So does OpenCode
 2.x with a budget: it reports its background subagents' cost only when a
-turn ends. Use a broker-side
+turn ends, so the session refuses to start an agent that says it has
+background subagents with a budget alone. Use a broker-side
 cap when you need a hard request ceiling; the harness checks the count periodically.
 
 Near a time or request limit, or after too many delegated tasks, the harness

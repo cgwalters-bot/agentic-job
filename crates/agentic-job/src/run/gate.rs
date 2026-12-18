@@ -1867,7 +1867,14 @@ mod tests {
         assert!(!text.contains(&value));
         // Standard authentication fields may contain neither a known
         // literal nor a credential shape. Refuse the whole store, even
-        // when it also could be used for credentialless settings.
+        // when it also could be used for credentialless settings. Each is
+        // found where the gate looks in a home.
+        let user = User {
+            home: dir.path().to_owned(),
+            ..runner()
+        };
+        let agent_home = tempfile::tempdir().unwrap();
+        let (homes, _) = files_to_scan(Path::new(PROC), &[], &user, agent_home.path()).unwrap();
         for (name, content) in [
             (".npmrc", "//registry.example/:_auth=dXNlcjpwYXNz\n"),
             (".pypirc", "[registry]\npassword = opaque-password\n"),
@@ -1889,9 +1896,12 @@ mod tests {
                 r#"{"url":"http://127.0.0.1:1","password":"opaque-password"}"#,
             ),
         ] {
-            assert!(STORES.contains(&name));
             let path = write(name, content);
-            let found = scan_files(&[(path, true)], &Known::default());
+            let files: Vec<ToScan> = (homes.iter())
+                .filter(|(file, _)| *file == path)
+                .cloned()
+                .collect();
+            let found = scan_files(&files, &Known::default());
             assert_eq!(found.len(), 1, "{name}: {found:?}");
             assert!(found[0].contains("as a store"), "{found:?}");
             assert!(!found[0].contains(content), "{found:?}");

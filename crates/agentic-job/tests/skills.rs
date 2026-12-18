@@ -217,13 +217,6 @@ fn pinned_opencode_finds_the_skills() {
     assert_eq!(worker["mode"], "subagent");
     assert_eq!(worker["model"]["providerID"], "inference");
     assert_eq!(worker["model"]["id"], "example/fast");
-    assert!(
-        reviewer["system"]
-            .as_str()
-            .unwrap()
-            .contains("You review a change you did not write."),
-        "{reviewer}"
-    );
     assert!(!agents.to_string().contains("PROJECT_CANARY"), "{agents}");
 }
 

@@ -1983,6 +1983,47 @@ fn an_agent_that_says_it_takes_steering_is_steered() {
     assert_eq!(digest.updates, [comment.as_str()]);
 }
 
+/// An agent that says it reports child sessions (opencode 2.x, whose
+/// subagents run in the background) reports their cost too late for a
+/// budget alone: with no request cap, the session refuses it before it
+/// can make a request, whatever installed it.
+#[test]
+fn background_subagents_need_a_request_cap_with_a_budget() {
+    let script = format!(r#"[{}, {{"say": "Done."}}]"#, use_requests(1));
+    for (budget_aic, count_requests, refused) in [
+        (Some(500.0), false, true),
+        (Some(500.0), true, false),
+        (None, false, false),
+    ] {
+        let r = run(
+            &["steered", "{dir}/script.json", "{dir}/later.json"],
+            Setup {
+                files: &[("script.json", &script), ("later.json", "[]")],
+                timeout_s: 60,
+                budget_aic,
+                count_requests,
+                ..Setup::default()
+            },
+        );
+        let case = format!("budget {budget_aic:?}, request cap {count_requests}");
+        let new_session = r
+            .records
+            .iter()
+            .any(|x| x["dir"] == "send" && x["msg"]["method"] == "session/new");
+        assert_eq!(new_session, !refused, "{case}");
+        if refused {
+            assert_result(&r, 1, "failure");
+            let message = r.result["message"].as_str().unwrap();
+            assert!(
+                message.contains("set limits.max-requests"),
+                "{case}: {message}"
+            );
+        } else {
+            assert_result(&r, 0, "success");
+        }
+    }
+}
+
 /// A GitLab issue's notes, with an optional slow history page.
 #[derive(Clone, Default)]
 struct StubGitLabItem(Arc<Mutex<GitLabItemState>>);
