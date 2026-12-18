@@ -2077,8 +2077,8 @@ in `run/summary.rs`): `timeout`, `budget`, `stall`, `agent_exit` or
 run requires), or,
 for a model provider's failure the session could not get past
 ([harness.md](harness.md#limits)), `inference_rate_limited`,
-`inference_overloaded`, `inference_unreachable`, `inference_quota` or
-`inference_unauthorized`. One more is the action's own and never in
+`inference_overloaded`, `inference_unreachable`, `inference_quota`,
+`inference_unauthorized` or `inference_refused`. One more is the action's own and never in
 `summary.json`: `control_unreachable`, with `exit` 4, when the host check
 before `run` ([sandbox-check.md](sandbox-check.md#the-egress-policy-and-containers))
 failed only to reach a host outside the runner after its retries, so the
@@ -2129,7 +2129,9 @@ dispatcher that reads `failure-class` can requeue a run that ended on
 `inference_rate_limited`, `inference_overloaded` or `inference_unreachable`,
 which a wait clears, and should not requeue one that ended on
 `inference_quota` or `inference_unauthorized`, which it will not, nor
-one that ended on `no_handback`, whose agent gave up on its own; the
+one that ended on `no_handback`, whose agent gave up on its own. On
+`inference_refused`, the provider refused the request's content. Do not
+requeue on the same pool; the caller may route the item to another pool. The
 `resends` and `resend_wait_s` fields of `summary.json` say how much the
 session already waited. It may requeue one that ended on
 `control_unreachable` a bounded number of times: an outage of the host

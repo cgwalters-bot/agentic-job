@@ -2736,6 +2736,15 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
         let record = dir.path().join("record");
         let output = dir.path().join("output");
         let home = dir.path().join("agent-home");
+        if exit == 1 {
+            let summary_dir = dir.path().join("out/run");
+            std::fs::create_dir_all(&summary_dir).unwrap();
+            std::fs::write(
+                summary_dir.join("summary.json"),
+                r#"{"failures":[{"kind":"inference_refused"}]}"#,
+            )
+            .unwrap();
+        }
         let result = run_step(
             "run/action.yml",
             "Run the agent",
@@ -2752,10 +2761,12 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
             ],
         );
         assert!(result.status.success(), "{result:?}");
-        assert_eq!(
-            std::fs::read_to_string(output).unwrap(),
-            format!("exit={exit}\n")
-        );
+        let class = (exit == 1).then_some("inference_refused");
+        let mut expected = format!("exit={exit}\n");
+        if let Some(class) = class {
+            expected.push_str(&format!("failure-class={class}\n"));
+        }
+        assert_eq!(std::fs::read_to_string(output).unwrap(), expected);
         let args = std::fs::read_to_string(record).unwrap();
         assert!(args.starts_with(&format!(
             "{}/agentic-job\nrun\n--runner-home\n{}\n",
@@ -2778,7 +2789,7 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
             let handed_back = evaluate(expression(&result_env["HANDED_BACK"]), &inputs).render();
             assert_eq!(handed_back, (!artifact_id.is_empty()).to_string());
             assert_eq!(partial, (opt_in && !artifact_id.is_empty()).to_string());
-            let class = if exit == 124 { "timeout" } else { "" };
+            let class = class.unwrap_or(if exit == 124 { "timeout" } else { "" });
             let gate = run_step(
                 "run/action.yml",
                 "The run's result",
@@ -2804,6 +2815,13 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
                 };
                 assert!(
                     String::from_utf8_lossy(&gate.stdout).contains(reason),
+                    "{gate:?}"
+                );
+            }
+            if exit == 1 {
+                assert!(
+                    String::from_utf8_lossy(&gate.stdout)
+                        .contains("run ended with exit state 1 (inference_refused)"),
                     "{gate:?}"
                 );
             }
@@ -5158,6 +5176,37 @@ fn refusals_reach_the_conclusion_comment() {
                 .unwrap()
                 .contains(&format!("refused by check: {reason}")),
             "{phase}"
+        );
+    }
+}
+
+#[test]
+fn inference_refusal_reaches_the_conclusion_comment() {
+    for (class, suffix) in [
+        ("inference_refused", "; failure class: inference_refused"),
+        ("inference_refused\nextra=value", ""),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("step-output");
+        let ended = run_step(
+            "apply.yml",
+            "How the run ended",
+            dir.path(),
+            &[
+                ("RESULTS", "failure/skipped/skipped"),
+                ("EXIT", "1"),
+                ("FAILURE_CLASS", class),
+                ("WORKFLOW", "test"),
+                ("RUN_URL", "https://example.invalid/run"),
+                ("GITHUB_OUTPUT", path(&output)),
+            ],
+        );
+        assert!(ended.status.success(), "{ended:?}");
+        assert_eq!(
+            std::fs::read_to_string(output).unwrap(),
+            format!(
+                "text=❌ [test](https://example.invalid/run) failed (agent, check, apply: failure/skipped/skipped; the agent's exit state: 1{suffix}).\nreaction=confused\n"
+            )
         );
     }
 }

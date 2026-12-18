@@ -76,12 +76,14 @@ pub const META_INFERENCE_ADDRESS: &str = "inference_address";
 /// the fixed words `run/action.yml` lets through as its `failure-class`
 /// output, and `apply.yml`'s `conclude` into the status comment. A caller
 /// requeues on the first three inference kinds, which a wait may clear,
-/// and not on `inference_quota` or `inference_unauthorized`, nor on
-/// `no_handback`: the agent was reminded of the output the run requires
+/// and not on `inference_quota` or `inference_unauthorized`. On
+/// `inference_refused`, do not requeue on the same pool; the caller may
+/// route the item to another pool. Do not requeue on `no_handback`: the
+/// agent was reminded of the output the run requires
 /// and still ended without it (`RunResult::no_handback`). The action lets
 /// no other word out of `summary.json`; [`CONTROL_UNREACHABLE`] is its
 /// own.
-pub const FAILURE_KINDS: [&str; 10] = [
+pub const FAILURE_KINDS: [&str; 11] = [
     "timeout",
     "budget",
     "stall",
@@ -92,6 +94,7 @@ pub const FAILURE_KINDS: [&str; 10] = [
     "inference_unreachable",
     "inference_quota",
     "inference_unauthorized",
+    "inference_refused",
 ];
 /// The one `failure-class` that is the run action's own and never in
 /// `summary.json`: `sandbox check` before `run` exited 4, failing only to
@@ -1752,6 +1755,17 @@ Replaced 3 inference address or agent-facing token occurrence(s) in the hand-bac
                     0,
                 ),
                 "inference_unauthorized",
+                Some("(the task was not sent again)"),
+            ),
+            (
+                ended(
+                    Outcome::Failure,
+                    "session/prompt failed: This content was flagged for possible cybersecurity risk.",
+                    Some(Class::Refused),
+                    0,
+                    0,
+                ),
+                "inference_refused",
                 Some("(the task was not sent again)"),
             ),
             (

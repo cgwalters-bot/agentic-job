@@ -2637,8 +2637,20 @@ fn prompt_result(r: Result<PromptResponse, agent_client_protocol::Error>, tap: &
             };
             let message = (outcome != Outcome::Success)
                 .then(|| format!("the agent stopped: {}", reason.as_deref().unwrap_or("?")));
+            // ACP reports the agent's stop; only a provider diagnostic can
+            // establish that the provider refused the request.
+            let class = if reason.as_deref() == Some("refusal") {
+                tap.refusal()
+                    .map(|said| provider::classify(&said))
+                    .filter(|class| {
+                        matches!(class, Class::Quota | Class::Unauthorized | Class::Refused)
+                    })
+            } else {
+                None
+            };
             let ended = Ended {
                 outcome,
+                class,
                 stop_reason: reason,
                 count_loss: None,
                 message,
@@ -2646,7 +2658,6 @@ fn prompt_result(r: Result<PromptResponse, agent_client_protocol::Error>, tap: &
                 errored: false,
                 reminded: false,
                 no_handback: false,
-                class: None,
                 end: None,
             };
             match tap.refusal().filter(|_| outcome == Outcome::Success) {

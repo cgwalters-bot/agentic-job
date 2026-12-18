@@ -8,7 +8,7 @@
 //! data), in a message that starts with the agent's `provider-error`
 //! words (`AgentSpec::provider_error`), or on its standard error before
 //! it dies of it. [`classify`] sorts those words into a [`Class`]: the
-//! three that waiting may clear, two that it will not, and the rest.
+//! three that waiting may clear, those it will not, and the rest.
 //! The class is what the session retries on (`driver`), what the run's
 //! summary files the failure under, and what reaches a caller as the
 //! `failure-class` output (run/action.yml): a fixed word and numbers,
@@ -111,20 +111,22 @@ pub enum Class {
     /// The provider refused the credential (HTTP 401 or 403): no retry
     /// will change that.
     Unauthorized,
+    /// The provider refused the request's content: waiting will not help.
+    Refused,
     /// Words none of the above fit.
     Other,
 }
 
 impl Class {
-    /// Every class, in the order the words are tried: a usage limit's
-    /// words may mention a rate limit, so the one that is not retried is
-    /// found first.
-    pub const ALL: [Class; 6] = [
+    /// Every class, in default matching order. A usage limit's words may
+    /// mention a rate limit, so the one that is not retried is found first.
+    pub const ALL: [Class; 7] = [
         Class::Quota,
         Class::Unauthorized,
         Class::RateLimited,
         Class::Overloaded,
         Class::Unreachable,
+        Class::Refused,
         Class::Other,
     ];
 
@@ -135,6 +137,7 @@ impl Class {
             Class::Unreachable => "unreachable",
             Class::Quota => "quota",
             Class::Unauthorized => "unauthorized",
+            Class::Refused => "refused",
             Class::Other => "other",
         }
     }
@@ -157,6 +160,7 @@ impl Class {
             Class::Unreachable => "inference_unreachable",
             Class::Quota => "inference_quota",
             Class::Unauthorized => "inference_unauthorized",
+            Class::Refused => "inference_refused",
             Class::Other => return None,
         })
     }
@@ -169,6 +173,7 @@ impl Class {
             Class::Unreachable => "was unreachable",
             Class::Quota => "refused a request for a usage or spending limit",
             Class::Unauthorized => "refused the credential",
+            Class::Refused => "refused the request's content",
             Class::Other => "failed a request",
         }
     }
@@ -184,7 +189,7 @@ impl Class {
 /// a provider puts around it: the lines of an agent's standard error
 /// are classified too, and a false match there would file the agent's
 /// crash as the provider's failure.
-static WORDS: LazyLock<[(Class, Regex); 5]> = LazyLock::new(|| {
+static WORDS: LazyLock<[(Class, Regex); 6]> = LazyLock::new(|| {
     let re = |words: &str| Regex::new(&format!("(?i){words}")).expect("a fixed pattern");
     let status = |codes: &str| {
         format!(
@@ -277,16 +282,46 @@ static WORDS: LazyLock<[(Class, Regex); 5]> = LazyLock::new(|| {
             ]
             .join("|")),
         ),
+        (
+            Class::Refused,
+            re(&[
+                // Match the diagnostic itself, not prose about a prior request.
+                concat!(
+                    r"^\s*(?:internal error:\s*)?(?:api error:\s*)?",
+                    r"(?:this content was flagged for possible cybersecurity risk|",
+                    r"(?:(?:the|this|your) )?(?:request|prompt|response) ",
+                    r"(?:was (?:blocked|rejected) by (?:the |a )?content filter|",
+                    r"violat(?:es|ed) (?:the |our )?content policy))\b",
+                ),
+                // A bare identifier can name a failing component of an outage.
+                r#""code"\s*:\s*"content_policy_violation""#,
+                r#""finish_reason"\s*:\s*"content_filter""#,
+            ]
+            .join("|")),
+        ),
     ]
 });
 
-/// What the words of a failed model request say it was: the first class
-/// whose words they hold, in [`Class::ALL`]'s order, or `Other`.
+/// Classify the failed request before looking for content refusal evidence:
+/// an outage diagnostic can also mention a content rejection. The known
+/// adapter diagnostic that reports a content refusal as 500 is the exception.
 pub fn classify(text: &str) -> Class {
-    WORDS
+    static REFUSAL_AS_500: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^\s*(?:internal error:\s*)?api error:\s*500(?:\s*:\s*|\s+)",
+            r"this content was flagged for possible cybersecurity risk\b",
+        ))
+        .expect("a fixed pattern")
+    });
+    let class = WORDS
         .iter()
         .find(|(_, words)| words.is_match(text))
-        .map_or(Class::Other, |(class, _)| *class)
+        .map_or(Class::Other, |(class, _)| *class);
+    if class == Class::Overloaded && REFUSAL_AS_500.is_match(text) {
+        Class::Refused
+    } else {
+        class
+    }
 }
 
 /// How long the words say to wait before the request is tried again
@@ -397,6 +432,39 @@ mod tests {
             ),
             ("AI_APICallError: Bad Gateway", Overloaded),
             ("ProviderAuthError: Unauthorized", Unauthorized),
+            (
+                "This content was flagged for possible cybersecurity risk...",
+                Refused,
+            ),
+            ("The request was blocked by the content filter", Refused),
+            (r#"API Error: {"code":"content_policy_violation"}"#, Refused),
+            ("The request violated our content policy", Refused),
+            (r#"{"finish_reason":"content_filter"}"#, Refused),
+            (
+                "API Error: 500: This content was flagged for possible cybersecurity risk.",
+                Refused,
+            ),
+            (
+                "HTTP 401: request rejected by the content filter",
+                Unauthorized,
+            ),
+            ("Quota exceeded; content_policy_violation", Quota),
+            (
+                "HTTP 503: content policy violation checker unavailable",
+                Overloaded,
+            ),
+            (
+                "HTTP 503: content_policy_violation checker unavailable; retry after 1 second",
+                Overloaded,
+            ),
+            (
+                "HTTP 503: checker unavailable. Last error: API Error: 500: This content was flagged for possible cybersecurity risk.",
+                Overloaded,
+            ),
+            (
+                r#"HTTP 429: too many requests; last error: {"code":"content_policy_violation"}"#,
+                RateLimited,
+            ),
             // Other providers' words.
             (
                 "You exceeded your current quota, please check your plan and billing details.",
@@ -446,6 +514,11 @@ mod tests {
             ("Setting a quota of 100 tool calls", Other),
             ("sandbox: forbidden path /etc/shadow", Other),
             ("This operation is forbidden by the policy", Other),
+            ("tool: refused to overwrite content filter config", Other),
+            (r#"{"stopReason":"refusal"}"#, Other),
+            (r#"{"stop_reason":"refusal"}"#, Other),
+            ("content_policy_violation", Other),
+            ("Last request was rejected by the content filter.", Other),
             ("unknown error code 5031 in config", Other),
             ("", Other),
         ];
@@ -473,6 +546,7 @@ mod tests {
             "rate-limited, overloaded and unreachable"
         );
         assert!(!Class::Quota.transient() && !Class::Unauthorized.transient());
+        assert!(!Class::Refused.transient());
         assert!(!Class::Other.transient());
     }
 

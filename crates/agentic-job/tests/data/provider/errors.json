@@ -85,6 +85,11 @@
     "class": "unreachable"
   },
   {
+    "source": "run 47645698800: opencode session/prompt error (excerpt)",
+    "text": "This content was flagged for possible cybersecurity risk",
+    "class": "refused"
+  },
+  {
     "source": "an OpenAI-style 429 that is a quota, not a rate",
     "text": "You exceeded your current quota, please check your plan and billing details.",
     "class": "quota"

@@ -461,7 +461,9 @@ on:
           provider's failure the session could not get past, `inference_rate_limited`,
           `inference_overloaded`, `inference_unreachable` (a wait may clear these three: a
           dispatcher may requeue the run),
-          `inference_quota` or `inference_unauthorized` (it will not: do not), or
+          `inference_quota` or `inference_unauthorized` (it will not: do not),
+          `inference_refused` (the provider refused the content; do not requeue on the same
+          pool, but the caller may route the item to another pool), or
           `control_unreachable` (the host check before the run could not reach a host outside the
           runner after its retries, so the agent never started; a dispatcher may requeue the run a
           bounded number of times). Empty for a run that ended well

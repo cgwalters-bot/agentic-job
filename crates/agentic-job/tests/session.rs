@@ -1520,14 +1520,6 @@ fn agent_failures() {
     }
     let cases = [
         Case {
-            name: "the agent ends its turn with something other than done",
-            script: r#"[{"say": "No."}, {"stop": "refusal"}]"#,
-            agent: None,
-            config_options: &[],
-            result: "failure",
-            message: &["the agent stopped: refusal"],
-        },
-        Case {
             name: "the agent reports a cancel nobody asked for",
             script: r#"[{"stop": "cancelled"}]"#,
             agent: None,
@@ -2929,6 +2921,8 @@ fn a_rate_limited_turn_is_sent_again() {
     const QUOTA: &str = r#"[{"say": "Working."}, {"fail": "You exceeded your current quota, please check your plan and billing details."}]"#;
     const UNAUTHORIZED: &str = r#"[{"say": "Working."}, {"fail": "API Error: 401 {\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}"}]"#;
     const SAID_THEN_DIED: &str = r#"[{"say": "API Error: 529 Overloaded"}, {"exit": 7}]"#;
+    const CONTENT_REFUSED: &str =
+        r#"[{"fail": "This content was flagged for possible cybersecurity risk."}]"#;
     const NEAR_THE_TIMEOUT: &str = r#"[{"sleep": 36.5}, {"rate_limit": "Rate limit exceeded"}]"#;
     const TOO_LONG_A_WAIT: &str =
         r#"[{"say": "Working."}, {"fail": "Rate limit exceeded, retry after 10 minutes"}]"#;
@@ -3122,6 +3116,32 @@ fn a_rate_limited_turn_is_sent_again() {
             ..case
         },
         Case {
+            name: "a content filter error is not waited on",
+            script: CONTENT_REFUSED,
+            later: CONTENT_REFUSED,
+            status: 1,
+            result: "failure",
+            message: &["This content was flagged for possible cybersecurity risk"],
+            notices: &[HAND_BACK],
+            class: Some("refused"),
+            resends: 0,
+            wait_s: 0,
+            ..case
+        },
+        Case {
+            name: "the credential error explains the refusal stop reason",
+            script: r#"[{"say": "API Error: 401 Unauthorized"}, {"stop": "refusal"}]"#,
+            provider_error: PREFIX,
+            status: 1,
+            result: "failure",
+            message: &["the agent stopped: refusal"],
+            notices: &[],
+            class: Some("unauthorized"),
+            resends: 0,
+            wait_s: 0,
+            ..case
+        },
+        Case {
             name: "an agent that dies after saying the provider refused died of it",
             script: SAID_THEN_DIED,
             provider_error: PREFIX,
@@ -3257,6 +3277,55 @@ fn a_rate_limited_turn_is_sent_again() {
             "{name}: took {:?}",
             r.elapsed
         );
+    }
+}
+
+#[test]
+fn refusal_evidence_keeps_a_checker_outage_retryable() {
+    let r = run(
+        SCRIPT_AND_LATER,
+        Setup {
+            files: &[
+                (
+                    "script.json",
+                    r#"[{"fail":"HTTP 503: content_policy_violation checker unavailable; retry after 1 second. Last request was rejected by the content filter."}]"#,
+                ),
+                ("later.json", r#"[{"say":"Done."}]"#),
+            ],
+            timeout_s: 60,
+            ..Setup::default()
+        },
+    );
+    assert_result(&r, 0, "success");
+    assert_eq!(r.notices(), ["provider error"]);
+    assert_eq!(r.result["resends"], 1);
+}
+
+#[test]
+fn refusal_evidence_distinguishes_agent_stops_from_provider_errors() {
+    for (message, class) in [
+        ("No.", None),
+        ("API Error: refusal", None),
+        (
+            "API Error: This content was flagged for possible cybersecurity risk.",
+            Some("refused"),
+        ),
+    ] {
+        let script = serde_json::json!([{"say": message}, {"stop": "refusal"}]).to_string();
+        let r = run(
+            SCRIPT_AND_LATER,
+            Setup {
+                files: &[("script.json", &script), ("later.json", "[]")],
+                provider_error: Some("API Error:"),
+                timeout_s: 60,
+                ..Setup::default()
+            },
+        );
+        assert_result(&r, 1, "failure");
+        assert_eq!(r.result["stop_reason"], "refusal", "{message}");
+        assert!(r.notices().is_empty(), "{message}");
+        assert_eq!(r.result["provider_error"].as_str(), class, "{message}");
+        assert_eq!(r.result["resends"], 0);
     }
 }
 
