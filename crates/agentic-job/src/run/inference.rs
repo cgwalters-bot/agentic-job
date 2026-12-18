@@ -26,6 +26,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -33,7 +34,7 @@ use super::api_key::{self, ApiKey, Local, Upstream};
 use super::mcp;
 use crate::config::{self, Provider, Register};
 use crate::sandbox::network;
-use crate::session::budget::{CountLoss, RequestCount};
+use crate::session::budget::{CountLoss, CountUnavailable, RequestCount};
 
 // The public report and the local proxy retain the legacy usage format.
 use praxis::Polled;
@@ -737,6 +738,8 @@ pub struct Run {
     register: Register,
     /// What the proxy said of the run when it registered.
     registered: Option<Record>,
+    /// When the registration supplied a readable count, before polling starts.
+    registered_count_at: Option<DateTime<Utc>>,
     /// For `api-key`, and under `inference.front`: the proxy this process
     /// serves the agent.
     local: Option<Local>,
@@ -772,10 +775,14 @@ impl Run {
         timeout_s: u64,
         stopped: Stopped,
     ) -> Result<Self> {
-        let run = |token, registered, local, broker| Self {
+        let run = |token, registered: Option<Record>, local, broker| Self {
             broker,
             token,
             register: endpoint.mode.register(),
+            registered_count_at: registered
+                .as_ref()
+                .and_then(Record::model_requests)
+                .map(|_| Utc::now()),
             registered,
             local,
         };
@@ -995,22 +1002,24 @@ impl Run {
     pub fn usage(&self) -> Option<Record> {
         match self.poll() {
             Polled::Record(record) => Some(record),
-            Polled::Unavailable | Polled::Refused => None,
+            Polled::Unavailable(_) | Polled::Refused => None,
         }
     }
 
     /// As [`Self::usage`], distinguishing refusals from other misses.
     fn poll(&self) -> Polled {
         if !self.has_run_api() {
-            return Polled::Unavailable;
+            return Polled::Unavailable(CountUnavailable::NoBroker);
         }
         if let Some(local) = self.local.as_ref().filter(|_| !self.fronted()) {
-            return Record::parse(local.record(RECORD_SCHEMA))
-                .map_or(Polled::Unavailable, Polled::Record);
+            return Record::parse(local.record(RECORD_SCHEMA)).map_or(
+                Polled::Unavailable(CountUnavailable::BadRecord),
+                Polled::Record,
+            );
         }
         match &self.broker {
             Some(broker) => broker.usage(&self.token),
-            None => Polled::Unavailable,
+            None => Polled::Unavailable(CountUnavailable::NoBroker),
         }
     }
 
@@ -1023,8 +1032,9 @@ impl Run {
     /// Keeps a channel at the number of model requests the proxy has
     /// answered for the run, subagents' included: what the session's cap
     /// on them reads, since ACP reports none. A count that cannot be
-    /// fetched leaves the last one for five polls, then publishes the loss
-    /// and whether the outage included a token refusal. A configured
+    /// fetched leaves the last one for five polls, then publishes the loss.
+    /// A token refusal anywhere in the outage takes precedence over the
+    /// last miss's category. A configured
     /// request cap stops the session on that loss. No cap, no stop.
     /// Under `inference.front` it is the higher of the broker's count and
     /// the one of the proxy this process serves: neither alone can be
@@ -1036,38 +1046,57 @@ impl Run {
         if !self.has_run_api() {
             return None;
         }
-        let (count, requests) = watch::channel(self.counted_at_registration().into());
+        let (count, requests) = watch::channel(self.counted_at_registration().map_or(
+            RequestCount::Lost(CountLoss::Unavailable {
+                reason: CountUnavailable::NoCount,
+                last_count_at: None,
+            }),
+            RequestCount::Known,
+        ));
         let (stop, stopped) = mpsc::channel::<()>();
         let run = Arc::clone(self);
         // A thread, not a task: the request blocks.
         std::thread::spawn(move || {
             let mut missed = 0u32;
-            let mut cause = CountLoss::Unavailable;
+            let mut refused = false;
+            let mut last_count_at = run.registered_count_at;
             loop {
-                let counted = match run.poll() {
-                    Polled::Record(record) => record.model_requests(),
-                    Polled::Unavailable => None,
-                    Polled::Refused => {
-                        cause = CountLoss::Refused;
-                        None
-                    }
+                let unavailable = |reason| CountLoss::Unavailable {
+                    reason,
+                    last_count_at,
                 };
-                match counted.map(|n| n.max(run.local.as_ref().map_or(0, Local::requests))) {
-                    Some(n) => {
+                let counted = match run.poll() {
+                    Polled::Record(record) => record
+                        .model_requests()
+                        .ok_or_else(|| unavailable(CountUnavailable::NoCount)),
+                    Polled::Unavailable(reason) => Err(unavailable(reason)),
+                    Polled::Refused => Err(CountLoss::Refused),
+                };
+                match counted {
+                    Ok(n) => {
+                        last_count_at = Some(Utc::now());
+                        let n = n.max(run.local.as_ref().map_or(0, Local::requests));
                         count.send_replace(RequestCount::Known(n));
                         missed = 0;
-                        cause = CountLoss::Unavailable;
+                        refused = false;
                     }
-                    None => missed = missed.saturating_add(1),
-                }
-                // Said once per outage: the cap is reading a count that
-                // no longer moves.
-                if missed == MISSED_COUNTS_BEFORE_WARNING {
-                    eprintln!(
-                        "warning: the inference proxy has given no count of this run's model \
-                         requests {missed} times in a row: a request-capped session must stop"
-                    );
-                    count.send_replace(RequestCount::Lost(cause));
+                    Err(loss) => {
+                        refused |= loss == CountLoss::Refused;
+                        missed = missed.saturating_add(1);
+                        // Said once per outage: the cap is reading a count that
+                        // no longer moves.
+                        if missed == MISSED_COUNTS_BEFORE_WARNING {
+                            eprintln!(
+                                "warning: the inference proxy has given no count of this run's model \
+                                 requests {missed} times in a row: a request-capped session must stop"
+                            );
+                            count.send_replace(RequestCount::Lost(if refused {
+                                CountLoss::Refused
+                            } else {
+                                loss
+                            }));
+                        }
+                    }
                 }
                 if !matches!(
                     stopped.recv_timeout(every),
@@ -1221,6 +1250,23 @@ mod tests {
     use std::net::{Shutdown, TcpListener};
 
     use super::*;
+
+    #[test]
+    fn usage_without_a_run_api_has_no_broker() {
+        let run = Run {
+            broker: None,
+            token: Token::new(NO_CREDENTIAL).unwrap(),
+            register: Register::External,
+            registered: None,
+            registered_count_at: None,
+            local: None,
+        };
+        assert!(matches!(
+            run.poll(),
+            Polled::Unavailable(CountUnavailable::NoBroker)
+        ));
+        assert!(Arc::new(run).count(Duration::ZERO).is_none());
+    }
 
     fn inference(text: &str) -> config::Inference {
         config::Config::parse(&format!("[inference]\n{text}"))

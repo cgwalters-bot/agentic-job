@@ -2091,6 +2091,17 @@ where and what kind, never the agent's words, which stay in the summary
 and the log. A test (`tests/failure_class.rs`) holds the lists to the
 binary's. Empty for a run that ended well.
 
+A `budget` failure caused by losing the model request count has a
+`request_count_loss` field. It describes the last failed poll at the stop:
+`no-broker`, `transport` (the reply could not be read), `http-5xx`,
+`http-other` (another unexpected HTTP status), `bad-record` (unreadable or
+unrecognized usage record), or `no-count` (no usable count in the record).
+`last_request_count_at`, when known, is the UTC RFC 3339 time of the last
+successful count read, including the initial read at registration. These
+fields contain no raw broker diagnostics and are absent when a request budget
+is exhausted. Token refusals classified as `inference_unreachable` keep that
+classification and do not carry these fields.
+
 The host-only failure also emits an error annotation beginning
 `agentic-job run ended with exit state 4 (control_unreachable):`, followed
 by the failed control's context and the fact that the agent did not start.

@@ -259,7 +259,8 @@ pub struct RunResult {
     pub command: Vec<String>,
     pub result: Outcome,
     pub stop_reason: Option<String>,
-    /// If lost accounting stopped the session, carry its cause to run teardown.
+    /// If lost accounting stopped the session, carry its diagnostics to run
+    /// teardown and summary generation without writing them to the transcript.
     #[serde(skip)]
     pub(crate) count_loss: Option<CountLoss>,
     pub message: Option<String>,

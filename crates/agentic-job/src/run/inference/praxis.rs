@@ -6,6 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
+use crate::session::budget::CountUnavailable;
+
 use super::{
     Answer, Attempt, Ended, HTTP_TIMEOUT, Identity, Method, NEVER, OIDC_TOKEN_VAR, OIDC_URL_VAR,
     OidcRequest, RUN_TOKEN_VAR, Retry, Stopped, Token, base_url, bearer, http, send,
@@ -111,7 +113,7 @@ impl Record {
 /// One poll of the run's usage.
 pub(super) enum Polled {
     Record(Record),
-    Unavailable,
+    Unavailable(CountUnavailable),
     Refused,
 }
 
@@ -252,16 +254,17 @@ impl Broker {
     /// count. A token refusal (HTTP 401) may clear on a later poll.
     pub(super) fn usage(&self, token: &Token) -> Polled {
         let Ok(answer) = self.own(Method::Get, token) else {
-            return Polled::Unavailable;
+            return Polled::Unavailable(CountUnavailable::Transport);
         };
-        if answer.status == 401 {
-            return Polled::Refused;
+        match answer.status {
+            200 => answer.json().and_then(Record::parse).map_or(
+                Polled::Unavailable(CountUnavailable::BadRecord),
+                Polled::Record,
+            ),
+            401 => Polled::Refused,
+            500..=599 => Polled::Unavailable(CountUnavailable::Http5xx),
+            _ => Polled::Unavailable(CountUnavailable::HttpOther),
         }
-        (answer.status == 200)
-            .then(|| answer.json())
-            .flatten()
-            .and_then(Record::parse)
-            .map_or(Polled::Unavailable, Polled::Record)
     }
 
     pub(super) fn end(&self, token: &Token, retry: Retry) -> Result<Ended> {

@@ -184,11 +184,26 @@ pub enum Stop {
     Budget(String),
 }
 
+/// Fixed diagnostics only: broker errors may contain credentials or addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CountUnavailable {
+    NoBroker,
+    Transport,
+    #[serde(rename = "http-5xx")]
+    Http5xx,
+    HttpOther,
+    BadRecord,
+    NoCount,
+}
+
 /// Why a trustworthy count is unavailable.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CountLoss {
-    #[default]
-    Unavailable,
+    Unavailable {
+        reason: CountUnavailable,
+        last_count_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
     /// The outage included a refusal of the run's token.
     Refused,
 }
@@ -202,7 +217,10 @@ pub enum RequestCount {
 
 impl Default for RequestCount {
     fn default() -> Self {
-        Self::Lost(CountLoss::Unavailable)
+        Self::Lost(CountLoss::Unavailable {
+            reason: CountUnavailable::NoBroker,
+            last_count_at: None,
+        })
     }
 }
 
@@ -761,7 +779,10 @@ mod tests {
             Case {
                 name: "a request cap fails closed when accounting is unavailable",
                 limits: limits(Some(100), None),
-                steps: vec![(usage(10, None, 0), "stop: CountLost(Unavailable)")],
+                steps: vec![(
+                    usage(10, None, 0),
+                    "stop: CountLost(Unavailable { reason: NoBroker, last_count_at: None })",
+                )],
             },
             Case {
                 name: "without a request cap accounting is optional",

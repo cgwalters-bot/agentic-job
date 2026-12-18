@@ -374,7 +374,19 @@ pub fn summarize(inputs: &Inputs) -> Value {
             failures.push(ended("timeout", why("the agent hit the timeout")));
         }
         Outcome::Budget => {
-            failures.push(ended("budget", why("the agent went over budget")));
+            let mut failure = ended("budget", why("the agent went over budget"));
+            if failure["kind"] == "budget"
+                && let Some(crate::session::budget::CountLoss::Unavailable {
+                    reason,
+                    last_count_at,
+                }) = inputs.result.and_then(|r| r.count_loss)
+            {
+                failure["request_count_loss"] = json!(reason);
+                if let Some(at) = last_count_at {
+                    failure["last_request_count_at"] = json!(super::rfc3339(at));
+                }
+            }
+            failures.push(failure);
         }
         // A stalled turn is the agent's model request hanging, not the
         // agent's own mistake: a retry may do.

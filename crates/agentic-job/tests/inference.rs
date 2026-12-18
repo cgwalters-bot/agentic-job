@@ -743,10 +743,10 @@ fn the_request_count_follows_the_proxy() {
     let proxy = Proxy::start();
     let run = Arc::new(register(&proxy, oidc_mode()).unwrap());
     let (count, counter) = run.count(Duration::from_millis(20)).unwrap();
-    use agentic_job::session::budget::{CountLoss, RequestCount};
-    let wait_for = |want: RequestCount| {
+    use agentic_job::session::budget::{CountLoss, CountUnavailable, RequestCount};
+    let wait_for = |matches: &dyn Fn(RequestCount) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while *count.borrow() != want {
+        while !matches(*count.borrow()) {
             assert!(
                 Instant::now() < deadline,
                 "the count stayed {:?}",
@@ -755,23 +755,30 @@ fn the_request_count_follows_the_proxy() {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    wait_for(RequestCount::Known(0));
+    let wait_for_count = |want| wait_for(&|count| count == RequestCount::Known(want));
+    wait_for_count(0);
     proxy.serve_requests(2);
-    wait_for(RequestCount::Known(2));
+    wait_for_count(2);
     proxy.serve_requests(40);
-    wait_for(RequestCount::Known(42));
+    wait_for_count(42);
     // A valid count clears refusal evidence before a later outage.
     // Keep returning 503 long enough to observe the loss before recovery.
+    let before_outage = chrono::Utc::now();
     proxy.fail_polls(
         [Some(401), None]
             .into_iter()
             .chain(std::iter::repeat_n(Some(503), 50)),
     );
-    wait_for(RequestCount::Lost(CountLoss::Unavailable));
-    wait_for(RequestCount::Known(42));
+    wait_for(&|count| {
+        matches!(count, RequestCount::Lost(CountLoss::Unavailable {
+        reason: CountUnavailable::Http5xx,
+        last_count_at: Some(at),
+    }) if at >= before_outage)
+    });
+    wait_for_count(42);
     // A proxy that forgot the run must not leave a trusted count forever.
     proxy.restart();
-    wait_for(RequestCount::Lost(CountLoss::Refused));
+    wait_for(&|count| count == RequestCount::Lost(CountLoss::Refused));
     drop(counter);
     std::thread::sleep(Duration::from_millis(100));
     let polls = proxy.seen().len();
@@ -843,14 +850,21 @@ fn the_end_of_a_run() {
 /// is then nothing, which is what `run` refuses a request cap for.
 #[test]
 fn a_run_without_a_readable_count() {
+    use agentic_job::session::budget::{CountLoss, CountUnavailable, RequestCount};
+
     let proxy = Proxy::start();
     proxy.odd_records();
     let run = Arc::new(register(&proxy, oidc_mode()).unwrap());
     assert!(run.registered().is_none() && run.usage().is_none());
     assert_eq!(run.counted_at_registration(), None);
-    let (count, _counter) = run.count(Duration::from_millis(10)).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(*count.borrow(), None.into());
+    let (count, _counter) = run.count(Duration::from_secs(3600)).unwrap();
+    assert_eq!(
+        *count.borrow(),
+        RequestCount::Lost(CountLoss::Unavailable {
+            reason: CountUnavailable::NoCount,
+            last_count_at: None,
+        })
+    );
 
     let proxy = Proxy::start();
     let run = Arc::new(register(&proxy, oidc_mode()).unwrap());
@@ -858,6 +872,34 @@ fn a_run_without_a_readable_count() {
     // The channel has the count from the start, before the first poll.
     let (count, _counter) = run.count(Duration::from_secs(3600)).unwrap();
     assert_eq!(*count.borrow(), Some(0).into());
+}
+
+#[test]
+fn request_count_loss_remembers_registration_if_no_poll_succeeds() {
+    use agentic_job::session::budget::{CountLoss, CountUnavailable, RequestCount};
+
+    let proxy = Proxy::start();
+    let started = chrono::Utc::now();
+    let run = Arc::new(register(&proxy, oidc_mode()).unwrap());
+    let registered = chrono::Utc::now();
+    proxy.fail_polls(std::iter::repeat_n(Some(503), 24));
+    let (count, _counter) = run.count(Duration::from_millis(10)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let RequestCount::Lost(loss) = *count.borrow() {
+            let CountLoss::Unavailable {
+                reason: CountUnavailable::Http5xx,
+                last_count_at: Some(at),
+            } = loss
+            else {
+                panic!("{loss:?}")
+            };
+            assert!((started..=registered).contains(&at), "{at}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the count stayed known");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Told to stop, a registration that is being retried gives up: it does

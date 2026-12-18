@@ -1641,7 +1641,12 @@ impl Plan {
         // of the session that the transcript does not have.
         let records: Vec<session::Record> =
             summary::read_jsonl(&transcript.join(session::ACP_LOG)).unwrap_or_default();
-        let result = RunResult::load(&transcript).ok();
+        let result = RunResult::load(&transcript).ok().map(|mut result| {
+            // Keep the runner's typed count diagnostics in memory, not in
+            // the transcript we round-trip for the redacted text.
+            result.count_loss = harness.count_loss;
+            result
+        });
         let outcome = std::fs::read_to_string(staging.run().join(handback::OUTCOME_FILE))
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())

@@ -136,7 +136,7 @@ refusal on the same host will fail again.
 | Word | Meaning | Requeue? |
 | --- | --- | --- |
 | `timeout` | The run reached its time limit. | read the summary |
-| `budget` | The run went over its budget. | read the summary |
+| `budget` | The run reached a budget or lost its request count. | read the summary |
 | `stall` | A turn sent nothing for the stall timeout, twice. | read the summary |
 | `agent_exit` | The agent's process exited. | read the summary |
 | `no_handback` | The agent ended its turn without the output the run requires, was reminded once, and ended again without it. | no |
@@ -153,6 +153,11 @@ agent can make a run end `inference_rate_limited`. Bound how often you
 requeue one item, as with any retry. A new word may come
 in any release. Treat a word you do not know as a failure to look at, not
 one to retry.
+
+In `summary.json`, a `budget` failure's `request_count_loss` distinguishes
+loss of the count from exhaustion of the budget. See
+[why a run failed](workflow.md#why-a-run-failed) for the fixed categories and
+the optional `last_request_count_at` timestamp.
 
 For `control_unreachable`, the run step also fails with an error annotation
 that begins `agentic-job run ended with exit state 4 (control_unreachable):`.

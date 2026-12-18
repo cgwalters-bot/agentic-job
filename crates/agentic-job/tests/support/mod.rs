@@ -67,8 +67,7 @@ impl Request {
     }
 }
 
-/// What the next registration, or ending with [`Proxy::fail_endings`],
-/// gets in place of an answer.
+/// What the next registration, usage poll or ending gets in place of an answer.
 #[derive(Debug, Clone)]
 pub enum Fault {
     /// A refusal, with its text.
@@ -105,8 +104,8 @@ struct State {
     no_run_api: bool,
     /// Faults for the next `DELETE`s.
     end_faults: VecDeque<Fault>,
-    /// Status overrides for successive usage GETs; `None` answers normally.
-    poll_failures: VecDeque<Option<u16>>,
+    /// Faults for successive usage GETs; `None` answers normally.
+    poll_faults: VecDeque<Option<Fault>>,
     /// A proxy that will not let go of a run.
     keeps_runs_active: bool,
     run_secs: Option<u64>,
@@ -246,9 +245,6 @@ impl State {
     /// `GET` and `DELETE /v1/runs/self`.
     fn own(&mut self, request: &Request) -> (u16, String) {
         let ending = request.method == "DELETE";
-        if !ending && let Some(Some(status)) = self.poll_failures.pop_front() {
-            return (status, "usage unavailable\n".into());
-        }
         let keep = self.keeps_runs_active;
         let Some(run) = request
             .bearer()
@@ -319,6 +315,9 @@ impl Proxy {
                         let fault = match request.method.as_str() {
                             "POST" => state.faults.pop_front(),
                             "DELETE" => state.end_faults.pop_front(),
+                            "GET" if request.path_without_query() == RUN_SELF => {
+                                state.poll_faults.pop_front().flatten()
+                            }
                             _ => None,
                         };
                         let answer = match &fault {
@@ -381,7 +380,15 @@ impl Proxy {
     }
 
     pub fn fail_polls(&self, statuses: impl IntoIterator<Item = Option<u16>>) -> &Self {
-        self.state().poll_failures.extend(statuses);
+        self.fault_polls(
+            statuses
+                .into_iter()
+                .map(|status| status.map(|status| Fault::Status(status, "usage unavailable\n"))),
+        )
+    }
+
+    pub fn fault_polls(&self, faults: impl IntoIterator<Item = Option<Fault>>) -> &Self {
+        self.state().poll_faults.extend(faults);
         self
     }
 
