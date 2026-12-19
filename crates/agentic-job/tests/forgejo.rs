@@ -461,32 +461,48 @@ fn forgejo_dispatch_caps_downloads_on_disk() {
     assert_eq!(source.matches(flag).count(), JOBS.len());
     let fallback = dispatch(&source.replace(flag, ""));
     let body = "x".repeat(8 * CAP as usize);
-    for (installer, headers, bytes, status) in [
-        (&doc, format!("Content-Length: {}\r\n", body.len()), 0, 63),
-        (&fallback, String::new(), CAP, 23),
+    for (installer, headers, inherited_blocks, bytes, status, refused) in [
+        (
+            &doc,
+            format!("Content-Length: {}\r\n", body.len()),
+            None,
+            0,
+            63,
+            false,
+        ),
+        (&fallback, String::new(), None, CAP, 23, true),
+        (&fallback, String::new(), Some(3), CAP, 23, true),
+        (&fallback, String::new(), Some(1), CAP / 2, 23, false),
     ] {
         let response = format!("HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\n{body}");
         let mirror = Loopback::start(move |_, stream| {
             let _ = stream.write_all(response.as_bytes());
         });
         let temp = tempfile::tempdir().unwrap();
-        let output = install(
-            installer,
-            "produce",
-            temp.path(),
-            &[
-                ("AGENTIC_JOB_URL", &mirror.url),
-                ("MAX_DOWNLOAD_KIB", "1"),
-                ("no_proxy", "127.0.0.1"),
-            ],
-        );
+        let bash_env = temp.path().join("bash-env");
+        let mut overrides = vec![
+            ("AGENTIC_JOB_URL", mirror.url.as_str()),
+            ("MAX_DOWNLOAD_KIB", "1"),
+            ("no_proxy", "127.0.0.1"),
+        ];
+        if let Some(blocks) = inherited_blocks {
+            // Bash uses 512-byte blocks in POSIX mode, so the inherited
+            // limit can sit half a KiB above or below the download cap.
+            std::fs::write(
+                &bash_env,
+                format!("set -o posix\nulimit -Sf {blocks}\nset +o posix\n"),
+            )
+            .unwrap();
+            overrides.push(("BASH_ENV", bash_env.to_str().unwrap()));
+        }
+        let output = install(installer, "produce", temp.path(), &overrides);
         assert_eq!(mirror.gets(), 1, "{output:?}");
         assert_eq!(output.status.code(), Some(status), "{output:?}");
         assert_eq!(assert_uninstalled(temp.path()).len(), bytes, "{output:?}");
         // The file-size limit refuses the partial file before the digest check.
-        let refused =
+        let size_error =
             String::from_utf8_lossy(&output.stdout).contains(&format!("is over {CAP} bytes"));
-        assert_eq!(refused, bytes == CAP, "{output:?}");
+        assert_eq!(size_error, refused, "{output:?}");
     }
 }
 
@@ -494,14 +510,23 @@ fn forgejo_dispatch_caps_downloads_on_disk() {
 fn forgejo_dispatch_backs_off_after_transient_failures() {
     let body = "#!/bin/sh\nexit 0\n";
     let mirror = Loopback::start(move |attempt, stream| {
-        let response = match attempt {
-            0 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n".to_owned(),
+        let (response, response_body) = match attempt {
+            0 => (
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n".to_owned(),
+                "",
+            ),
             // Longer than the two-second backoff it replaces.
-            1 => "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3\r\nContent-Length: 0\r\n"
-                .to_owned(),
-            _ => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len()),
+            1 => (
+                "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3\r\nContent-Length: 0\r\n"
+                    .to_owned(),
+                "",
+            ),
+            _ => (
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len()),
+                body,
+            ),
         };
-        let _ = write!(stream, "{response}Connection: close\r\n\r\n{body}");
+        let _ = write!(stream, "{response}Connection: close\r\n\r\n{response_body}");
     });
     let temp = tempfile::tempdir().unwrap();
     let start = Instant::now();
