@@ -28,7 +28,9 @@
 //!   run.
 //!
 //! **opencode** gets its global configuration, [`OPENCODE_CONFIG_FILE`],
-//! with one provider, the proxy, and the token as that provider's key.
+//! with one provider, the proxy, and the token as that provider's key;
+//! a run without a listening session also gets the plugin that keeps 2.x's
+//! shell commands in the foreground ([`OPENCODE_FOREGROUND_FILE`]).
 //!
 //! **Vibe** gets its user configuration, [`VIBE_CONFIG_FILE`], with both
 //! built-in providers as the proxy and the token as their header.
@@ -72,6 +74,15 @@ pub const OPENCODE_CONFIG_DIR: &str = ".config/opencode";
 pub const OPENCODE_CONFIG_FILE: &str = ".config/opencode/opencode.json";
 pub const OPENCODE_INSTRUCTIONS_FILE: &str = ".config/opencode/AGENTS.md";
 pub const OPENCODE_PROFILE_FILE: &str = ".config/opencode/opencode-runner.json";
+/// opencode 2.x's plugin for a run without a listening session, which
+/// [`OPENCODE_FOREGROUND_ENTRY`] names. Outside opencode's configuration
+/// directory: 1.x would load a plugin there, and wait first for an
+/// install of its plugin package from npm.
+pub const OPENCODE_FOREGROUND_FILE: &str = ".config/agentic-job/opencode-foreground/index.js";
+/// Its directory, from [`OPENCODE_CONFIG_FILE`]'s, in the `plugins` of
+/// that file: 2.x's key, which 1.x leaves out with a warning.
+const OPENCODE_FOREGROUND_ENTRY: &str = "../agentic-job/opencode-foreground";
+const OPENCODE_PLUGINS_KEY: &str = "plugins";
 pub const VIBE_HOME: &str = ".config/agentic-job/vibe";
 pub const VIBE_CONFIG_FILE: &str = ".config/agentic-job/vibe/config.toml";
 pub const VIBE_LOG_DIR: &str = ".config/agentic-job/vibe/logs";
@@ -153,6 +164,10 @@ pub(super) fn claude_switches(
     };
     CLAUDE_QUIET.iter().chain(foreground).copied()
 }
+
+/// What keeps opencode 2.x's shell commands in the foreground, so that
+/// the model reads how each ended before its turn does.
+const OPENCODE_FOREGROUND_PLUGIN: &str = include_str!("opencode-foreground.js");
 
 /// Keys of opencode's configuration that choose where inference goes.
 const OPENCODE_PROVIDER_KEYS: &[&str] = &["provider", "enabled_providers", "disabled_providers"];
@@ -1017,6 +1032,38 @@ pub fn opencode(
     })
 }
 
+/// For a run without a listening session (FOREGROUND_ONLY), opencode
+/// 2.x's foreground plugin in CONFIGURATION, named in its configuration
+/// file. A listening session's later turns hear how background commands
+/// end; its home loses an earlier run's plugin.
+fn opencode_foreground(configuration: &mut Configuration, foreground_only: bool) -> Result<()> {
+    configuration.files.push(HomeFile {
+        path: OPENCODE_FOREGROUND_FILE,
+        content: foreground_only.then(|| OPENCODE_FOREGROUND_PLUGIN.to_owned()),
+    });
+    if !foreground_only {
+        return Ok(());
+    }
+    let file = configuration
+        .files
+        .iter_mut()
+        .find(|file| file.path == OPENCODE_CONFIG_FILE)
+        .and_then(|file| file.content.as_mut())
+        .context("opencode's configuration has no file")?;
+    let mut config: Map<String, Value> =
+        serde_json::from_str(file).context("reading opencode's configuration")?;
+    let plugins = config
+        .entry(OPENCODE_PLUGINS_KEY)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .with_context(|| {
+            format!("{SOURCE_OPENCODE_CONFIG}: {OPENCODE_PLUGINS_KEY} must be a list")
+        })?;
+    plugins.push(json!(OPENCODE_FOREGROUND_ENTRY));
+    *file = pretty(&Value::Object(config));
+    Ok(())
+}
+
 /// The directory of a configuration repository the files are in, as
 /// `[agent] config-path` names it: inside the repository.
 fn source_dir(path: Option<&Path>) -> Result<&Path> {
@@ -1374,7 +1421,9 @@ pub fn generate(
         }
         Kind::Opencode => {
             let (endpoint, token) = inference()?;
-            opencode(endpoint, token, model, source)?
+            let mut configuration = opencode(endpoint, token, model, source)?;
+            opencode_foreground(&mut configuration, foreground_only)?;
+            configuration
         }
         Kind::Vibe => {
             let (endpoint, token) = inference()?;
@@ -2180,6 +2229,45 @@ mod tests {
         assert_eq!(file(&got, OPENCODE_INSTRUCTIONS_FILE), None);
         assert_eq!(file(&got, OPENCODE_PROFILE_FILE), None);
         assert_eq!(got.model, None);
+    }
+
+    /// Only a run without a listening session keeps opencode's commands
+    /// in the foreground (tests/opencode.rs); a listening one removes
+    /// the plugin an earlier run left.
+    #[test]
+    fn opencode_foreground_plugin_follows_the_session_mode() {
+        let generated = |foreground_only, source: &Source| {
+            generate(
+                Kind::Opencode,
+                foreground_only,
+                Some(&endpoint(Mode::Plain)),
+                Some(&token()),
+                Some("praxis/m"),
+                source,
+                &BTreeMap::new(),
+            )
+        };
+        let mine = opencode_source(r#", "plugins": ["./mine"]"#);
+        for (foreground_only, source, plugins) in [
+            (true, Source::default(), json!([OPENCODE_FOREGROUND_ENTRY])),
+            (
+                true,
+                mine.clone(),
+                json!(["./mine", OPENCODE_FOREGROUND_ENTRY]),
+            ),
+            (false, Source::default(), Value::Null),
+            (false, mine, json!(["./mine"])),
+        ] {
+            let got = generated(foreground_only, &source).unwrap();
+            assert_eq!(
+                file(&got, OPENCODE_FOREGROUND_FILE).is_some(),
+                foreground_only
+            );
+            let config = json_file(&got, OPENCODE_CONFIG_FILE);
+            assert_eq!(config[OPENCODE_PLUGINS_KEY], plugins, "{config}");
+        }
+        let err = generated(true, &opencode_source(r#", "plugins": "./mine""#)).unwrap_err();
+        assert!(err.to_string().contains("must be a list"), "{err:#}");
     }
 
     #[test]

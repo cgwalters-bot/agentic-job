@@ -1214,7 +1214,8 @@ The broker must implement the
 - **Agent programs and limits:** `agent: claude` defaults to
   `@agentclientprotocol/claude-agent-acp@0.88.0` (the ACP adapter, which brings
   the Claude Agent SDK); `agent: opencode` defaults to `@opencode/cli@2.6.4`,
-  or to `opencode-ai@1.18.35` with `max-requests` `"0"` or empty.
+  or to `opencode-ai@1.18.35` for a run without a request cap
+  (`max-requests` `"0"`, or empty with none in the configuration file).
   Both come from tarballs pinned in the binary, every dependency included,
   installed without npm or install scripts (`setup.agents`, see
   [the sandbox](sandbox.md#what-setup-does-for-an-agent)), and are for x86-64

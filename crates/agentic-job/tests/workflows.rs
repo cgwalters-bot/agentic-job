@@ -4140,6 +4140,7 @@ fn policy_config_uses_its_own_binary_and_host_config_keeps_user_mode() {
         "PACKAGES",
         "NPM",
         "AGENTS",
+        "UNCAPPED_AGENTS",
         "SETUP",
         "SESSION",
         "REVIEW",

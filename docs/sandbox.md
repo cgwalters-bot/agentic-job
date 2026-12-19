@@ -77,7 +77,12 @@ disable background commands, background subagents, scheduled wakeups and
 monitors for these runs. The OpenCode 1.x launcher disables experimental
 background subagents but keeps foreground delegation. OpenCode 2.x has only
 background subagents: the run waits for those still running when the task's
-turn ends, and then gives the agent a turn for their results. Listening sessions
+turn ends, and then gives the agent a turn for their results. Its shell tool
+would also move a command to the background at its timeout (2 minutes by
+default) or on request, and has no setting to stop either. A plugin that `run`
+names in its configuration makes such a command wait until it exits or the
+run's own timeout ends it, ignoring the timeout the model asked for, and
+refuses a request for the background. 1.x ignores the plugin. Listening sessions
 keep their existing behavior, but one that ends with an OpenCode 2.x subagent
 still running hands back nothing. The pinned Vibe launcher uses Legacy Harness,
 where delegation is synchronous and managed background shell tools are

@@ -207,6 +207,24 @@ claude-acp-test:
     AGENTIC_JOB_TEST_CLAUDE_ACP="$installed/node_modules/@agentclientprotocol/claude-agent-acp" \
         cargo test --locked --test claude -- --nocapture
 
+# Both pinned opencodes in a run without a listening session, against a
+# loopback stub: 2.x's shell commands must hand back their exit status in
+# the foreground, and 1.x must start as before (tests/opencode.rs). About
+# 25 seconds with a warm build. Needs bubblewrap and the registry; no npm
+# or model key.
+opencode-acp-test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    spec=$(grep -o -m1 '@opencode/cli@[0-9][0-9.]*' .github/workflows/policy.yml)
+    spec1=$(grep -o -m1 'opencode-ai@[0-9][0-9.]*' .github/workflows/policy.yml)
+    prefix=$(mktemp -d)
+    trap 'rm -rf "$prefix"' EXIT
+    for s in "$spec" "$spec1"; do
+        cargo run --quiet --locked --bin pinned-agents -- install "$prefix/$s" "$s" >/dev/null
+    done
+    AGENTIC_JOB_TEST_OPENCODE="$prefix/$spec/bin/opencode" AGENTIC_JOB_TEST_OPENCODE_1="$prefix/$spec1/bin/opencode" \
+        cargo test --locked --test opencode -- --nocapture
+
 # Prints SPEC's entry for crates/agentic-job/src/sandbox/setup/agents.toml,
 # from npm's resolution of PACKAGE for the runners' platform, without its
 # scripts; each LINK is NAME=PATH, a program and what it runs. PACKAGE is

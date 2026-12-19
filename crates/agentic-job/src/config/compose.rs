@@ -54,6 +54,12 @@ pub struct Args {
     /// Set a list of strings likewise, from words with spaces or newlines between them
     #[arg(long, value_name = "KEY=VALUE", value_parser = Setting::parse, allow_hyphen_values = true)]
     pub list: Vec<Setting>,
+    /// `setup.agents`, from words as `--list` takes them, in place of the
+    /// list so far where the run has no request cap: the reusable
+    /// workflow's opencode 1.x, since 2.x's background subagents need one
+    /// beside a budget. Empty changes nothing
+    #[arg(long, value_name = "SPECS", allow_hyphen_values = true)]
+    pub uncapped_agents: Option<String>,
     /// Set `true` or `false` likewise
     #[arg(long, value_name = "KEY=VALUE", value_parser = Setting::parse, allow_hyphen_values = true)]
     pub boolean: Vec<Setting>,
@@ -287,6 +293,23 @@ fn prepared(table: &mut Table) -> Result<()> {
     )
 }
 
+/// `--uncapped-agents`: AGENTS as TABLE's `setup.agents` where its
+/// `limits.max-requests`, as a run reads it, sets no cap.
+fn uncapped_agents(table: &mut Table, agents: &str) -> Result<()> {
+    let text = toml::to_string(&table).context("writing the configuration")?;
+    if Config::parse(&text)?.limits.max_requests == 0 {
+        let agents = agents
+            .split_whitespace()
+            .map(|word| Value::String(word.to_owned()));
+        set(
+            table,
+            &["setup".into(), "agents".into()],
+            Value::Array(agents.collect()),
+        )?;
+    }
+    Ok(())
+}
+
 /// The configuration of ARGS as TOML, checked.
 fn compose(args: &Args) -> Result<String> {
     let mut table = ::secure_host::compose::table(
@@ -327,6 +350,11 @@ fn compose(args: &Args) -> Result<String> {
             &["limits".into(), "budget".into()],
             Value::Integer(dollar_budget(usd)?.into()),
         )?;
+    }
+    if let Some(agents) = args.uncapped_agents.as_deref()
+        && !agents.trim().is_empty()
+    {
+        uncapped_agents(&mut table, agents)?;
     }
     // Before `egress.direct` is defaulted, which then opens the address.
     if let Some(address) = &args.inference_address {
@@ -447,6 +475,7 @@ mod tests {
             integer: settings(integer),
             budget_usd: None,
             list: settings(list),
+            uncapped_agents: None,
             boolean: Vec::new(),
             host: false,
             no_script: false,
@@ -475,6 +504,47 @@ mod tests {
     fn composed(args: &Args) -> Config {
         let text = compose(args).unwrap_or_else(|err| panic!("{args:?}: {err:#}"));
         Config::parse(&text).unwrap()
+    }
+
+    /// The workflow's opencode pin follows the request cap the run reads,
+    /// however the input spelled it or wherever it came from.
+    #[test]
+    fn uncapped_agents_replace_the_list_without_a_request_cap() {
+        const CAPPED: &str = "@opencode/cli@2.6.4";
+        const UNCAPPED: &str = "opencode-ai@1.18.35";
+        const OPENCODE: &[&str] = &[
+            "agent.name=opencode",
+            "agent.model=m",
+            "inference.url=http://broker:18080",
+            "inference.register=github-oidc",
+            "inference.audience=a",
+        ];
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"[limits]\nmax-requests = 150\n").unwrap();
+        let from = file.path().to_str();
+        for (from, cap, agents) in [
+            (None, "", UNCAPPED),
+            (None, "0", UNCAPPED),
+            (None, "00", UNCAPPED),
+            (None, " 0 ", UNCAPPED),
+            (None, "150", CAPPED),
+            (from, "", CAPPED),
+            (from, "0", UNCAPPED),
+        ] {
+            let cap = format!("limits.max-requests={cap}");
+            let list = format!("setup.agents={CAPPED}");
+            let args = Args {
+                uncapped_agents: Some(UNCAPPED.into()),
+                ..args(from, OPENCODE, &[LIMITS, &[&cap]].concat(), &[&list])
+            };
+            assert_eq!(composed(&args).setup.agents, [agents], "{from:?} {cap:?}");
+        }
+        // Empty, as the workflow passes it for another agent, it is not used.
+        let args = Args {
+            uncapped_agents: Some(" ".into()),
+            ..args(None, OPENCODE, LIMITS, &[&format!("setup.agents={CAPPED}")])
+        };
+        assert_eq!(composed(&args).setup.agents, [CAPPED]);
     }
 
     #[test]
