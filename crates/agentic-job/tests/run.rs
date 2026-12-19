@@ -4980,21 +4980,7 @@ const POSTMORTEM_HELPERS: &str = "AGENTIC_JOB_TEST_POSTMORTEM_HELPERS";
 const SMALL_PIPE: usize = 4096;
 const PIPE_ROOM: usize = 768;
 
-/// JOB's `run`, with `sample-resources` if SAMPLE and JOURNALCTL as the
-/// report's `journalctl`, stopped by SIGTERM once the agent's tool has
-/// started. Its standard error is a pipe, of `SMALL_PIPE` bytes with all
-/// but ROOM of them taken if there is a ROOM. Nothing reads its output
-/// before it has exited: what it wrote, and how long after the signal it
-/// exited.
-fn stopped_by_sigterm(
-    job: &Job,
-    sample: bool,
-    journalctl: &str,
-    room: Option<usize>,
-) -> (Finished, Duration) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let systemctl = r#"#!/bin/sh
+const SYSTEMCTL: &str = r#"#!/bin/sh
 for unit; do :; done
 case "$unit" in
   fixture-runner.service) printf 'ActiveState=active\nSubState=new-state\nResult=success\nExecMainStatus=0\n';;
@@ -5002,6 +4988,22 @@ case "$unit" in
   *) exit 1;;
 esac
 "#;
+
+/// JOB's `run`, with `sample-resources` if SAMPLE and the supplied helper
+/// scripts, stopped by SIGTERM once the agent's tool has started.
+/// Its standard error is a pipe, of `SMALL_PIPE` bytes with all
+/// but ROOM of them taken if there is a ROOM. Nothing reads its output
+/// before it has exited: what it wrote, and how long after the signal it
+/// exited.
+fn stopped_by_sigterm(
+    job: &Job,
+    sample: bool,
+    journalctl: &str,
+    systemctl: &str,
+    room: Option<usize>,
+) -> (Finished, Duration) {
+    use std::os::unix::fs::PermissionsExt;
+
     let proxy = Proxy::start();
     proxy.admit_unproven();
     job.own_repository();
@@ -5150,11 +5152,23 @@ fn a_sigterm_report_counts_what_happened_before_the_run_ends() {
                 STOPPING,
             ],
         ),
+        (
+            "eof-before-exit",
+            &format!("{journal}exec 1>&-\nexec sleep 60\n"),
+            &[
+                "journal: 2 root and kernel entries of this boot read, newest first, \
+                 incomplete (stopped at 2s)",
+                "entries about OOM kills: 1, the last at 2026-12-17T14:58:20Z",
+                STOPPING,
+            ],
+        ),
         ("hang", "#!/bin/sh\nexec sleep 60\n", &["journal: not read"]),
     ];
     for (case, journalctl, want) in cases {
         let job = Job::new(case);
-        let (got, _) = stopped_by_sigterm(&job, true, journalctl, None);
+        let (got, took) = stopped_by_sigterm(&job, true, journalctl, SYSTEMCTL, None);
+        // Leave room for shutdown and scheduling beyond the report's two seconds.
+        assert!(took < Duration::from_secs(8), "{case}: took {took:?}");
         let report: Vec<&str> = got
             .stderr
             .lines()
@@ -5190,6 +5204,45 @@ fn a_sigterm_report_counts_what_happened_before_the_run_ends() {
     }
 }
 
+#[test]
+fn a_sigterm_report_reads_the_journal_even_if_the_unit_query_fails() {
+    let journal = r#"#!/bin/sh
+echo '{"MESSAGE":"Out of memory: Killed process 42"}'
+"#;
+    let reply = r#"#!/bin/sh
+printf 'ActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\n'
+"#;
+    for (case, tail, unit) in [
+        (
+            "oversized-unit",
+            "printf '%4096s\\n' x\n",
+            "outer system unit: not read, output cut short",
+        ),
+        (
+            "hung-unit",
+            "exec 1>&-\nexec sleep 60\n",
+            "outer system unit: not read, systemctl did not end in time",
+        ),
+    ] {
+        let systemctl = format!("{reply}{tail}");
+        let (got, _) = stopped_by_sigterm(&Job::new(case), true, journal, &systemctl, None);
+        for want in [
+            unit,
+            "journal: 1 root and kernel entries of this boot read, newest first",
+            "entries about OOM kills: 1",
+        ] {
+            assert!(
+                got.stderr
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("SIGTERM report: "))
+                    .any(|line| line == want),
+                "{case}: missing {want:?} in {}",
+                got.all()
+            );
+        }
+    }
+}
+
 /// The report is the last thing `run` writes, and it does not wait on a
 /// standard error nobody reads: the run says how it ended and exits as
 /// soon as it would without the report.
@@ -5199,7 +5252,7 @@ fn a_sigterm_report_never_holds_up_the_run() {
     let journal = r#"#!/bin/sh
 echo '{"MESSAGE":"Stopping after out of memory, received SIGTERM, system is powering off, link is down","__REALTIME_TIMESTAMP":"1797519500000000"}'
 "#;
-    let (unblocked, _) = stopped_by_sigterm(&Job::new("unblocked"), true, journal, None);
+    let (unblocked, _) = stopped_by_sigterm(&Job::new("unblocked"), true, journal, SYSTEMCTL, None);
     let report_bytes: usize = unblocked
         .stderr
         .lines()
@@ -5207,8 +5260,14 @@ echo '{"MESSAGE":"Stopping after out of memory, received SIGTERM, system is powe
         .map(|line| line.len() + 1)
         .sum();
     assert!(report_bytes > PIPE_ROOM, "{}", unblocked.all());
-    let without = stopped_by_sigterm(&Job::new("without"), false, journal, Some(PIPE_ROOM));
-    let with = stopped_by_sigterm(&Job::new("with"), true, journal, Some(PIPE_ROOM));
+    let without = stopped_by_sigterm(
+        &Job::new("without"),
+        false,
+        journal,
+        SYSTEMCTL,
+        Some(PIPE_ROOM),
+    );
+    let with = stopped_by_sigterm(&Job::new("with"), true, journal, SYSTEMCTL, Some(PIPE_ROOM));
     assert!(
         !with.0.stderr.contains("SIGTERM report"),
         "{}",
