@@ -120,6 +120,31 @@ pub struct Args {
     /// last commit's checkpoint
     #[arg(long)]
     pub stopped: bool,
+    /// The trusted workflow ran `review verdict`, which checks the verdict's publisher limits.
+    #[arg(long, requires = "comment_target")]
+    pub review_verdict_checked: bool,
+    #[command(flatten)]
+    pub draft: DraftContext,
+}
+
+/// Trusted inputs to apply's draft preparation, not fields of the request.
+#[derive(Debug, Default, clap::Args)]
+pub struct DraftContext {
+    /// The run URL apply uses in the accepted evidence paragraph
+    #[arg(long)]
+    draft_run_url: Option<String>,
+    /// The caller's source issue, distinct from the comment target
+    #[arg(long, requires_all = ["draft_issue_repo", "draft_output_repo"], value_parser = clap::value_parser!(u64).range(1..))]
+    draft_issue: Option<u64>,
+    /// Repository containing the caller's source issue
+    #[arg(long)]
+    draft_issue_repo: Option<String>,
+    /// Repository receiving the draft, which may be an admitted stack base
+    #[arg(long)]
+    draft_output_repo: Option<String>,
+    /// Apply stages the patch instead of preparing a pull request
+    #[arg(long)]
+    apply_staged: bool,
 }
 
 /// Where [`stage`] puts the secondary pull request's patch, apart from
@@ -470,19 +495,22 @@ fn check_outputs_to(
         dir,
         collected,
         policy,
-        comment,
-        run_id,
-        None,
+        Trusted {
+            comment,
+            run_id,
+            ..Default::default()
+        },
         &PublicAddresses::default(),
     )
 }
 
-pub(crate) fn check_run_outputs_with_public(
+pub(crate) fn check_session_outputs_with_public(
     dir: &Path,
     collected: &Path,
     policy: &Policy,
     run_id: &str,
     public: &PublicAddresses,
+    review: bool,
 ) -> Result<Verdict> {
     // Producer-side feedback uses the policy's destination: an advisory
     // run's, or the pull request an own_author run pushes to, the only one
@@ -501,9 +529,14 @@ pub(crate) fn check_run_outputs_with_public(
         dir,
         collected,
         policy,
-        comment,
-        Some(run_id),
-        policy.continuation.as_ref(),
+        Trusted {
+            comment,
+            run_id: Some(run_id),
+            continuation: policy.continuation.as_ref(),
+            // Defer to the trusted verdict step; the session does not know the route.
+            review_verdict_checked: review,
+            ..Default::default()
+        },
         public,
     )
 }
@@ -512,16 +545,9 @@ fn check_outputs_with_public(
     dir: &Path,
     collected: &Path,
     policy: &Policy,
-    comment: Option<(&str, u64)>,
-    run_id: Option<&str>,
-    continuation: Option<&crate::policy::Continuation>,
+    trusted: Trusted<'_>,
     public: &PublicAddresses,
 ) -> Result<Verdict> {
-    let trusted = Trusted {
-        comment,
-        run_id,
-        continuation,
-    };
     let (mut verdict, _) = verdict_of(dir, collected, policy, trusted, false, public)?;
     report_json(&mut verdict)?;
     Ok(verdict)
@@ -746,8 +772,14 @@ fn verdict_of(
         }
         errors
     };
-    let mut checked =
-        safe_outputs::check::check(&handback, collected, policy, trusted, &Apply, lifecycle);
+    let mut checked = safe_outputs::check::check(
+        &handback,
+        collected,
+        policy,
+        Trusted { stopped, ..trusted },
+        &Apply,
+        lifecycle,
+    );
     // Apply ignores the push request's message for a replacement. Do not
     // publish unfinished work whose new head would look complete to a poller.
     if policy.safe_outputs.ready_when_complete()
@@ -888,6 +920,78 @@ fn checked_test_evidence(
     test_evidence::check(manifest, &logs, rules, &patch.base_commit).map(Some)
 }
 
+/// Apply appends the caller's issue reference and then the checked evidence.
+/// Measure that copy, leaving the report's body untouched for apply. The
+/// native publisher's trailer and stopped-run note have their own reserve.
+fn check_draft_additions(
+    verdict: &mut Verdict,
+    policy: &Policy,
+    context: &DraftContext,
+    stopped: bool,
+) -> Result<()> {
+    use crate::apply::{issue_reference, test_evidence};
+
+    let output = CREATE_PULL_REQUEST;
+    let Some(footer) = safe_outputs::check::native_provenance_footer(policy, output) else {
+        return Ok(());
+    };
+    if context.apply_staged || verdict.patch.is_none() || !verdict.ok {
+        return Ok(());
+    }
+    let issue = context.draft_issue.zip(
+        context
+            .draft_issue_repo
+            .as_deref()
+            .zip(context.draft_output_repo.as_deref()),
+    );
+    let fallback;
+    let run_url = match context.draft_run_url.as_deref() {
+        Some(url) => url,
+        None => {
+            fallback = safe_outputs::apply::publish::longest_hosted_run_url();
+            &fallback
+        }
+    };
+    let evidence = test_evidence::paragraph(
+        verdict.test_evidence.as_ref(),
+        verdict.test_evidence_missing,
+        run_url,
+    )?;
+    for (index, item) in verdict.items.iter().enumerate() {
+        // Check stages a secondary draft separately; it does not go through
+        // the primary PR's link-issue, test-evidence or publish steps.
+        if item_type(item) != output || secondary_target(item, policy).is_some() {
+            continue;
+        }
+        let body = item.get("body").and_then(Value::as_str).unwrap_or_default();
+        let mut prepared = issue.map_or_else(
+            || body.to_owned(),
+            |(issue, (repo, output_repo))| {
+                issue_reference::with_reference(body, repo, output_repo, issue)
+            },
+        );
+        if let Some(paragraph) = &evidence
+            && test_evidence::describes_draft(
+                verdict.test_evidence.is_some(),
+                item.get("branch").and_then(Value::as_str),
+            )
+        {
+            prepared = test_evidence::with_paragraph(&prepared, paragraph);
+        }
+        // Even without an issue or evidence addition, `run` may already
+        // have appended external provenance since the initial body check.
+        let units = handler_limits::native_body_units(output, &prepared);
+        let max = handler_limits::native_body_limit(output, footer, index, stopped);
+        if units > max {
+            verdict.errors.push(format!(
+                "a {output} with a body of {units} UTF-16 units after draft preparation, over {max} with the configured provenance footer"
+            ));
+            verdict.ok = false;
+        }
+    }
+    Ok(())
+}
+
 pub fn run(args: &Args) -> Result<Exit> {
     let policy = Policy::load(&args.policy)?;
     anyhow::ensure!(
@@ -925,6 +1029,8 @@ pub fn run(args: &Args) -> Result<Exit> {
         comment,
         run_id: args.run_id.as_deref(),
         continuation: continuation.as_ref(),
+        stopped: false,
+        review_verdict_checked: args.review_verdict_checked,
     };
     let (mut verdict, contents) = verdict_of(
         &args.outputs,
@@ -972,6 +1078,10 @@ pub fn run(args: &Args) -> Result<Exit> {
                 }
             }
         }
+    }
+    if let Err(error) = check_draft_additions(&mut verdict, &policy, &args.draft, args.stopped) {
+        verdict.errors.push(format!("draft body: {error:#}"));
+        verdict.ok = false;
     }
     if policy.forge != crate::policy::Forge::Github
         && verdict
@@ -1134,6 +1244,8 @@ mod tests {
         comment: None,
         run_id: Some(RUN_ID),
         continuation: None,
+        stopped: false,
+        review_verdict_checked: false,
     };
     const BRANCH: &str = "agent-run-7";
     const PATCH_NAME: &str = "aw-agent-run-7.patch";

@@ -499,13 +499,7 @@ impl Run {
             "GITHUB_REPOSITORY {repository:?} is not OWNER/NAME"
         );
         let links = Links::read(variable)?;
-        let mut workflow_name = var("GH_AW_WORKFLOW_NAME");
-        if workflow_name.is_empty() {
-            workflow_name = "Workflow".into();
-        }
-        if utf16_len(&workflow_name) > MAX_WORKFLOW_NAME {
-            workflow_name = format!("{}…", utf16_prefix(&workflow_name, MAX_WORKFLOW_NAME - 1));
-        }
+        let workflow_name = workflow_display_name(var("GH_AW_WORKFLOW_NAME"));
         let event = match variable("GITHUB_EVENT_PATH").filter(|path| Path::new(path).exists()) {
             Some(path) => {
                 let text = std::fs::read_to_string(&path)
@@ -2144,6 +2138,16 @@ fn xml_marker(run: &Run, run_url: &str) -> String {
     )
 }
 
+fn workflow_display_name(name: String) -> String {
+    if name.is_empty() {
+        "Workflow".into()
+    } else if utf16_len(&name) > MAX_WORKFLOW_NAME {
+        format!("{}…", utf16_prefix(&name, MAX_WORKFLOW_NAME - 1))
+    } else {
+        name
+    }
+}
+
 /// gh-aw's default footer: who made it, for which item, and the search
 /// for what else the workflow made where there is one. With the policy's
 /// `[provenance] footer`, that text alone, with the run's link for its
@@ -2164,18 +2168,14 @@ fn footer(run: &Run, triggering: Option<&str>, history: Option<&str>) -> String 
     )
 }
 
-/// Replace the attribution portion of the generated gh-aw reserve, leaving
-/// the allowance for apply's partial-work note and applied marker. Start
-/// with the same hosted GitHub fixture as safe-outputs/validation.mjs.
-pub(crate) fn configured_body_reserve(
-    output: &str,
-    template: &str,
-    default_reserve: usize,
-) -> usize {
+/// The longest hosted run URL and execution metadata, including GitHub names
+/// whose hyphens expand when serialized into the execution marker.
+fn longest_configured_run(template: &str) -> Run {
     let id = "9".repeat(20);
-    let mut run = Run {
+    Run {
         server: "https://github.com".into(),
-        repository: format!("{}/{}", "o".repeat(39), "r".repeat(100)),
+        // GitHub owners cannot have consecutive or leading/trailing hyphens.
+        repository: format!("{}o/{}", "o-".repeat(19), "-".repeat(100)),
         repository_id: id.clone(),
         run_id: id.clone(),
         run_attempt: id.clone(),
@@ -2187,26 +2187,132 @@ pub(crate) fn configured_body_reserve(
         event: Value::Null,
         actor: String::new(),
         links: Links { domains: vec![] },
-        provenance_footer: None,
-    };
-    let history = history_url(&run, &run.repository, "discussions", false);
-    // The generator converts the 20-digit triggering ID to a JS Number.
-    let triggering = format!("#1{}", "0".repeat(id.len()));
-    let default = with_provenance(
-        &run,
-        &format!("\n\n{}", footer(&run, Some(&triggering), Some(&history))),
-    );
+        provenance_footer: Some(template.to_owned()),
+    }
+}
 
-    // Hyphens keep the URL length but expand in the execution marker.
-    // GitHub owners cannot have consecutive or leading/trailing hyphens.
-    run.repository = format!("{}o/{}", "o-".repeat(19), "-".repeat(100));
-    run.provenance_footer = Some(template.to_owned());
-    let configured = match output {
+/// A bound for check callers that do not have the hosted run URL yet.
+pub fn longest_hosted_run_url() -> String {
+    longest_configured_run("").run_url()
+}
+
+/// Space for the configured native trailer and the additions apply.yml
+/// actually makes to this output. Do not inherit gh-aw's generic reserve.
+pub(crate) fn configured_body_limit(
+    output: &str,
+    template: &str,
+    index: usize,
+    stopped: bool,
+) -> usize {
+    let run = longest_configured_run(template);
+    let trailer = match output {
         CREATE_REVIEW_COMMENT | "document" => run.with_visible_footer(""),
-        CLOSE_ISSUE | CLOSE_PULL_REQUEST => format!("\n\n{}\n", footer(&run, None, None)),
-        _ => with_provenance(&run, &format!("\n\n{}", footer(&run, None, None))),
+        CLOSE_ISSUE | CLOSE_PULL_REQUEST => close_comment_body(&run, "", None),
+        CREATE_ISSUE => with_open_item_footer(&run, "x", Some(u64::MAX), None, None),
+        CREATE_PULL_REQUEST => with_open_item_footer(&run, "x", None, None, None),
+        _ => with_comment_footer(&run, "", None, None),
     };
-    default_reserve.saturating_sub(utf16_len(&default)) + utf16_len(&configured)
+    let named = matches!(
+        output,
+        ADD_COMMENT | CLOSE_ISSUE | CLOSE_PULL_REQUEST | CREATE_ISSUE | CREATE_PULL_REQUEST
+    );
+    let applied = if named {
+        // The guard's hidden name, with a 20-digit run ID.
+        hide_applied(&format!(
+            "\n\n{}: {}/{index}/{}",
+            check::APPLIED_MARKER,
+            run.run_id,
+            "f".repeat(16)
+        ))
+    } else {
+        String::new()
+    };
+    // The longer of the two notes in apply.yml's "Mark what a partial run
+    // opens or posts" step, charged only when that step prefixes this body.
+    let partial = if stopped
+        && matches!(
+            output,
+            CREATE_PULL_REQUEST | ADD_COMMENT | CREATE_ISSUE | CLOSE_ISSUE
+        ) {
+        "**Partial work.** The run was stopped at a request, task or spending limit, or an error that ended the agent's turn before the task was done; this is what it handed back.\n\n".len()
+    } else {
+        0
+    };
+    // Opening handlers trim the outer whitespace; the placeholder above
+    // keeps the intervening newlines. Don't count the placeholder itself.
+    let placeholder = usize::from(matches!(output, CREATE_ISSUE | CREATE_PULL_REQUEST));
+    MAX_BODY_UNITS.saturating_sub(utf16_len(&trailer) - placeholder + applied.len() + partial)
+}
+
+fn with_comment_footer(
+    run: &Run,
+    body: &str,
+    triggering: Option<&str>,
+    history: Option<&str>,
+) -> String {
+    with_provenance(
+        run,
+        &format!("{body}\n\n{}", footer(run, triggering, history)),
+    )
+}
+
+fn close_comment_body(run: &Run, body: &str, triggering: Option<&str>) -> String {
+    format!("{}\n\n{}\n", js_trim(body), footer(run, triggering, None))
+}
+
+fn with_open_item_footer(
+    run: &Run,
+    body: &str,
+    parent: Option<u64>,
+    triggering: Option<&str>,
+    history: Option<&str>,
+) -> String {
+    let related = parent.map_or_else(String::new, |parent| format!("\nRelated to #{parent}"));
+    let attribution = footer(run, triggering, history);
+    with_provenance(
+        run,
+        js_trim(&format!(
+            "{body}{related}\n\n{attribution}\n\n<!-- gh-aw-workflow-id: {} -->",
+            run.workflow_id
+        )),
+    )
+}
+
+/// Publish sanitizes even text without deferred mentions. Before we know
+/// which logins it can mention, budget for wrapping them all. Keep links
+/// rather than assuming the apply-time allowlist will shorten the body.
+pub(crate) fn configured_body_units(output: &str, body: &str) -> usize {
+    let written = utf16_len(body);
+    if matches!(
+        output,
+        ADD_COMMENT
+            | CREATE_ISSUE
+            | CREATE_PULL_REQUEST
+            | CLOSE_ISSUE
+            | CLOSE_PULL_REQUEST
+            | CREATE_REVIEW_COMMENT
+    ) {
+        written.max(utf16_len(&sanitize_with(
+            body,
+            MAX_SANITIZED,
+            &Mentions::All,
+            &|_| true,
+        )))
+    } else {
+        written
+    }
+}
+
+/// Add-comment preflight uses the same rendered footer, markers and link
+/// matcher as native publish. Counting the original body is conservative:
+/// the publisher can remove links when it sanitizes the request.
+pub(crate) fn configured_comment_link_refusal(body: &str, template: &str) -> Option<String> {
+    let mut run = longest_configured_run(template);
+    // The check and apply jobs are in the same workflow run. Apply passes
+    // this Actions context value to the publisher as GH_AW_WORKFLOW_NAME.
+    run.workflow_name = workflow_display_name(std::env::var("GITHUB_WORKFLOW").unwrap_or_default());
+    let trailer = with_comment_footer(&run, "", None, None);
+    link_limit(LINK_RE.find_iter(body).count() + LINK_RE.find_iter(&trailer).count())
 }
 
 /// `stripExecutionProvenance`: BODY without the HTML comments that hold
@@ -2353,7 +2459,10 @@ fn comment_limits(body: &str) -> Option<String> {
              number of @mentions to {MAX_MENTIONS} or fewer."
         ));
     }
-    let links = LINK_RE.find_iter(body).count();
+    link_limit(LINK_RE.find_iter(body).count())
+}
+
+fn link_limit(links: usize) -> Option<String> {
     (links > MAX_LINKS).then(|| {
         format!(
             "E008: Comment contains {links} links, maximum is {MAX_LINKS}. Reduce the number of \
@@ -3189,20 +3298,14 @@ fn issue_outcome(
         },
         &|host| run.keeps_link(host),
     );
-    // `formatIssueBody`: the footer and the workflow's marker after it.
-    let mut lines: Vec<String> = body.split('\n').map(str::to_owned).collect();
-    if let Some(parent) = issue.parent {
-        lines.push(format!("Related to #{parent}"));
-    }
     let history = history_url(run, repo, "issues", true);
-    lines.extend([
-        String::new(),
-        footer(run, issue.triggering.as_deref(), Some(&history)),
-        String::new(),
-        format!("<!-- gh-aw-workflow-id: {} -->", run.workflow_id),
-        String::new(),
-    ]);
-    let body = with_provenance(run, js_trim(&lines.join("\n")));
+    let body = with_open_item_footer(
+        run,
+        &body,
+        issue.parent,
+        issue.triggering.as_deref(),
+        Some(&history),
+    );
     if utf16_len(&body) > MAX_BODY_UNITS {
         return Outcome::failed(
             op,
@@ -3597,15 +3700,12 @@ fn comment(
     let verified = verified_push
         .map(check::verified_push_note)
         .unwrap_or_default();
-    let body = format!(
-        "{verified}{body}\n\n{}",
-        footer(
-            run,
-            triggering.as_deref(),
-            Some(&history_url(run, repo, "issues", false))
-        )
+    let body = with_comment_footer(
+        run,
+        &format!("{verified}{body}"),
+        triggering.as_deref(),
+        Some(&history_url(run, repo, "issues", false)),
     );
-    let body = with_provenance(run, &body);
     if let Some(error) = comment_limits(&body) {
         return Outcome::failed(op, error);
     }
@@ -3757,13 +3857,13 @@ fn pull_request_body(body: &str, defaults: &[String], repo: &str, run: &Run) -> 
     );
     let triggering = run.triggering(CREATE_PULL_REQUEST)?;
     let history = history_url(run, repo, "pullrequests", false);
-    let mut lines: Vec<String> = body.split('\n').map(str::to_owned).collect();
-    lines.push(String::new());
-    lines.push(footer(run, triggering.as_deref(), Some(&history)));
-    lines.push(String::new());
-    lines.push(format!("<!-- gh-aw-workflow-id: {} -->", run.workflow_id));
-    lines.push(String::new());
-    Ok(with_provenance(run, js_trim(&lines.join("\n"))))
+    Ok(with_open_item_footer(
+        run,
+        &body,
+        None,
+        triggering.as_deref(),
+        Some(&history),
+    ))
 }
 
 /// `generateTemporaryId`: `aw_` and eight letters or digits.
@@ -4062,7 +4162,7 @@ fn close_item(
         Err(err) => return Outcome::failed(op, format!("{err:#}")),
     };
     let closed_already = entity["state"] == "closed";
-    let body = format!("{}\n\n{}\n", js_trim(&body), footer(run, triggering, None));
+    let body = close_comment_body(run, &body, triggering);
     let comment = github.request(
         "POST",
         &format!("/repos/{repo}/issues/{number}/comments"),

@@ -98,29 +98,36 @@ pub fn refusals(request: &Map<String, Value>) -> Vec<String> {
     refusals_with_extra_length(request, 0)
 }
 
-/// The native size check replaces only the legacy length check. Keep the
-/// other handler limits exactly as before.
+/// Use native comment accounting rather than gh-aw's default footer reserve.
 pub fn session_refusals(request: &Map<String, Value>, policy: &Policy) -> Vec<String> {
-    refusals_with_length(
-        request,
-        0,
-        super::native_provenance_footer(policy, super::item_type(request)).is_none(),
-    )
+    let template = super::native_provenance_footer(policy, super::item_type(request));
+    // The full check, which handback also runs, reports the native limits.
+    refusals_with_length(request, 0, template.is_none())
 }
 
-/// Body capacity after replacing the generated reserve's attribution.
-pub fn native_body_limit(output: &str, template: &str) -> usize {
-    let limit = LIMITS
-        .iter()
-        .find(|limit| limit.output == "add_comment" && matches!(limit.measure, Measure::Length))
-        .expect("the generated add_comment body limit");
-    limit
-        .max
-        .saturating_sub(crate::apply::publish::configured_body_reserve(
-            output,
-            template,
-            limit.footer,
-        ))
+/// Body capacity after the native publisher's configured trailer and apply's additions.
+pub fn native_body_limit(output: &str, template: &str, index: usize, stopped: bool) -> usize {
+    crate::apply::publish::configured_body_limit(output, template, index, stopped)
+}
+
+/// UTF-16 length including potential growth during publication sanitization.
+pub fn native_body_units(output: &str, body: &str) -> usize {
+    crate::apply::publish::configured_body_units(output, body)
+}
+
+pub(super) fn native_comment_link_refusal(
+    request: &Map<String, Value>,
+    template: Option<&str>,
+) -> Option<String> {
+    if super::item_type(request) != crate::apply::ADD_COMMENT {
+        return None;
+    }
+    native_comment_links(request.get("body")?.as_str()?, template?)
+}
+
+/// The native add_comment link limit, also used after folding a review.
+pub fn native_comment_links(body: &str, template: &str) -> Option<String> {
+    crate::apply::publish::configured_comment_link_refusal(body, template)
 }
 
 /// Like [`refusals`], with an additional native-only suffix in UTF-16 units.
@@ -134,13 +141,13 @@ pub(super) fn refusals_with_extra_length(
 fn refusals_with_length(
     request: &Map<String, Value>,
     extra: usize,
-    check_length: bool,
+    legacy_footer: bool,
 ) -> Vec<String> {
     let output = request.get("type").and_then(Value::as_str);
     LIMITS
         .iter()
         .filter(|limit| Some(limit.output.as_str()) == output)
-        .filter(|limit| check_length || !matches!(limit.measure, Measure::Length))
+        .filter(|limit| legacy_footer || !matches!(limit.measure, Measure::Length | Measure::Links))
         .filter_map(|limit| {
             let written = limit.measure.of(request.get(&limit.field)?)?;
             let footer = limit.footer

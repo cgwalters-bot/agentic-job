@@ -604,23 +604,26 @@ fn validate(home: &Path, run: &RunFile) -> Result<Report> {
             report
                 .notes
                 .extend(redacted_links(&outputs.join(OUTPUTS_FILE), policy));
-            report
-                .problems
-                .extend(over_handler_limits(&collected.items, policy));
+            report.problems.extend(over_handler_limits(
+                &collected.items,
+                policy,
+                run.review.is_some(),
+            ));
             // What the collector refused is reported below in its words.
             if let Some(review) = &run.review
                 && collected.errors.is_empty()
             {
                 report
                     .problems
-                    .extend(review_refusal(&collected.items, review.target, policy));
+                    .extend(review_refusal(&collected.items, review.target));
             }
-            let verdict = check::check_run_outputs_with_public(
+            let verdict = check::check_session_outputs_with_public(
                 &outputs,
                 &path,
                 policy,
                 &run.run_id,
                 &run.public_base,
+                run.review.is_some(),
             )?;
             base_shapes_checked = verdict.ok && verdict.patch.is_some();
             if let Some(patch) = &verdict.patch
@@ -757,14 +760,9 @@ fn redacted_links(requests: &Path, policy: &Policy) -> Vec<String> {
 fn review_refusal(
     items: &[serde_json::Map<String, Value>],
     target: Option<u64>,
-    policy: &Policy,
 ) -> Option<Problem> {
-    let refused = crate::review::verdict::check_handback(
-        &json!({ "items": items }),
-        target,
-        safe_outputs::check::native_provenance_footer(policy, "add_comment"),
-    )
-    .err()?;
+    let refused =
+        crate::review::verdict::check_handback(&json!({ "items": items }), target).err()?;
     Some(Problem {
         at: AGENT_OUTPUTS.to_owned(),
         what: refused.to_string(),
@@ -778,10 +776,18 @@ fn review_refusal(
 /// handler would refuse at apply, after the session, over a limit of
 /// its own ([`check::handler_limits`]), or that would be applied saying
 /// nothing ([`unexplained_missing_data`]).
-fn over_handler_limits(items: &[serde_json::Map<String, Value>], policy: &Policy) -> Vec<Problem> {
+fn over_handler_limits(
+    items: &[serde_json::Map<String, Value>],
+    policy: &Policy,
+    review: bool,
+) -> Vec<Problem> {
     items
         .iter()
         .enumerate()
+        // Only the trusted review workflow knows which publisher will see the verdict.
+        .filter(|(_, item)| {
+            !review || item.get("type").and_then(Value::as_str) != Some("add_comment")
+        })
         .flat_map(|(number, item)| {
             let at = format!(
                 "{AGENT_OUTPUTS}, request {} ({})",

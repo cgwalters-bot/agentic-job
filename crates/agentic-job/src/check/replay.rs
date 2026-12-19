@@ -638,6 +638,8 @@ mod tests {
             run_summary: None,
             stage: Some(checked.clone()),
             stopped: false,
+            review_verdict_checked: false,
+            draft: Default::default(),
         };
         // Replay and staging take the bytes check read, not a patch
         // swapped in on disk once it has read them.

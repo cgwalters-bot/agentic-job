@@ -337,9 +337,13 @@ impl Command {
                         budget,
                         &command_env("REVIEW_REPO"),
                         &labels,
-                        policy.as_ref().and_then(|policy| {
-                            safe_outputs::check::native_provenance_footer(policy, "add_comment")
-                        }),
+                        // Native publish still checks its own cap if submit later falls back.
+                        policy
+                            .as_ref()
+                            .filter(|_| !submit::real_reviews(command_env))
+                            .and_then(|policy| {
+                                safe_outputs::check::native_provenance_footer(policy, "add_comment")
+                            }),
                     )?;
                     if let (Some(bound), Some(_)) = (&bound, verdict) {
                         ensure!(

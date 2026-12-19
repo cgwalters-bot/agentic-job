@@ -154,9 +154,8 @@ impl Checked {
             },
             policy,
             Trusted {
-                continuation: None,
                 comment: context.item.map(|n| (policy.repo.as_str(), n)),
-                run_id: None,
+                ..Default::default()
             },
             &Native,
             |_| Vec::new(),

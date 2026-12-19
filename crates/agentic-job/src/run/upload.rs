@@ -1352,12 +1352,13 @@ mod tests {
                 json!({"items": [request], "errors": []}).to_string(),
             )
             .unwrap();
-            let verdict = crate::check::check_run_outputs_with_public(
+            let verdict = crate::check::check_session_outputs_with_public(
                 &out.staging.safe_outputs(),
                 &collected,
                 &policy,
                 "1",
                 &public,
+                false,
             )
             .unwrap();
             assert_eq!(verdict.ok, passes, "check {case}: {:?}", verdict.errors);

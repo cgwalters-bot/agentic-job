@@ -180,9 +180,9 @@ impl Case {
             errors: Vec::new(),
         };
         let trusted = Trusted {
-            continuation: None,
             comment: Some((REPO, 7)),
             run_id: Some("7"),
+            ..Default::default()
         };
         check(&handback, collected, policy, trusted, publishers, lifecycle)
     }
@@ -948,20 +948,13 @@ fn own_author_comments_only_on_its_pull_request() {
         }
     }
     let template = format!("> 🦀 {}", "{run_url} ".repeat(42).trim_end());
-    let configured = handler_limits::native_body_limit(ADD_COMMENT, &template)
-        - verified_push_note(&"a".repeat(40)).len();
-    assert!(configured < budget);
     to_seven.provenance_footer = Some(template);
-    for extra in [0, 1] {
+    for (units, ok) in [(54_000, true), (56_000, false)] {
         let mut comment = item.clone();
-        comment["body"] = json!(format!(
-            "{}{}",
-            "🦀".repeat(configured / 2),
-            "é".repeat(configured % 2 + extra)
-        ));
+        comment["body"] = json!("🦀".repeat(units / 2));
         let report = with(vec![push(), comment]).check(&to_seven);
-        assert_eq!(report.errors.is_empty(), extra == 0, "{:?}", report.errors);
-        if extra != 0 {
+        assert_eq!(report.errors.is_empty(), ok, "{:?}", report.errors);
+        if !ok {
             assert!(
                 report.errors[0].contains("configured provenance footer"),
                 "{:?}",

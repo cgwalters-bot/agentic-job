@@ -98,6 +98,8 @@ only warn. Apply is not atomic: inspect the destination before retrying.
 The check job runs `agentic-job collect --policy FILE --outputs DIR --collected FILE`,
 which sanitizes each request as gh-aw's collector would and exits 1 if it refused
 a line, then `check` with the same `--collected` file against the policy and patch.
+For both commands, put the requests in `DIR/outputs.jsonl` as in
+[Without an agent](#without-an-agent), not in `DIR/safe-outputs.jsonl`.
 Neither needs a forge: a GitLab or Forgejo caller runs both on its checking
 machine, as in the [GitLab pipeline](gitlab.md).
 
@@ -201,9 +203,11 @@ route every type that carries a body through `native_handlers`; an
 without control characters other than newlines, a line starting with `/` or
 apply's applied marker. Two bounds files naming different footers are refused.
 With a configured footer, `check` refuses native bodies that would not fit
-with the footer expanded using the longest GitHub run URL. `review verdict`
-uses the same reserve for a verdict folded together with its inline findings.
-Without a configured footer, those size limits are unchanged.
+with the footer expanded using the longest GitHub run URL. On a stopped run,
+it reserves space for the partial-work note only on outputs that receive it.
+The rendered footer and markers also count toward the native `add_comment`
+link limit. `review verdict` checks the folded comment, including its inline
+findings, against those limits. Without a configured footer, the limits are unchanged.
 
 For a draft classifier, `review task` refuses before inference if the smallest
 result preserving the exact title and description, including required JSON

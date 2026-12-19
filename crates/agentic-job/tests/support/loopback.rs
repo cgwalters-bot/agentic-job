@@ -105,6 +105,31 @@ pub fn publish(
     items: &[Value],
     handlers: &Value,
 ) -> Output {
+    publish_command(bin, dir, repo, forge, items, handlers)
+        .output()
+        .unwrap()
+}
+
+pub fn publish_command(
+    bin: &str,
+    dir: &Path,
+    repo: &str,
+    forge: &Forge,
+    items: &[Value],
+    handlers: &Value,
+) -> Command {
+    publish_command_at(bin, dir, repo, forge, items, handlers, "https://github.com")
+}
+
+pub fn publish_command_at(
+    bin: &str,
+    dir: &Path,
+    repo: &str,
+    forge: &Forge,
+    items: &[Value],
+    handlers: &Value,
+    git_server: &str,
+) -> Command {
     let outputs = dir.join("agent_output.json");
     std::fs::write(&outputs, json!({"items": items}).to_string()).unwrap();
     let config = dir.join("handler-config.json");
@@ -123,7 +148,7 @@ pub fn publish(
         .arg(&config)
         .arg("--checked")
         .arg(dir.join("checked"))
-        .args(["--server", "https://github.com"])
+        .args(["--server", git_server])
         .arg("--remainder")
         .arg(dir.join("remainder.json"))
         .arg("--made")
@@ -145,7 +170,6 @@ pub fn publish(
         .env("GH_AW_ALLOWED_DOMAINS", "github.com")
         .env("GH_TOKEN", "not-a-token")
         .env_remove("GITHUB_OUTPUT")
-        .env_remove("GITHUB_STEP_SUMMARY")
-        .output()
-        .unwrap()
+        .env_remove("GITHUB_STEP_SUMMARY");
+    command
 }

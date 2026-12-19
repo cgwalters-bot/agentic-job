@@ -109,6 +109,10 @@ pub struct Handback<'a> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Trusted<'a> {
     pub continuation: Option<&'a crate::contract::Continuation>,
+    /// Whether apply will add its partial-work note for a stopped run.
+    pub stopped: bool,
+    /// `review verdict` owns the configured footer reserve for the verdict comment.
+    pub review_verdict_checked: bool,
     /// The repository and issue or pull request comments go to, fixed by
     /// the caller.
     pub comment: Option<(&'a str, u64)>,
@@ -195,30 +199,40 @@ pub fn native_provenance_footer<'a>(policy: &'a Policy, output: &str) -> Option<
     })
 }
 
-fn native_body_refusals(policy: &Policy, items: &[Map<String, Value>]) -> Vec<String> {
-    let Some(template) = policy
-        .provenance_footer
-        .as_deref()
-        .filter(|_| policy.forge == Forge::Github && !policy.native_handlers.is_empty())
-    else {
-        return Vec::new();
-    };
+fn native_body_refusals(
+    policy: &Policy,
+    items: &[Map<String, Value>],
+    stopped: bool,
+    review_verdict_checked: bool,
+) -> Vec<String> {
     let mut problems = Vec::new();
-    for item in items {
+    // Apply may remove items (e.g. inline findings or a secondary PR) before
+    // its guard names them, so their checked index is an upper bound.
+    for (index, item) in items.iter().enumerate() {
         let output = item_type(item);
-        if native_provenance_footer(policy, output).is_none() {
+        if review_verdict_checked && output == ADD_COMMENT {
             continue;
         }
+        let Some(template) = native_provenance_footer(policy, output) else {
+            continue;
+        };
+        problems.extend(handler_limits::native_comment_link_refusal(
+            item,
+            Some(template),
+        ));
         let extra = policy
             .safe_outputs
             .push_to_pull_request_branch
             .as_ref()
             .filter(|push| output == ADD_COMMENT && push.author.is_some())
             .map_or(0, |push| verified_push_note(&push.head).len());
-        let max = handler_limits::native_body_limit(output, template).saturating_sub(extra);
+        let max = handler_limits::native_body_limit(output, template, index, stopped)
+            .saturating_sub(extra);
         for field in FOOTERED_FIELDS {
             let units = match item.get(*field) {
-                Some(Value::String(text)) => text.encode_utf16().count(),
+                Some(Value::String(text)) => {
+                    crate::apply::publish::configured_body_units(output, text)
+                }
                 Some(Value::Array(lines)) if *field == "summary" => {
                     lines
                         .iter()
@@ -917,19 +931,15 @@ fn unpushed_own_comment(policy: &Policy, items: &[Map<String, Value>]) -> Vec<St
         ));
     }
     problems.extend(own_comment_routing(policy));
-    if let Some(push) = &policy.safe_outputs.push_to_pull_request_branch {
+    if let Some(push) = &policy.safe_outputs.push_to_pull_request_branch
+        && native_provenance_footer(policy, ADD_COMMENT).is_none()
+    {
         let extra = verified_push_note(&push.head).len();
         problems.extend(
             items
                 .iter()
                 .filter(|item| item_type(item) == ADD_COMMENT)
-                .flat_map(|item| {
-                    if native_provenance_footer(policy, ADD_COMMENT).is_some() {
-                        handler_limits::session_refusals(item, policy)
-                    } else {
-                        handler_limits::refusals_with_extra_length(item, extra)
-                    }
-                }),
+                .flat_map(|item| handler_limits::refusals_with_extra_length(item, extra)),
         );
     }
     problems
@@ -1038,6 +1048,8 @@ pub fn check(
         comment,
         run_id,
         continuation,
+        stopped,
+        review_verdict_checked,
     } = trusted;
     // Only patches: the caller decides which files a hand-back may hold,
     // and one it misnames is refused here too.
@@ -1149,7 +1161,12 @@ pub fn check(
         ));
     }
     errors.extend(unpushed_own_comment(policy, &items));
-    errors.extend(native_body_refusals(policy, &items));
+    errors.extend(native_body_refusals(
+        policy,
+        &items,
+        stopped,
+        review_verdict_checked,
+    ));
     for (output, count) in counts {
         match policy.safe_outputs.max_of(output) {
             None => errors.push(format!(

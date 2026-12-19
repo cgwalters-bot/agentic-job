@@ -29,6 +29,10 @@ on:
           apply publishes no push of such a run; a false value only makes check stricter
         type: string
         default: ""
+      submit-review:
+        description: The caller will try to submit an ordinary checked verdict as a GitHub review
+        type: boolean
+        default: false
     outputs:
       detection-result:
         description: success only if trusted detection actually ran and succeeded; skipped otherwise
@@ -265,12 +269,16 @@ jobs:
           REVIEW: ${{ fromJSON(inputs.policy).review }}
           REVIEW_DRAFT_CLASSIFIER: ${{ fromJSON(inputs.policy).review-draft-classifier }}
           REVIEW_HEAD: ${{ fromJSON(inputs.policy).review-head }}
+          # Match review.yml's submit job for ordinary reviews. An opted-in
+          # draft uses its own submit wrapper, independent of this repo variable.
+          REAL_REVIEWS: ${{ inputs.submit-review }}
           BASE: ${{ fromJSON(inputs.policy).base }}
         run: |
           snapshot=$JOB_DIR/dispatch-review.json
           set -- --policy "$JOB_DIR/policy.json"
           if [ "$REVIEW_DRAFT_CLASSIFIER" = true ]; then
             [ "$REVIEW" = true ] || { echo '::error::draft classification requires a policy review'; exit 1; }
+            export REAL_REVIEWS=true
             set -- "$@" --pull-request "$snapshot"
           elif [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
             echo '::error::unexpected draft classifier snapshot without policy opt-in'; exit 1
@@ -289,6 +297,12 @@ jobs:
         env:
           COMMENT_REPO: ${{ fromJSON(inputs.policy).item-repo || fromJSON(inputs.policy).output-repo || github.repository }}
           COMMENT_TARGET: ${{ fromJSON(inputs.policy).comment-target }}
+          REVIEW_VERDICT_CHECKED: ${{ steps.verdict.outcome == 'success' }}
+          # The same trusted inputs apply uses for link-issue and test-evidence.
+          ISSUE: ${{ fromJSON(inputs.policy).issue }}
+          DRAFT_REPO: ${{ fromJSON(inputs.policy).stack-base-repo || fromJSON(inputs.policy).output-repo || github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          APPLY_STAGED: ${{ fromJSON(inputs.policy).apply-staged }}
           EXPECT_REFUSAL: ${{ fromJSON(inputs.policy).expect-check-refusal }}
           CONTINUATION: ${{ fromJSON(inputs.policy).continuation-context }}
           # As apply decides a partial run: only where it reads the exit state.
@@ -300,6 +314,15 @@ jobs:
             destination+=(--continuation-context "$CONTINUATION" --run-attempt "$GITHUB_RUN_ATTEMPT")
           fi
           if [ "$STOPPED" = true ]; then destination+=(--stopped); fi
+          if [ "$REVIEW_VERDICT_CHECKED" = true ]; then destination+=(--review-verdict-checked); fi
+          if [ "$APPLY_STAGED" = true ]; then
+            destination+=(--apply-staged)
+          else
+            destination+=(--draft-run-url "$RUN_URL")
+            if [ -n "$ISSUE" ]; then
+              destination+=(--draft-issue "$ISSUE" --draft-issue-repo "$COMMENT_REPO" --draft-output-repo "$DRAFT_REPO")
+            fi
+          fi
           set +e
           "$JOB_DIR/agentic-job" check --policy "$JOB_DIR/policy.json" --outputs "$JOB_DIR/safe-outputs" \
             --base-secret-evidence "$JOB_DIR/public-base.json" \

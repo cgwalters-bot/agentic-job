@@ -585,6 +585,10 @@ fn posted_url(server: &str, data: &Value, fallback: impl FnOnce(u64) -> String) 
     }
 }
 
+pub(super) fn real_reviews(env: &dyn Fn(&str) -> String) -> bool {
+    env("REAL_REVIEWS") == "true"
+}
+
 /// With real reviews on, the verdict is posted once, as the pull request's
 /// review, and apply posts no comment (#583); its URL, or empty where
 /// nothing was submitted. OUTPUT is check's accepted output, read from
@@ -599,7 +603,7 @@ pub fn submit(
     provenance_footer: Option<&str>,
     api: &dyn Api,
 ) -> Result<String> {
-    if env("REAL_REVIEWS") != "true" {
+    if !real_reviews(env) {
         return Ok(String::new());
     }
     // Validated before any API call.
@@ -646,7 +650,7 @@ pub fn submit(
             budget,
             &run.repo,
             &labels,
-            provenance_footer,
+            None,
         )?;
         ensure!(
             Verdict::word(verdict) == checked,
@@ -1053,7 +1057,11 @@ mod tests {
         let carried_policy = root.join("carried-policy.json");
         let step_output = root.join("step-output");
         let input_policy = job.join("policy.json");
-        let footer = format!("> Checked policy: {} [run]({{run_url}})", "界".repeat(450));
+        let footer = format!(
+            "> Checked policy: {} {}",
+            "界".repeat(40),
+            "{run_url} ".repeat(42).trim_end()
+        );
         let bounds: Bounds = toml::from_str(&format!(
             "native_handlers = [\"add_comment\"]\n{}\n[provenance]\nfooter = {footer:?}\n",
             BOUNDS.replace("example-org/*", "owner/repo")
@@ -1088,7 +1096,13 @@ mod tests {
             fs::write(path, serde_json::to_vec(&policy).unwrap()).unwrap();
         }
         let result = classified("APPROVE");
-        let text = result["items"][0]["body"].as_str().unwrap();
+        let text = format!(
+            "{}\n{}\n",
+            result["items"][0]["body"].as_str().unwrap(),
+            "https://github.com/owner/repo/issues/1 "
+                .repeat(7)
+                .trim_end()
+        );
         let text = format!(
             "{text}{}",
             "x".repeat(classifier::MAX_BODY_BYTES - checked_trailer.len() - text.len())
@@ -1118,6 +1132,8 @@ mod tests {
                 base_secret_evidence: None,
                 run_summary: None,
                 stopped: false,
+                review_verdict_checked: true,
+                draft: Default::default(),
             })
             .unwrap(),
             Exit::Success
@@ -1209,6 +1225,13 @@ mod tests {
                 format!("review-url={REVIEW_URL}\n")
             );
         }
+        let mut oversized: Value = serde_json::from_slice(&fs::read(&accepted).unwrap()).unwrap();
+        oversized["items"][0]["body"] = json!(format!("{text}x"));
+        fs::write(&accepted, oversized.to_string()).unwrap();
+        let fixture = Fake::default();
+        assert!(submit("--accepted", &accepted, &classified, &fixture).is_err());
+        assert!(fixture.posted.borrow().is_empty());
+
         fs::remove_file(checked_dir.join("policy.json")).unwrap();
         let fixture = Fake::default();
         let err = submit("--accepted", &accepted, &CLASSIFIER, &fixture).unwrap_err();

@@ -6063,7 +6063,11 @@ fn draft_classifier_uses_only_the_policy_dispatch_snapshot() {
     let task = root.join("task.md");
     let output = root.join("outputs");
     fs::write(&task, "Trusted base task\n").unwrap();
-    let footer = format!("> {} [run]({{run_url}})", "界".repeat(450));
+    let footer = format!(
+        "> {} {}",
+        "界".repeat(70),
+        "{run_url} ".repeat(42).trim_end()
+    );
     let write_bounds = |footer: &str| {
         fs::write(
             root.join("bounds.toml"),
@@ -6245,6 +6249,7 @@ noop = {{ max = 1 }}
             ("GH_AW_TMP", path(check_root)),
             ("GITHUB_OUTPUT", path(&output)),
             ("REVIEW_DRAFT_CLASSIFIER", mode),
+            ("REAL_REVIEWS", "false"),
             ("REVIEW", "true"),
             ("REVIEW_REPO", repo),
             ("TARGET", "12"),
@@ -6256,7 +6261,13 @@ noop = {{ max = 1 }}
         run_step("check.yml", "Validate the review verdict", check_root, &env)
     };
     let mut result = json!([comment(&fields)]);
-    let body = result[0]["body"].as_str().unwrap();
+    let body = format!(
+        "{}\n{}\n",
+        result[0]["body"].as_str().unwrap(),
+        "https://github.com/example-org/repo/issues/1 "
+            .repeat(7)
+            .trim_end()
+    );
     let body = format!("{body}{}", "x".repeat(budget - body.len()));
     result[0]["body"] = json!(body);
     let noop = json!([{"type":"noop", "message":"No verdict"}]);
@@ -6282,6 +6293,31 @@ noop = {{ max = 1 }}
     for file in ["policy.json", "public-base.json"] {
         fs::copy(job.join(file), check_job.join(file)).unwrap();
     }
+    // A caller without a submit job must check the native comment even if
+    // the repository enables real reviews for its other workflows.
+    fs::remove_file(&evidence).unwrap();
+    let ordinary = json!([{"type":"add_comment", "body":format!(
+        "VERDICT: APPROVE\n\n{}", "https://github.com/example-org/repo/issues/1\n".repeat(7)
+    )}]);
+    let got = validate(
+        Some(ordinary.clone()),
+        &[
+            ("REVIEW_DRAFT_CLASSIFIER", ""),
+            ("AGENT_REAL_REVIEWS", "true"),
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&got.stderr).contains("E008"),
+        "{got:?}"
+    );
+    refuse(got);
+    let got = validate(
+        Some(ordinary),
+        &[("REVIEW_DRAFT_CLASSIFIER", ""), ("REAL_REVIEWS", "true")],
+    );
+    assert!(got.status.success(), "{got:?}");
+    assert_eq!(fs::read_to_string(&output).unwrap(), "verdict=APPROVE\n");
+    fs::copy(&snapshot, &evidence).unwrap();
     fs::write(raw.join("outputs.jsonl"), format!("{}\n", result[0])).unwrap();
     let summary = check_root.join("summary");
     let env = [
@@ -6291,6 +6327,7 @@ noop = {{ max = 1 }}
         ("COMMENT_REPO", repo),
         ("COMMENT_TARGET", "12"),
         ("EXPECT_REFUSAL", "false"),
+        ("REVIEW_VERDICT_CHECKED", "true"),
         ("GITHUB_RUN_ID", "42"),
         ("GITHUB_STEP_SUMMARY", path(&summary)),
     ];
@@ -7515,9 +7552,8 @@ fn workflow_shapes() {
         assert!(at.is_sorted(), "{file} {name}: {texts:?} at {at:?}");
     }
     assert!(root().join(".github/agentic-job/hosted.toml").is_file());
-    // Of check's inputs, only the proposals' upload ID and digest and the
-    // agent's exit state are not the policy call's: the producer chooses no
-    // binary, policy or target, and a stop it claims also stops apply's push.
+    // The producer supplies only the upload ID and digest and its exit
+    // state; the caller, not the producer, decides whether to submit a review.
     let text = workflow("check.yml");
     let doc = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
     let inputs: Vec<&str> = doc["on"]["workflow_call"]["inputs"]
@@ -7532,7 +7568,8 @@ fn workflow_shapes() {
             "policy",
             "safe-outputs-artifact-id",
             "safe-outputs-artifact-digest",
-            "agent-exit"
+            "agent-exit",
+            "submit-review",
         ]
     );
     // Only where apply's "Mark what a partial run opens or posts" refuses

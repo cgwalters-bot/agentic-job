@@ -66,16 +66,46 @@ fn note(info: &Info, run_url: &str) -> String {
     )
 }
 
+/// Render the same paragraph for check's body budget and for apply's draft.
+/// Apply separately verifies that evidence names the trial's tree.
+pub(crate) fn paragraph(
+    info: Option<&Info>,
+    missing: bool,
+    run_url: &str,
+) -> Result<Option<String>> {
+    if let Some(info) = info {
+        ensure!(
+            run_url.starts_with("https://")
+                && !run_url
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || "()<>[]".contains(c)),
+            "the run's URL {run_url:?} is not one a link can hold"
+        );
+        Ok(Some(note(info, run_url)))
+    } else {
+        Ok(missing.then(|| MISSING_NOTE.to_owned()))
+    }
+}
+
+/// Missing evidence describes only the primary patch. With accepted evidence,
+/// still count every PR so apply's one-PR refusal remains in force.
+pub(crate) fn describes_draft(has_evidence: bool, branch: Option<&str>) -> bool {
+    has_evidence || branch.is_some_and(crate::check::is_run_branch)
+}
+
+pub(crate) fn with_paragraph(body: &str, paragraph: &str) -> String {
+    format!("{body}\n\n{paragraph}")
+}
+
 pub fn run(args: &Args) -> Result<Exit> {
     let report = read(&args.report)?;
-    let has_evidence = report
+    let info: Option<Info> = report
         .get("test_evidence")
-        .is_some_and(|value| !value.is_null());
-    let paragraph = if let Some(evidence) =
-        report.get("test_evidence").filter(|value| !value.is_null())
-    {
-        let info: Info =
-            serde_json::from_value(evidence.clone()).context("check's report's test_evidence")?;
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()
+        .context("check's report's test_evidence")?;
+    if let Some(info) = &info {
         ensure!(
             COMMIT_RE.is_match(&args.tree),
             "the checked patch was not applied to a tree here, so the test evidence cannot be bound \
@@ -89,19 +119,9 @@ pub fn run(args: &Args) -> Result<Exit> {
             info.base,
             args.tree
         );
-        ensure!(
-            args.run_url.starts_with("https://")
-                && !args
-                    .run_url
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || "()<>[]".contains(c)),
-            "the run's URL {:?} is not one a link can hold",
-            args.run_url
-        );
-        note(&info, &args.run_url)
-    } else if report.get("test_evidence_missing").and_then(Value::as_bool) == Some(true) {
-        MISSING_NOTE.to_owned()
-    } else {
+    }
+    let missing = report["test_evidence_missing"].as_bool() == Some(true);
+    let Some(paragraph) = paragraph(info.as_ref(), missing, &args.run_url)? else {
         return Ok(Exit::Success);
     };
     let mut output = read(&args.file)?;
@@ -112,22 +132,14 @@ pub fn run(args: &Args) -> Result<Exit> {
     for item in items
         .iter_mut()
         .filter(|item| item["type"] == CREATE_PULL_REQUEST)
-        // Missing evidence describes only the primary patch. A secondary
-        // draft has its own prefixed branch and must remain unchanged.
-        // Keep the existing one-PR refusal for accepted evidence intact.
-        .filter(|item| {
-            has_evidence
-                || item["branch"]
-                    .as_str()
-                    .is_some_and(crate::check::is_run_branch)
-        })
+        .filter(|item| describes_draft(info.is_some(), item["branch"].as_str()))
     {
         ensure!(
             item["body"].is_null() || item["body"].is_string(),
             "pull request body is not text"
         );
         let body = item["body"].as_str().unwrap_or_default();
-        item["body"] = format!("{body}\n\n{paragraph}").into();
+        item["body"] = with_paragraph(body, &paragraph).into();
         drafts += 1;
     }
     ensure!(

@@ -31,12 +31,6 @@ pub fn run(args: &Args) -> Result<Exit> {
     let items = output["items"]
         .as_array_mut()
         .context("outputs have no items array")?;
-    let same = args.item_repo.eq_ignore_ascii_case(&args.output_repo);
-    let reference = if same {
-        format!("Closes #{}", args.issue)
-    } else {
-        format!("Refs {}#{}", args.item_repo, args.issue)
-    };
     for item in items {
         if item["type"] != "create_pull_request" {
             continue;
@@ -45,10 +39,10 @@ pub fn run(args: &Args) -> Result<Exit> {
             item["body"].is_null() || item["body"].is_string(),
             "pull request body is not text"
         );
-        item["body"] = reference_body(
+        item["body"] = with_reference(
             item["body"].as_str().unwrap_or(""),
-            &reference,
-            same,
+            &args.item_repo,
+            &args.output_repo,
             args.issue,
         )
         .into();
@@ -58,7 +52,13 @@ pub fn run(args: &Args) -> Result<Exit> {
     Ok(Exit::Success)
 }
 
-fn reference_body(body: &str, reference: &str, same: bool, issue: u64) -> String {
+pub(crate) fn with_reference(body: &str, item_repo: &str, output_repo: &str, issue: u64) -> String {
+    let same = item_repo.eq_ignore_ascii_case(output_repo);
+    let reference = if same {
+        format!("Closes #{issue}")
+    } else {
+        format!("Refs {item_repo}#{issue}")
+    };
     let mut fence: Option<(u8, usize)> = None;
     let mut comment = false;
     let mut found = false;

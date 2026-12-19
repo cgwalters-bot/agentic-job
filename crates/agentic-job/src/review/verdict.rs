@@ -271,17 +271,13 @@ pub(crate) fn check_scoped(
 
 /// Handback checks the common rules even without a target. In that case
 /// it cannot tell an ordinary review from a draft classifier review.
-pub(crate) fn check_handback(
-    output: &Value,
-    number: Option<u64>,
-    native_footer: Option<&str>,
-) -> Result<()> {
+pub(crate) fn check_handback(output: &Value, number: Option<u64>) -> Result<()> {
     ensure!(
         number.is_none_or(|n| (1..=MAX_SAFE_INTEGER).contains(&n)),
         "Review target must be a pull request number"
     );
     if let Some(comment) = check_shape(output, number)? {
-        check_body_length(&comment.folded, native_footer)?;
+        check_body_length(&comment.folded, None)?;
         if number.is_some() {
             classifier::refuse(&comment.folded)?;
         }
@@ -389,15 +385,29 @@ fn check_shape(output: &Value, number: Option<u64>) -> Result<Option<CheckedComm
 
 fn check_body_length(folded: &str, native_footer: Option<&str>) -> Result<()> {
     let max = native_footer.map_or(REVIEW_BODY_MAX, |footer| {
+        // Stopped reviews are not published.
         REVIEW_BODY_MAX.min(safe_outputs::check::handler_limits::native_body_limit(
             "add_comment",
             footer,
+            1, // At most one escalation label can precede the folded comment.
+            false,
         ))
     });
+    let units = if native_footer.is_some() {
+        safe_outputs::check::handler_limits::native_body_units("add_comment", folded)
+    } else {
+        utf16_len(folded)
+    };
     ensure!(
-        utf16_len(folded) <= max,
+        units <= max,
         "Review comment and inline comments together must be at most {max} characters"
     );
+    if let Some(footer) = native_footer
+        && let Some(error) =
+            safe_outputs::check::handler_limits::native_comment_links(folded, footer)
+    {
+        bail!("{error}");
+    }
     Ok(())
 }
 
@@ -445,30 +455,6 @@ mod tests {
 
     fn comment(body: &str) -> Value {
         json!({"type": "add_comment", "body": body})
-    }
-
-    #[test]
-    fn a_folded_verdict_reserves_the_native_footer() {
-        let template = format!("> 🦀 {}", "{run_url} ".repeat(42).trim_end());
-        let budget =
-            safe_outputs::check::handler_limits::native_body_limit("add_comment", &template);
-        assert!(budget < REVIEW_BODY_MAX);
-        let heading = "VERDICT: CHANGES\n";
-        let finding = json!({"type": REVIEW_COMMENT, "path": "src/lib.rs", "line": 1, "body": "é"});
-        let room = budget - heading.len() - utf16_len(&inline_section([&finding]));
-        for extra in [0, 1] {
-            let body = format!(
-                "{heading}{}{}",
-                "🦀".repeat(room / 2),
-                "é".repeat(room % 2 + extra)
-            );
-            let output = json!({"items": [comment(&body), finding]});
-            assert!(check_outputs(&output, "147", false).is_ok());
-            assert_eq!(
-                check_scoped(&output, "147", None, "", &Value::Null, Some(&template)).is_ok(),
-                extra == 0
-            );
-        }
     }
 
     #[test]

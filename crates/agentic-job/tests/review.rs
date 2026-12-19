@@ -477,12 +477,70 @@ fn an_opted_in_draft_review_binds_its_result_to_the_policy_snapshot() {
         );
     }
 
+    // The same verdict would exceed the native fallback's link cap, but a
+    // submitted review uses its own footer and has no issue-comment link cap.
+    policy_json["native_handlers"] = json!(["add_comment"]);
+    policy_json["provenance_footer"] = json!(format!("> {}", "{run_url} ".repeat(42).trim_end()));
+    std::fs::write(&policy, policy_json.to_string()).unwrap();
+    let mut linked = fields.clone();
+    linked["description"] = json!(
+        (1..=7)
+            .map(|n| format!("https://github.com/o/r/issues/{n}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    pull["body"] = linked["description"].clone();
+    std::fs::write(&file, pull.to_string()).unwrap();
+    write(&linked);
+    let fallback = verdict(Some(&file), &[OPT_IN, ("REAL_REVIEWS", "false")]);
+    assert_eq!(fallback.status.code(), Some(1), "{fallback:?}");
+    assert!(std::fs::read_to_string(&report).unwrap().contains("E008"));
+    let submitted = verdict(Some(&file), &[OPT_IN, ("REAL_REVIEWS", "true")]);
+    assert_eq!(submitted.status.code(), Some(0), "{submitted:?}");
+    let raw = dir.path().join("safe-outputs");
+    std::fs::create_dir(&raw).unwrap();
+    let output: Value = serde_json::from_slice(&std::fs::read(&collected).unwrap()).unwrap();
+    std::fs::write(
+        raw.join("outputs.jsonl"),
+        format!("{}\n", output["items"][0]),
+    )
+    .unwrap();
+    for verdict_checked in [false, true] {
+        let mut check = Command::new(env!("CARGO_BIN_EXE_agentic-job"));
+        check
+            .args([
+                "check",
+                "--comment-repo",
+                "o/r",
+                "--comment-target",
+                "147",
+                "--policy",
+            ])
+            .arg(&policy)
+            .arg("--outputs")
+            .arg(&raw)
+            .arg("--collected")
+            .arg(&collected);
+        if verdict_checked {
+            check.arg("--review-verdict-checked");
+        }
+        let got = check.output().unwrap();
+        assert_eq!(got.status.success(), verdict_checked, "{got:?}");
+        if !verdict_checked {
+            assert!(
+                String::from_utf8_lossy(&got.stdout).contains("E008"),
+                "{got:?}"
+            );
+        }
+    }
+
     // Measure an accepted minimal result independently of task preflight.
     // The exact snapshot contains both forbidden literals, a JSON newline,
     // and a supplementary character whose UTF-8 length is four bytes.
     policy_json["provenance_footer"] = json!(format!("> {} [run]({{run_url}})", "界".repeat(450)));
-    policy_json["native_handlers"] = json!(["add_comment"]);
     std::fs::write(&policy, policy_json.to_string()).unwrap();
+    pull["body"] = Value::Null;
+    std::fs::write(&file, pull.to_string()).unwrap();
     let task = dispatched(args, dir.path(), &POLICY);
     assert!(task.status.success(), "{task:?}");
     let prompt = String::from_utf8(task.stdout).unwrap();
@@ -526,7 +584,7 @@ fn an_opted_in_draft_review_binds_its_result_to_the_policy_snapshot() {
         )
         .unwrap();
         let task = dispatched(args, dir.path(), &POLICY);
-        let checked = verdict(Some(&file), &[OPT_IN]);
+        let checked = verdict(Some(&file), &[OPT_IN, ("REAL_REVIEWS", "true")]);
         assert_eq!(task.status.success(), accepted, "{task:?}");
         assert_eq!(checked.status.success(), accepted, "{checked:?}");
         if accepted {
@@ -752,6 +810,60 @@ fn check_gets_one_verdict_word_or_a_refusal_report_and_the_folded_output() {
         serde_json::from_slice::<Value>(&std::fs::read(&report).unwrap()).unwrap(),
         json!({"ok": false, "errors": ["Review must return exactly one comment or noop"]})
     );
+}
+
+#[test]
+fn verdict_budgets_for_the_configured_footer_after_folding_findings() {
+    let dir = tempfile::tempdir().unwrap();
+    let collected = dir.path().join("agent_output.json");
+    let policy = dir.path().join("policy.json");
+    let report = dir.path().join("report.json");
+    std::fs::write(
+        &policy,
+        json!({
+            "repo": "example/repo", "clone_url": "https://github.com/example/repo",
+            "base": "main", "kind": "analysis", "max_outputs": 2, "max_patch_bytes": 1024,
+            "safe_outputs": {"add_comment": {"max": 1}}, "native_handlers": ["add_comment"],
+            "provenance_footer": format!("> 🦀 {}", "{run_url} ".repeat(42).trim_end()),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let verdict = |pairs, finding: Option<String>| {
+        let body = format!("VERDICT: CHANGES\n{}", "🦀".repeat(pairs));
+        let mut items = vec![json!({"type": "add_comment", "body": body})];
+        if let Some(finding) = finding {
+            items.push(json!({"type": "create_pull_request_review_comment", "path": "a.rs", "line": 3, "body": finding}));
+        }
+        std::fs::write(&collected, json!({"items": items}).to_string()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_agentic-job"))
+            .args(["review", "verdict", "--target", "147", "--policy"])
+            .arg(&policy)
+            .arg("--collected")
+            .arg(&collected)
+            .arg("--report")
+            .arg(&report)
+            .output()
+            .unwrap()
+    };
+    let finding = "é".repeat(3000);
+    for got in [
+        verdict(26_500, None),
+        verdict(25_500, Some(finding.clone())),
+    ] {
+        assert!(got.status.success(), "{got:?}");
+        assert_eq!(got.stdout, b"CHANGES\n");
+    }
+    let refused = verdict(26_500, Some(finding));
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        std::fs::read_to_string(&report)
+            .unwrap()
+            .contains("inline comments together")
+    );
+    let refused = verdict(1, Some("https://github.com/example/repo\n".repeat(7)));
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(std::fs::read_to_string(&report).unwrap().contains("E008"));
 }
 
 /// Check's review validator and the exact projection apply runs must keep a

@@ -3542,6 +3542,8 @@ mod tests {
                 run_summary: None,
                 stage: Some(checked.clone()),
                 stopped,
+                review_verdict_checked: false,
+                draft: Default::default(),
             })
             .unwrap();
             let mut files: Vec<_> = std::fs::read_dir(&checked)
@@ -4437,12 +4439,13 @@ mod tests {
             let collected_path = home.path("collected.json");
             std::fs::write(&collected_path, serde_json::to_vec(&collected).unwrap()).unwrap();
             let check = || {
-                check::check_run_outputs_with_public(
+                check::check_session_outputs_with_public(
                     &home.path("safe-outputs"),
                     &collected_path,
                     &policy,
                     RUN_ID,
                     &crate::run::public_addresses::PublicAddresses::default(),
+                    false,
                 )
                 .unwrap()
             };
