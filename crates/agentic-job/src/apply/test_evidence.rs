@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::check::test_evidence::Info;
 use crate::exit::Exit;
 use crate::files;
-use crate::policy::{COMMIT_RE, CREATE_PULL_REQUEST};
+use crate::policy::{COMMIT_RE, CREATE_PULL_REQUEST, Load, Policy};
 
 /// As the other readers of check's report and the checked outputs.
 const MAX_JSON_BYTES: u64 = 4 << 20;
@@ -44,6 +44,9 @@ pub struct Args {
     /// This run's page, whose checked upload holds the evidence
     #[arg(long)]
     pub run_url: String,
+    /// Trusted compiled policy for native PR routing.
+    #[arg(long)]
+    pub policy: Option<PathBuf>,
 }
 
 fn read(path: &std::path::Path) -> Result<Value> {
@@ -105,6 +108,10 @@ pub fn run(args: &Args) -> Result<Exit> {
         return Ok(Exit::Success);
     };
     let mut output = read(&args.file)?;
+    let policy = args.policy.as_deref().map(Policy::load).transpose()?;
+    let native = policy
+        .as_ref()
+        .is_some_and(|p| p.native_handlers.iter().any(|t| t == CREATE_PULL_REQUEST));
     let items = output["items"]
         .as_array_mut()
         .context("outputs have no items array")?;
@@ -126,8 +133,9 @@ pub fn run(args: &Args) -> Result<Exit> {
             item["body"].is_null() || item["body"].is_string(),
             "pull request body is not text"
         );
-        let body = item["body"].as_str().unwrap_or_default();
-        item["body"] = format!("{body}\n\n{paragraph}").into();
+        let field = if native { "publish_suffix" } else { "body" };
+        let body = item[field].as_str().unwrap_or_default();
+        item[field] = format!("{body}\n\n{paragraph}").into();
         drafts += 1;
     }
     ensure!(
@@ -280,6 +288,7 @@ mod tests {
                 file: dir.path().join("agent_output.json"),
                 tree: (*tree).to_owned(),
                 run_url: (*run_url).to_owned(),
+                policy: None,
             };
             std::fs::write(&args.report, report.to_string()).unwrap();
             std::fs::write(&args.file, outputs.to_string()).unwrap();

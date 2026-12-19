@@ -197,9 +197,35 @@ route every type that carries a body through `native_handlers`; an
 `create_check_run` is refused. The footer must be at most 500 characters,
 without control characters other than newlines, a line starting with `/` or
 apply's applied marker. Two bounds files naming different footers are refused.
-Keep it short: check's size reserve is sized for gh-aw's line, and a draft
-classifier review whose 8,192 bytes cannot hold the expanded footer fails at
-submission.
+
+### Fitting native GitHub bodies
+
+To use native publication for comments, for example, set `native_handlers`
+at the top level of the caller's bounds, before any table headers, and enable
+the corresponding output:
+
+```toml
+native_handlers = ["add_comment"]
+
+[github.outputs]
+add_comment = { max = 1 }
+```
+
+For local `agentic-job publish`, pass the compiled `--policy` and a
+`--handlers` JSON file containing the matching handler configuration (for an
+issue comment, `{"add_comment":{"max":1,"target-repo":"owner/repo","target":"7"}}`
+targets issue 7 in `owner/repo`).
+Use a loopback test forge rather than a real publication token when testing.
+
+The native `publish` command fits comment, issue, pull request and inline
+review-comment bodies around the text it adds. A fitting body is
+not shortened. On overflow, the publisher cuts at a line boundary and points
+to the full text in the run artifact. The caller's generated issue link stays;
+references in the agent's body beyond the cut are not copied. If the rendered
+closing comment would exceed GitHub's limit, the publisher skips it. An issue
+stays open without its reason, but a pull request can still close. Hand-back
+keeps its existing length reserve for pinned gh-aw comments and its link
+reserve: fitting is about body length, not link counts.
 
 ### Caller-bound publisher roles
 

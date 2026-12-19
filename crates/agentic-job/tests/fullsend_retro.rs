@@ -35,10 +35,6 @@ const ITEM: &str = "7";
 const FULLSEND_LIMIT: usize = 65_000;
 const FULLSEND_SUFFIX: &str = "\n\n...(truncated)";
 
-/// gh-aw's handler limits, which `handback check` holds a session's
-/// requests to and `publish` holds every request to.
-const HANDLER_LIMITS: &str = include_str!("../../safe-outputs/src/check/handler-limits.json");
-
 /// The bounds the pilot's caller keeps: one repository, one comment or noop.
 const BOUNDS: &str = "hosts = ['github.com']\nrepos = ['example-org/example']\n\
     bases = ['main']\nmax_outputs = 1\nnative_handlers = ['add_comment']\n\
@@ -48,19 +44,6 @@ fn fixture() -> Value {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/fullsend/retro-agent-result.json");
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-}
-
-/// The UTF-16 units of a comment's body that are left for the export once
-/// apply's marker and footer are added.
-fn comment_budget() -> usize {
-    let limits: Value = serde_json::from_str(HANDLER_LIMITS).unwrap();
-    let limit = limits
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|limit| limit["type"] == "add_comment" && limit["measure"] == "length")
-        .unwrap();
-    usize::try_from(limit["max"].as_u64().unwrap() - limit["footer"].as_u64().unwrap()).unwrap()
 }
 
 /// The summary comment post-retro makes of RESULT in `summary_only` mode,
@@ -215,34 +198,34 @@ fn a_retro_summary_becomes_one_comment_on_its_item() {
         ),
         "{rendered}"
     );
-    let body = publish_body(&cut(&rendered, comment_budget())).unwrap();
+    let body = publish_body(&cut(&rendered, FULLSEND_LIMIT)).unwrap();
     assert!(body.starts_with(&format!("{rendered}\n\n")), "{body}");
 }
 
-/// A comment cut at fullsend's limit leaves no room for apply's marker and
-/// footer: check admits it, as it holds only a session's requests to the
-/// handler's limit, and publish refuses it whole. Cut to the handler's
-/// budget instead, it is posted whole, outside the BMP too, where a
-/// `summary` within the schema's limit counts twice the units. Within the
-/// BMP the schema keeps `summary` below either limit, so that case's
-/// summary is deliberately past it.
+/// A comment at fullsend's limit is admitted as written. The native
+/// publisher cuts it if needed to leave the real footer intact.
 #[test]
-fn the_export_cuts_to_the_handlers_budget() {
+fn the_export_can_leave_fitting_the_footer_to_publish() {
     let ascii = "a".repeat(FULLSEND_LIMIT + 1);
     let wide = "😀".repeat(32_768);
-    let budget = comment_budget();
     for summary in [&ascii, &wide] {
         let mut result = fixture();
         result["summary"] = json!(summary);
         let rendered = render(&result);
-        let at_budget = cut(&rendered, budget);
+        let at_budget = cut(&rendered, FULLSEND_LIMIT);
         assert!(at_budget.ends_with(FULLSEND_SUFFIX));
         // A surrogate pair is never split, so a cut may stop a unit short.
         let units = at_budget.encode_utf16().count();
-        assert!((budget - 1..=budget).contains(&units), "{units}");
+        assert!(
+            (FULLSEND_LIMIT - 1..=FULLSEND_LIMIT).contains(&units),
+            "{units}"
+        );
         let body = publish_body(&at_budget).unwrap();
-        assert!(body.starts_with(&format!("{at_budget}\n\n")), "{body:.200}");
+        assert!(body.encode_utf16().count() <= 65_536);
+        assert!(
+            body.contains("truncated; full text in the run artifact"),
+            "{body:.200}"
+        );
+        assert!(body.contains("<!-- gh-aw-execution:"));
     }
-    let refused = publish_body(&cut(&ascii, FULLSEND_LIMIT)).unwrap_err();
-    assert!(refused.contains("E006: Comment body exceeds"), "{refused}");
 }

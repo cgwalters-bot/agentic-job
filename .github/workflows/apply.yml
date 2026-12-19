@@ -677,6 +677,22 @@ jobs:
         run: |
           jq '.items |= map(select(.type == "add_labels"))' "$GH_AW_TMP/agent_output.json" > "$RUNNER_TEMP/review-labels.json"
           mv "$RUNNER_TEMP/review-labels.json" "$GH_AW_TMP/agent_output.json"
+      # A request must not be able to impersonate publisher-owned text.
+      - name: Start with no publisher notes
+        if: ${{ fromJSON(inputs.policy).apply-staged != 'true' }}
+        env:
+          REVIEW_HEAD: ${{ github.event_name == 'workflow_run' && fromJSON(inputs.policy).review == 'true' && fromJSON(inputs.policy).review-head || '' }}
+        run: |
+          jq --arg head "$REVIEW_HEAD" --slurpfile policy "$GH_AW_TMP/policy.json" '
+            del(.items[].publish_prefix, .items[].publish_suffix) |
+            if $head != "" and (($policy[0].native_handlers // []) | index("add_comment")) != null then
+              ("\n\nReviewed SHA: " + $head) as $suffix |
+              (.items[] | select(.type == "add_comment")) |=
+              if (.body | endswith($suffix)) then
+                .body |= rtrimstr($suffix) | .publish_suffix = $suffix
+              else error("folded review comment does not name the reviewed head") end
+            else . end' "$GH_AW_TMP/agent_output.json" > "$RUNNER_TEMP/notes.json"
+          mv "$RUNNER_TEMP/notes.json" "$GH_AW_TMP/agent_output.json"
       # The first line of what a partial run opens or posts says so too,
       # in this file's words, chosen by the exit state. A partial run with
       # neither a pull request, an issue nor a comment would leave nothing
@@ -693,7 +709,10 @@ jobs:
           jq -e 'any(.items[]; .type == "create_pull_request" or .type == "add_comment" or .type == "create_issue" or .type == "close_issue")' "$GH_AW_TMP/agent_output.json" > /dev/null ||
             { echo "::error::the run was stopped at $STOPPED and handed back nothing that could say so"; exit 1; }
           jq --arg note "**Partial work.** The run was stopped at $STOPPED before the task was done; this is what it handed back." \
-            '(.items[] | select(.type == "create_pull_request" or .type == "add_comment" or .type == "create_issue" or .type == "close_issue") | .body) |= "\($note)\n\n\(.)"' \
+            --slurpfile policy "$GH_AW_TMP/policy.json" '
+            (.items[] | select(.type == "create_pull_request" or .type == "add_comment" or .type == "create_issue" or .type == "close_issue")) |=
+            (if (.type as $type | ($policy[0].native_handlers // []) | index($type)) != null
+              then .publish_prefix = "\($note)\n\n" else .body |= "\($note)\n\n\(.)" end)' \
             "$GH_AW_TMP/agent_output.json" > "$RUNNER_TEMP/marked.json"
           mv "$RUNNER_TEMP/marked.json" "$GH_AW_TMP/agent_output.json"
       # A pull request says which issue the caller made the run for, in
@@ -717,7 +736,8 @@ jobs:
           fi
           chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
           "$RUNNER_TEMP/apply-binary/agentic-job" link-issue --file "$GH_AW_TMP/agent_output.json" \
-            --item-repo "$ITEM_REPO" --output-repo "${STACK_REPO:-$OUTPUT_REPO}" --issue "$ISSUE"
+            --item-repo "$ITEM_REPO" --output-repo "${STACK_REPO:-$OUTPUT_REPO}" --issue "$ISSUE" \
+            --policy "$GH_AW_TMP/policy.json"
       # Test evidence check accepted describes tests of the tree it names:
       # the trial above made the checked patch's, and any other stops the
       # job before anything is published. The pull request then counts each
@@ -731,7 +751,7 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
           "$RUNNER_TEMP/apply-binary/agentic-job" test-evidence --report "$REPORT" --file "$GH_AW_TMP/agent_output.json" \
-            --tree "$TREE" --run-url "$RUN_URL"
+            --tree "$TREE" --run-url "$RUN_URL" --policy "$GH_AW_TMP/policy.json"
       # A re-run of this job applies check's accepted outputs again, and
       # gh-aw's handlers would post each comment, issue and pull request
       # again. Each is named by this run, its place and its digest, the

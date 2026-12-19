@@ -82,6 +82,71 @@ fn ambient_git_overrides_cannot_mutate_the_checkout_or_add_trailers() {
     assert!(!repo.join(".git/rebase-apply").exists());
 }
 
+#[test]
+fn default_github_comments_keep_the_handback_reserves() {
+    use agentic_job::handback::{RUN_FILE, run_file};
+    use agentic_job::run::clone::Checkout;
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("repo");
+    let out = home.path().join("out");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::create_dir(&out).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.org"]);
+    git(&repo, &["commit", "--allow-empty", "-qm", "Base"]);
+    let policy = serde_json::from_value(json!({
+        "repo": "example-org/example", "clone_url": "https://github.com/example-org/example",
+        "base": "main", "kind": "analysis", "max_outputs": 1,
+        "safe_outputs": {"add_comment": {"max": 1}}
+    }))
+    .unwrap();
+    let checkout = Checkout {
+        dir: repo.clone(),
+        base_commit: git(&repo, &["rev-parse", "HEAD"]).trim().to_owned(),
+        secondary: None,
+    };
+    let path = home.path().join(RUN_FILE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        run_file(&policy, &checkout, "1", &Default::default()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(out.join("outcome.json"), r#"{"summary":"Checked."}"#).unwrap();
+
+    let links = |n| {
+        (0..n)
+            .map(|i| format!("https://github.com/example-org/example/issues/{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for (body, error) in [
+        ("x".repeat(65_536 - 1842), None),
+        ("x".repeat(65_536 - 1842 + 1), Some("E006")),
+        (links(46), None),
+        (links(47), Some("E008")),
+    ] {
+        let item = json!({"type": "add_comment", "item_number": 7, "body": body});
+        std::fs::write(out.join("safe-outputs.jsonl"), format!("{item}\n")).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_agentic-job"))
+            .current_dir(&repo)
+            .env("HOME", home.path())
+            .args(["handback", "check"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(i32::from(error.is_some())),
+            "{result:?}"
+        );
+        if let Some(error) = error {
+            assert!(String::from_utf8(result.stdout).unwrap().contains(error));
+        }
+    }
+}
+
 /// A review's verdict comment with a field the check job's `review
 /// verdict` refuses fails `handback check`, which names the field and not
 /// its value, and its guide lists only the fields the verdict may have.

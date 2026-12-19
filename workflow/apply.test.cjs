@@ -135,7 +135,8 @@ async function applyImplement(body, { issue = dispatchedInput('issue', '64'), ex
   try {
     mkdirSync(join(root, 'apply-binary'));
     copyFileSync(join(__dirname, '../target/debug/agentic-job'), join(root, 'apply-binary/agentic-job'));
-    writeFileSync(join(root, 'config.json'), JSON.stringify({ create_pull_request: { max: 1, ready_when_complete: true } }));
+    const policy = command(root, 'bash', [join(__dirname, 'apply-policy-fixture.sh')]);
+    assert.equal(policy.status, 0, policy.stderr);
     writeFileSync(join(root, 'report.json'), JSON.stringify({ ok: true, patch: { file: 'aw-agent-run-7.patch' } }));
     writeFileSync(join(root, 'agent_output.json'), JSON.stringify({ items: [{ ...pull, body }], errors: [] }));
     const contexts = { policy: { issue, 'apply-staged': '', 'proposals-artifact': '', 'external-run-id': '' },
@@ -155,10 +156,9 @@ async function applyImplement(body, { issue = dispatchedInput('issue', '64'), ex
       assert.equal(result.status, 0, `${name}: ${result.stderr}`);
       logs.push(result.stdout);
     }
-    const { items } = JSON.parse(readFileSync(join(root, 'agent_output.json'), 'utf8'));
     assert.ok(runs('Leave out what an earlier attempt applied', contexts));
     assert.ok(runs("Apply the outputs with gh-aw's handlers", contexts));
-    const { kept } = await guard(items);
+    const { kept } = await guard(JSON.parse(readFileSync(join(root, 'agent_output.json'), 'utf8')).items);
     assert.equal(kept.length, 1);
     return { sent: sent(kept[0].body), logs: logs.join('') };
   } finally {

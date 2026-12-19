@@ -4,11 +4,9 @@
 //! `handback check` holds the requests to them in the session, with the
 //! handler's own error.
 //!
-//! The limits, their errors and what is added to a comment before the
-//! handler checks it again (gh-aw's footer, and apply.yml's marker and a
-//! partial run's note, at their longest) are `handler-limits.json`, which
-//! `safe-outputs/validation.mjs` reads out of the handlers' code at the
-//! pinned commit and apply.yml, and CI regenerates to compare. What it
+//! The limits, their errors and the reserve for apply's text and gh-aw's
+//! footer are `handler-limits.json`, which `safe-outputs/validation.mjs`
+//! derives from the pinned handlers' code and apply.yml. What it
 //! does not copy is how each is counted, [`Measure`]; the generator fails
 //! when the code that counts changes. A request is measured as written,
 //! before gh-aw's sanitizer, which keeps https links
@@ -44,8 +42,7 @@ struct Limit {
     field: String,
     measure: Measure,
     max: usize,
-    /// What apply and gh-aw's footer add to the measure before the handler
-    /// checks the limit a second time.
+    /// What apply and gh-aw's footer add before the second check.
     footer: usize,
     /// The handler's error, with `{max}` and `{got}` for the limit and the
     /// count.
@@ -89,30 +86,25 @@ impl Measure {
 }
 
 /// The errors gh-aw's handler would refuse REQUEST with at apply, in its
-/// words: as written, or else with what apply and its footer add, which is
-/// said. A field of
+/// words, including the footer reserve. A field of
 /// another shape is the collector's to refuse.
 pub fn refusals(request: &Map<String, Value>) -> Vec<String> {
-    refusals_with_extra_length(request, 0)
+    refusals_for_route(request, false)
 }
 
-/// Like [`refusals`], with an additional native-only suffix in UTF-16 units.
-pub(super) fn refusals_with_extra_length(
-    request: &Map<String, Value>,
-    extra: usize,
-) -> Vec<String> {
+/// Native publication fits body length, but does not fit link counts.
+pub fn refusals_for_route(request: &Map<String, Value>, fits_body: bool) -> Vec<String> {
     let output = request.get("type").and_then(Value::as_str);
     LIMITS
         .iter()
         .filter(|limit| Some(limit.output.as_str()) == output)
         .filter_map(|limit| {
             let written = limit.measure.of(request.get(&limit.field)?)?;
-            let footer = limit.footer
-                + if matches!(limit.measure, Measure::Length) {
-                    extra
-                } else {
-                    0
-                };
+            let footer = if fits_body && matches!(limit.measure, Measure::Length) {
+                0
+            } else {
+                limit.footer
+            };
             let error = |got: usize| {
                 limit
                     .message
@@ -172,9 +164,8 @@ mod tests {
 
     #[test]
     fn each_limit_is_held_at_its_boundary() {
-        let long = "é".repeat(65536 - 1842);
+        let long = "é".repeat(65_536 - 1842);
         let cases: &[(Value, &[&str])] = &[
-            // With the footer's 4 links.
             (json!({"type": "add_comment", "body": links(46)}), &[]),
             (json!({"type": "add_comment", "body": links(47)}), &["E008"]),
             (json!({"type": "add_comment", "body": links(51)}), &["E008"]),

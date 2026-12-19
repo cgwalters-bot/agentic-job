@@ -936,15 +936,14 @@ fn own_author_comments_only_on_its_pull_request() {
             Some(want) => assert!(errors.iter().any(|e| e == want), "{name}: {errors:?}"),
         }
     }
-    // Reserve the native publisher's SHA note in addition to the generated footer budget.
-    let budget = 65_536 - 1842 - verified_push_note(&"a".repeat(40)).len();
-    for extra in [0, 1] {
+    // Native length fitting does not relax the link budget before a push.
+    for links in [46, 47] {
         let mut comment = item.clone();
-        comment["body"] = json!("é".repeat(budget + extra));
+        comment["body"] = json!("https://example.org/ \n".repeat(links));
         let report = with(vec![push(), comment]).check(&to_seven);
-        assert_eq!(report.errors.is_empty(), extra == 0, "{:?}", report.errors);
-        if extra != 0 {
-            assert!(report.errors.iter().any(|error| error.starts_with("E006:")));
+        assert_eq!(report.errors.is_empty(), links == 46, "{:?}", report.errors);
+        if links == 47 {
+            assert!(report.errors.iter().any(|error| error.starts_with("E008:")));
         }
     }
 }

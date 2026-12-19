@@ -1291,6 +1291,7 @@ fn native_policy(case: &Value) -> Value {
         "safe_outputs": case["config"],
         "contract": agentic_job::policy::CONTRACT,
         "native_handlers": routed,
+        "provenance_footer": case["provenance_footer"],
     })
 }
 
@@ -1304,6 +1305,17 @@ fn fresh_tmp(scratch: &Scratch, case: &Value, tmp: &Path, native: bool) {
     std::fs::create_dir_all(tmp).unwrap();
     if native {
         std::fs::write(tmp.join("policy.json"), native_policy(case).to_string()).unwrap();
+    } else {
+        std::fs::write(
+            tmp.join("policy.json"),
+            json!({
+                "repo": REPO, "clone_url": format!("{SERVER}/{REPO}"),
+                "base": "main", "kind": "branch", "max_outputs": 5,
+                "safe_outputs": {},
+            })
+            .to_string(),
+        )
+        .unwrap();
     }
     std::fs::write(tmp.join("config.json"), case["config"].to_string()).unwrap();
     std::fs::write(
@@ -1319,6 +1331,75 @@ fn fresh_tmp(scratch: &Scratch, case: &Value, tmp: &Path, native: bool) {
         let entry = entry.unwrap();
         std::fs::copy(entry.path(), tmp.join(entry.file_name())).unwrap();
     }
+    if case["check_handback"] == true {
+        check_handback(case, tmp);
+    }
+}
+
+/// Use check's actual upload, not the recorded/injected items used for parity.
+fn check_handback(case: &Value, tmp: &Path) {
+    let out = tmp.join("handback");
+    std::fs::create_dir(&out).unwrap();
+    let seed_report = read_json(&tmp.join("report.json"));
+    let patch = &seed_report["patch"];
+    if let Some(file) = patch["file"].as_str() {
+        std::fs::copy(tmp.join(file), out.join(file)).unwrap();
+        let base = json!({"repo": REPO, "ref": "main", "commit": patch["base_commit"]});
+        std::fs::write(out.join("base.json"), base.to_string()).unwrap();
+    }
+    let requests: String = case["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| format!("{item}\n"))
+        .collect();
+    std::fs::write(out.join("outputs.jsonl"), requests).unwrap();
+    let run = |subcommand: &str, extra: &[&str]| {
+        let got = Command::new(env!("CARGO_BIN_EXE_agentic-job"))
+            .arg(subcommand)
+            .arg("--policy")
+            .arg(tmp.join("policy.json"))
+            .arg("--outputs")
+            .arg(&out)
+            .arg("--collected")
+            .arg(tmp.join("collected.json"))
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            got.status.success(),
+            "{} {subcommand}: {} {}",
+            case["name"],
+            String::from_utf8_lossy(&got.stdout),
+            String::from_utf8_lossy(&got.stderr)
+        );
+    };
+    run("collect", &[]);
+    let report = tmp.join("report.json");
+    run(
+        "check",
+        &[
+            "--report",
+            report.to_str().unwrap(),
+            "--comment-repo",
+            REPO,
+            "--comment-target",
+            "7",
+            "--run-id",
+            RUN_ID,
+        ],
+    );
+    let report = read_json(&report);
+    assert!(
+        report["items"][0]["body"] == case["items"][0]["body"],
+        "{}: collect changed body",
+        case["name"]
+    );
+    std::fs::write(
+        tmp.join("agent_output.json"),
+        json!({"items": report["items"], "errors": []}).to_string(),
+    )
+    .unwrap();
 }
 
 /// The forge's starting state: the repositories, then the case's
@@ -1610,6 +1691,7 @@ fn own_author_replacement_and_dispute_have_one_publication_result() {
 /// repositories, as for gh-aw's handlers.
 fn run_case(paths: Option<&Paths>, case: &Value, native: bool) -> Value {
     let name = case["name"].as_str().unwrap();
+    let live_guard = paths.is_some() || case["live_guard"] == true;
     let text = apply_text();
     let doc = &YamlLoader::load_from_str(&text).unwrap()[0];
     let scratch = Scratch {
@@ -1652,7 +1734,7 @@ fn run_case(paths: Option<&Paths>, case: &Value, native: bool) -> Value {
         Some(_) => PathBuf::from(GH_AW_TMP),
         None => scratch.path("gh-aw"),
     };
-    let recorded_guard = if paths.is_none() {
+    let recorded_guard = if !live_guard {
         read_json(&golden(name))
     } else {
         Value::Null
@@ -1722,6 +1804,7 @@ fn run_case(paths: Option<&Paths>, case: &Value, native: bool) -> Value {
         ("PARTIAL", ""),
         ("TITLE_PREFIX", ""),
         ("COMMENT_TARGET", "7"),
+        ("REVIEW_HEAD", ""),
         ("ARTIFACT_PREFIX", ""),
         ("TOKEN_IS_PAT", "true"),
         ("TREE", ""),
@@ -1821,6 +1904,16 @@ fn run_case(paths: Option<&Paths>, case: &Value, native: bool) -> Value {
         fresh_tmp(&scratch, case, &tmp, native);
         let mut env = base.clone();
         env.push(("GITHUB_RUN_ATTEMPT".into(), attempt.to_string()));
+        if let Some(evidence) = case.get("test_evidence") {
+            let path = tmp.join("report.json");
+            let mut report = read_json(&path);
+            report["test_evidence"] = evidence.clone();
+            std::fs::write(path, report.to_string()).unwrap();
+            env.push((
+                "RUN_URL".into(),
+                format!("{SERVER}/{REPO}/actions/runs/{RUN_ID}"),
+            ));
+        }
 
         let config = step(doc, CONFIG_STEP);
         let github_env = scratch.path("github-env");
@@ -1842,13 +1935,19 @@ fn run_case(paths: Option<&Paths>, case: &Value, native: bool) -> Value {
 
         let mut steps = Map::new();
         let mut edits = vec![];
-        if paths.is_some() {
+        if live_guard {
             if case["review"] == true {
                 // check.yml produces this upload with policy's binary;
                 // apply.yml moves it into place, rather than folding twice.
                 let folded = Command::new(env!("CARGO_BIN_EXE_agentic-job"))
                     .args(["review", "fold"])
                     .arg(tmp.join("agent_output.json"))
+                    .args(
+                        (!vars["REVIEW_HEAD"].is_empty())
+                            .then_some(["--head", &vars["REVIEW_HEAD"]])
+                            .into_iter()
+                            .flatten(),
+                    )
                     .output()
                     .unwrap();
                 assert!(folded.status.success(), "{name}: review fold");
@@ -1856,19 +1955,26 @@ fn run_case(paths: Option<&Paths>, case: &Value, native: bool) -> Value {
             }
             for (enabled, name) in [
                 (case["review"] == true, FOLD_STEP),
+                (native, "Start with no publisher notes"),
                 (!vars["PARTIAL"].is_empty(), PARTIAL_STEP),
                 (has_patch, ISSUE_STEP),
+                (
+                    case.get("test_evidence").is_some(),
+                    "Hold test evidence to the patch's tree",
+                ),
             ] {
                 if !enabled {
                     continue;
                 }
                 let (exit, outputs, annotations, summary) =
                     bash_step(doc, &scratch, name, &env, str::to_owned);
-                edits.push(json!({
-                    "step": name, "exit": exit, "outputs": outputs,
-                    "annotations": annotations, "summary": summary,
-                    "items": read_json(&tmp.join("agent_output.json"))["items"],
-                }));
+                if name != "Start with no publisher notes" {
+                    edits.push(json!({
+                        "step": name, "exit": exit, "outputs": outputs,
+                        "annotations": annotations, "summary": summary,
+                        "items": read_json(&tmp.join("agent_output.json"))["items"],
+                    }));
+                }
                 assert_eq!(exit, 0, "{name}: request edit failed");
             }
         }
@@ -1878,7 +1984,7 @@ fn run_case(paths: Option<&Paths>, case: &Value, native: bool) -> Value {
                 steps.insert(label.into(), Value::Null);
                 continue;
             }
-            let Some(paths) = paths else {
+            if !live_guard || (label == "apply" && paths.is_none()) {
                 // The recorded guard's output, without gh-aw's step.
                 if label == "guard" {
                     let guard =
@@ -1888,12 +1994,12 @@ fn run_case(paths: Option<&Paths>, case: &Value, native: bool) -> Value {
                     steps.insert(label.into(), guard.clone());
                 }
                 continue;
-            };
+            }
             if label == "apply" {
                 // Before either publisher; one that fails skips agentic-job's.
                 forge.state().step = "project".into();
                 let script = step(doc, PROJECT_STEP)["with"]["script"].as_str().unwrap();
-                let (exit, ..) = github_script(paths, &scratch, &env, script);
+                let (exit, ..) = github_script(paths.unwrap(), &scratch, &env, script);
                 let checked = if exit == 0 { "success" } else { "failure" };
                 env.push(("PROJECT_CHECKED".into(), checked.into()));
                 if has_project {
@@ -1921,7 +2027,7 @@ fn run_case(paths: Option<&Paths>, case: &Value, native: bool) -> Value {
                 let mut step_env = env.clone();
                 step_env.extend(literal_env(&step["env"]));
                 github_script(
-                    paths,
+                    paths.unwrap(),
                     &scratch,
                     &step_env,
                     step["with"]["script"].as_str().unwrap(),
@@ -2113,6 +2219,205 @@ fn writes(requests: &Value, steps: &[&str]) -> Vec<Value> {
             request
         })
         .collect()
+}
+
+#[test]
+fn native_bodies_fit_at_the_cli_publication_boundary() {
+    const FIRST: &str = "First line remains.";
+    const TRUNCATED: &str = "truncated; full text in the run artifact";
+    let cases = cases();
+    let marker = regex::Regex::new(r"agentic-job-applied: \d+/\d+/[0-9a-f]{16}").unwrap();
+    for (name, extra) in [
+        ("add-comment", "**Partial work.**"),
+        ("create-pull-request", "<!-- gh-aw-workflow-id:"),
+        ("create-issue-sub-issue", "Related to #7"),
+        ("close-issue", "gh-aw-agentic-workflow:"),
+        ("close-pull-request", "gh-aw-agentic-workflow:"),
+        ("review-comment", "> Review context"),
+    ] {
+        let mut case = cases
+            .iter()
+            .find(|case| case["name"] == name)
+            .unwrap()
+            .clone();
+        case["live_guard"] = json!(true);
+        case["check_handback"] = json!(true);
+        if name == "add-comment" {
+            case["env"]["PARTIAL"] = json!("true");
+            case["env"]["STOPPED"] = json!("turn limit");
+        } else if name == "create-pull-request" {
+            case["env"]["ISSUE"] = json!("7");
+            case["env"]["TREE"] = json!("{tree}");
+            case["test_evidence"] = json!({
+                "test": "check", "image": "test-image", "profile": "default",
+                "base": "a".repeat(40), "tree": "{tree}",
+                "planned": 1, "pass": 1, "fail": 0, "skipped": 0, "not_run": 0,
+            });
+        } else {
+            if name.starts_with("close-") {
+                case["items"][0]["repo"] = json!(REPO);
+            }
+            if name.starts_with("close-") || name == "review-comment" {
+                // Make the rendered boundary reachable below collect's 65,000 units.
+                case["provenance_footer"] = json!(format!(
+                    "> Review context: {}",
+                    "{run_url} ".repeat(16).trim_end()
+                ));
+            }
+        }
+        let run = |prose: &str| {
+            let mut case = case.clone();
+            case["items"][0]["body"] = json!(prose);
+            let got = run_case(None, &case, true);
+            let requests = writes(&got["attempts"][0]["requests"], &["publish"]);
+            let body = requests
+                .iter()
+                .find_map(|request| {
+                    let body = &request["body"];
+                    let text = if name == "review-comment" {
+                        &body["comments"][0]["body"]
+                    } else {
+                        &body["body"]
+                    };
+                    text.as_str().filter(|s| s.contains(FIRST))
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name}: no body published: {}",
+                        got["attempts"][0]["publish"]
+                    )
+                });
+            if name != "review-comment" {
+                assert!(marker.is_match(body), "{name}: missing applied marker");
+            }
+            marker
+                .replace_all(body, |m: &regex::Captures<'_>| "_".repeat(m[0].len()))
+                .into_owned()
+        };
+        let tail = if name == "create-pull-request" {
+            "\n\n```text\nCloses #7\n```\n\nRefs #8"
+        } else {
+            "\n\nTail."
+        };
+        let short_prose = format!("{FIRST}\n{tail}");
+        let short = run(&short_prose);
+        assert!(short.contains(extra), "{name}: {short}");
+        assert!(short.contains(&short_prose), "{name}: {short}");
+        let room = 65_536 - short.encode_utf16().count();
+        let padding = format!("{}{}", "😀".repeat(room / 2), "x".repeat(room % 2));
+        let exact_prose = format!("{FIRST}\n{padding}{tail}");
+        let exact = run(&exact_prose);
+        assert_eq!(exact.encode_utf16().count(), 65_536, "{name}");
+        assert!(
+            exact == short.replacen(&short_prose, &exact_prose, 1),
+            "{name}: exact body changed"
+        );
+        if name.starts_with("close-") {
+            case["items"][0]["body"] =
+                json!(format!("---\n\nSuperseded by this change. {padding}{tail}"));
+            let got = run_case(None, &case, true);
+            let attempt = &got["attempts"][0];
+            let publish = &attempt["publish"];
+            assert_eq!(attempt["guard"]["exit"], 0, "{name}: check refused close");
+            let writes = writes(&attempt["requests"], &["publish"]);
+            if name == "close-issue" {
+                assert!(
+                    writes.is_empty(),
+                    "an issue must not close without its reason"
+                );
+                assert_eq!(publish["exit"], 1, "{publish}");
+                assert!(
+                    publish
+                        .to_string()
+                        .contains("Closing comment exceeds GitHub's body limit")
+                );
+            } else {
+                assert_eq!(publish["exit"], 0, "{publish}");
+                assert_eq!(writes.len(), 1, "only the PR close should be written");
+                assert_eq!(writes[0]["method"], "PATCH");
+                assert_eq!(writes[0]["path"], format!("/repos/{REPO}/pulls/7"));
+                assert_eq!(writes[0]["body"], json!({"state": "closed"}));
+            }
+            continue;
+        }
+        let long = run(&format!("{FIRST}\n{padding}x{tail}"));
+        assert!(
+            long == short.replacen(&short_prose, &format!("{FIRST}\n\n{TRUNCATED}"), 1),
+            "{name}: wrong overflow body ({} UTF-16 units)",
+            long.encode_utf16().count()
+        );
+        assert!(long.encode_utf16().count() <= 65_536);
+        if name == "create-pull-request" {
+            assert_eq!(long.matches("\nCloses #7\n").count(), 1);
+            assert!(long.contains("Test evidence: `check`"));
+            assert!(!long.contains("Refs #8"));
+            let references = (10..20)
+                .map(|n| format!("Closes #{n}\n"))
+                .collect::<String>();
+            let capped = run(&format!("{FIRST}\n\n{}", references.trim_end()));
+            assert_eq!(
+                capped
+                    .lines()
+                    .filter(|line| line.starts_with("Closes #"))
+                    .count(),
+                10
+            );
+            assert!(capped.contains("`Closes #7`"));
+        }
+        if name == "add-comment" {
+            for opening in ["<details>", "<details\nopen>"] {
+                let folded = run(&format!(
+                    "{FIRST}\n\n{opening}\n<summary>Details</summary>\n\n{padding}\n\n</details>"
+                ));
+                assert_eq!(
+                    folded, long,
+                    "notices must stay outside a collapsed section"
+                );
+            }
+            let multiline_code = run(&format!(
+                "{FIRST}\n\nAn example: `print one\nprint {padding}x`"
+            ));
+            assert_eq!(
+                multiline_code, long,
+                "the cut must preserve complete code spans"
+            );
+            let literal = run(&format!(
+                "{FIRST}\nUse `<details>` in an example.\n\n{padding}x"
+            ));
+            assert!(literal.contains("Use `<details>` in an example."));
+        }
+    }
+}
+
+#[test]
+fn native_review_fallback_fits_without_losing_the_reviewed_sha() {
+    let mut case = cases()
+        .into_iter()
+        .find(|case| case["name"] == "review-folded-findings-rerun")
+        .unwrap();
+    let head = "a".repeat(40);
+    case["env"]["REVIEW_HEAD"] = json!(head);
+    // The fold has its own 60,000-unit limit. Use a long source repository
+    // name and a footer template that expands enough to cross 65,536.
+    case["env"]["GITHUB_REPOSITORY"] = json!(format!("{}/{}", "a".repeat(39), "b".repeat(100)));
+    case["provenance_footer"] = json!(format!("> {}", "{run_url} ".repeat(40).trim_end()));
+    case["event_name"] = json!("workflow_run");
+    case["live_guard"] = json!(true);
+    case["check_handback"] = json!(true);
+    case["attempts"] = json!(1);
+    case["items"][0]["body"] = json!(format!(
+        "VERDICT: CHANGES\nCheck the arithmetic.\n{}",
+        "x".repeat(59_700)
+    ));
+    let got = run_case(None, &case, true);
+    let attempt = &got["attempts"][0];
+    let requests = writes(&attempt["requests"], &["publish"]);
+    assert_eq!(requests.len(), 1, "{}", attempt["publish"]);
+    let body = requests[0]["body"]["body"].as_str().unwrap();
+    assert!(body.starts_with("VERDICT: CHANGES\nCheck the arithmetic."));
+    assert!(body.contains("truncated; full text in the run artifact"));
+    assert_eq!(body.matches(&format!("Reviewed SHA: {head}")).count(), 1);
+    assert!(body.encode_utf16().count() <= 65_536);
 }
 
 /// GOT, a run of NAME with `agentic-job publish` before gh-aw's handlers,

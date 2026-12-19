@@ -867,8 +867,24 @@ fn neutralize_mentions(s: &str, allowed: &[String], max_allowed: usize) -> Strin
 /// `neutralizeBotTriggers`: past the first ten, each `fixes #1` outside
 /// code wrapped in code, so that it closes nothing.
 fn neutralize_bot_triggers(s: &str) -> String {
-    let span = CodeSpan::for_text(s);
+    neutralize_bot_triggers_after(s, 0)
+}
+
+/// Apply the existing reference limit to a publisher suffix after sanitized prose.
+pub(crate) fn cap_suffix_references(prose: &str, suffix: &str) -> String {
+    if !BOT_TRIGGER_RE.is_match(suffix) {
+        return suffix.to_owned();
+    }
     let mut count = 0;
+    outside_code(prose, &mut |segment, _, _| {
+        count += BOT_TRIGGER_RE.find_iter(segment).count();
+        String::new()
+    });
+    neutralize_bot_triggers_after(suffix, count)
+}
+
+fn neutralize_bot_triggers_after(s: &str, mut count: usize) -> String {
+    let span = CodeSpan::for_text(s);
     outside_code(s, &mut |segment, region_before, region_after| {
         BOT_TRIGGER_RE
             .replace_all(segment, |caps: &Captures<'_>| {

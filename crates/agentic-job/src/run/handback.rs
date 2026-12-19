@@ -5947,6 +5947,7 @@ mod tests {
                 file: home.path("agent_output.json"),
                 tree: applied.trim().to_owned(),
                 run_url: "https://github.com/o/r/actions/runs/7".into(),
+                policy: None,
             };
             std::fs::write(&args.report, serde_json::to_vec(&verdict).unwrap()).unwrap();
             let items: Vec<_> = verdict.items.iter().map(|item| json!(item)).collect();

@@ -1458,6 +1458,7 @@ mod tests {
                 file: dir.path().join("agent_output.json"),
                 tree: String::new(),
                 run_url: String::new(),
+                policy: None,
             };
             std::fs::write(&args.report, serde_json::to_vec(&verdict).unwrap()).unwrap();
             let output = json!({"items": verdict.items});

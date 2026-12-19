@@ -895,6 +895,11 @@ fn issue_reference_shell_preserves_bodies_and_links_the_callers_issue() {
     let root = dir.path();
     fs::create_dir(root.join("apply-binary")).unwrap();
     fs::copy(BIN, root.join("apply-binary/agentic-job")).unwrap();
+    json_file(
+        root,
+        "policy.json",
+        &json!({"repo":"owner/repo", "clone_url":"https://github.com/owner/repo", "base":"main", "kind":"branch", "max_outputs":1, "safe_outputs":{}}),
+    );
     let refs = |items: Value, item_repo: &str| {
         json_file(
             root,
@@ -1952,6 +1957,7 @@ fn partial_push_is_not_applied_whatever_else_it_posts() {
             .map(|kind| json!({"type":kind,"body":"b"}))
             .collect();
         json_file(dir.path(), "agent_output.json", &json!({"items":items}));
+        json_file(dir.path(), "policy.json", &json!({}));
         let out = run_step(
             dir.path(),
             "Mark what a partial run opens or posts",

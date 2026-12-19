@@ -73,9 +73,9 @@ copy of fullsend's, not fullsend's own code.
 The export cuts the body to GitHub's 65536 UTF-16 units less what apply's
 marker and footer may add (`add_comment`'s `max` less its `footer` in
 [handler-limits.json](../crates/safe-outputs/src/check/handler-limits.json)),
-not to fullsend's 65000 characters. A session's `handback check` holds
-requests to that budget, but the check job's `agentic-job check` does not, so a
-longer body passes check and `publish` refuses it.
+not to fullsend's 65000 characters. That reserve still applies to the pinned
+gh-aw comment route. With native publication, `publish` instead fits the body
+to GitHub's limit after adding the actual publisher text.
 
 ## agentic-ci
 

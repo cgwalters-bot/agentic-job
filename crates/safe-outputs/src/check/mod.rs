@@ -824,13 +824,6 @@ pub fn own_author_run(policy: &Policy) -> bool {
         .is_some_and(|push| push.author.is_some())
 }
 
-/// Native publisher's plain SHA note, the comment's first line so the
-/// agent's text cannot start it as a command; it adds length but no links
-/// or mentions.
-pub(crate) fn verified_push_note(commit: &str) -> String {
-    format!("Fix run reply after its verified pushed commit `{commit}`.\n\n")
-}
-
 /// Why POLICY's run, admitted only for a push to its `own_author`'s pull
 /// request, may not comment there: agentic-job publish posts the comment
 /// only once it has made the checked push, or the applied guard found it
@@ -867,15 +860,12 @@ fn unpushed_own_comment(policy: &Policy, items: &[Map<String, Value>]) -> Vec<St
         ));
     }
     problems.extend(own_comment_routing(policy));
-    if let Some(push) = &policy.safe_outputs.push_to_pull_request_branch {
-        let extra = verified_push_note(&push.head).len();
-        problems.extend(
-            items
-                .iter()
-                .filter(|item| item_type(item) == ADD_COMMENT)
-                .flat_map(|item| handler_limits::refusals_with_extra_length(item, extra)),
-        );
-    }
+    problems.extend(
+        items
+            .iter()
+            .filter(|item| item_type(item) == ADD_COMMENT)
+            .flat_map(|item| handler_limits::refusals_for_route(item, true)),
+    );
     problems
 }
 

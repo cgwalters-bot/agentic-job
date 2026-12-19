@@ -52,6 +52,7 @@ use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use super::body::{MAX_BODY_UNITS, fit};
 use super::git::{Moved, Push, TooLarge};
 use super::github::{ACTIONS_COMMITTER, Github, GithubPublisher, Refused};
 use super::{
@@ -61,7 +62,8 @@ use super::{
 use crate::check::{self, handler_limits::LINK_RE};
 use crate::collect::markdown::outside_code;
 use crate::collect::sanitize::{
-    JS_SPACE, Mentions, is_js_space, js_trim, sanitize_with, utf16_len, utf16_prefix,
+    JS_SPACE, Mentions, cap_suffix_references, is_js_space, js_trim, sanitize_with, utf16_len,
+    utf16_prefix,
 };
 use crate::contract::{Policy, handler_patch_size_kib};
 use crate::{CREATE_PULL_REQUEST, CREATE_REVIEW_COMMENT, PUSH_TO_PULL_REQUEST_BRANCH};
@@ -320,7 +322,6 @@ const FOOTER_INPUTS: &[&str] = &[
 const MAX_SANITIZED: usize = 524_288;
 
 /// `MAX_GITHUB_BODY_LENGTH` and comment_limit_helpers.cjs's limits.
-const MAX_BODY_UNITS: usize = 65_536;
 const MAX_MENTIONS: usize = 10;
 const MAX_LINKS: usize = 50;
 
@@ -545,15 +546,6 @@ impl Run {
     fn visible_footer(&self) -> Option<String> {
         let footer = self.provenance_footer.as_ref()?;
         Some(footer.replace("{run_url}", &self.run_url()))
-    }
-
-    /// TEXT followed by [`Self::visible_footer`], or TEXT as it is
-    /// without one.
-    fn with_visible_footer(&self, text: &str) -> String {
-        match self.visible_footer() {
-            Some(footer) => format!("{text}\n\n{footer}"),
-            None => text.to_owned(),
-        }
     }
 
     /// Whether gh-aw's sanitizer keeps a link to HOST.
@@ -891,6 +883,14 @@ struct Split {
 /// Splits ITEMS between this, for the types of ROUTED, and gh-aw's
 /// handlers, or refuses with every reason found.
 fn split(items: &[Value], routed: &[String]) -> Result<Split, Vec<String>> {
+    split_for_publish(items, routed, false)
+}
+
+fn split_for_publish(
+    items: &[Value],
+    routed: &[String],
+    with_notes: bool,
+) -> Result<Split, Vec<String>> {
     let mut errors = Vec::new();
     let (mut ours, mut rest) = (Vec::new(), Vec::new());
     let mut theirs: Option<&str> = None;
@@ -925,6 +925,20 @@ fn split(items: &[Value], routed: &[String]) -> Result<Split, Vec<String>> {
         };
         errors.extend(shape(output, map));
         for (key, value) in map {
+            if with_notes
+                && matches!(key.as_str(), "publish_prefix" | "publish_suffix")
+                && matches!(
+                    output,
+                    ADD_COMMENT
+                        | CREATE_ISSUE
+                        | CREATE_PULL_REQUEST
+                        | CLOSE_ISSUE
+                        | CLOSE_PULL_REQUEST
+                )
+                && value.is_string()
+            {
+                continue;
+            }
             if !handler.fields.contains(&key.as_str()) {
                 errors.push(format!(
                     "a {output} with the field {key:?}, which agentic-job publish does not publish"
@@ -1140,6 +1154,7 @@ enum Op {
         /// Why it fails before anything is pushed, as gh-aw's handler fails it.
         failure: Option<String>,
         pr: Box<PullRequest>,
+        notes: BodyNotes,
         /// Added once it is open, as [`pull_request_labels`] decided them.
         labels: Vec<String>,
     },
@@ -1155,6 +1170,7 @@ enum Op {
         repo: String,
         /// The body as the request has it, empty for none.
         close: Close,
+        notes: BodyNotes,
         /// An issue's, lowercase.
         state_reason: Option<String>,
         /// The `#N` the comment's footer names.
@@ -1204,6 +1220,7 @@ struct IssueRequest {
     title: String,
     /// The request's, without a first heading repeating its title.
     body: String,
+    notes: BodyNotes,
     /// As the request names them, once each.
     labels: Vec<String>,
     /// The event's issue, where the new one is in the run's repository:
@@ -1214,6 +1231,23 @@ struct IssueRequest {
     /// The bounds' `comment_on_duplicate`: an open issue titled exactly
     /// [`Self::title`] gets the body as a comment in place of a new issue.
     comment_on_duplicate: bool,
+}
+
+/// The apply job adds these fields after check. They are not request fields.
+#[derive(Debug, Clone)]
+struct BodyNotes {
+    prefix: String,
+    suffix: String,
+}
+
+impl BodyNotes {
+    fn read(item: &Map<String, Value>) -> Self {
+        let text = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default();
+        Self {
+            prefix: text("publish_prefix").to_owned(),
+            suffix: text("publish_suffix").to_owned(),
+        }
+    }
 }
 
 /// A routed push_to_pull_request_branch, decided.
@@ -1443,6 +1477,7 @@ fn plan(
                     index,
                     max,
                     repo,
+                    notes: BodyNotes::read(&item),
                     close: Close {
                         number: number()?,
                         kind: if issue {
@@ -1535,6 +1570,7 @@ fn plan(
                 max,
                 failure,
                 pr: Box::new(pr),
+                notes: BodyNotes::read(&item),
                 labels,
             })
         });
@@ -2022,6 +2058,7 @@ fn issue_request(
     Ok(IssueRequest {
         title: apply_title_prefix(&title, prefix),
         body,
+        notes: BodyNotes::read(item),
         labels: labels.into_iter().fold(Vec::new(), |mut kept, label| {
             if !kept.contains(&label) {
                 kept.push(label);
@@ -2149,18 +2186,25 @@ fn xml_marker(run: &Run, run_url: &str) -> String {
 /// `[provenance] footer`, that text alone, with the run's link for its
 /// `{run_url}`.
 fn footer(run: &Run, triggering: Option<&str>, history: Option<&str>) -> String {
+    format!(
+        "{}\n\n{}",
+        visible_footer(run, triggering, history),
+        xml_marker(run, &run.run_url())
+    )
+}
+
+fn visible_footer(run: &Run, triggering: Option<&str>, history: Option<&str>) -> String {
     let run_url = run.run_url();
     if let Some(footer) = run.visible_footer() {
-        return format!("{footer}\n\n{}", xml_marker(run, &run_url));
+        return footer;
     }
     let triggering = triggering.map(|n| format!(" for {n}")).unwrap_or_default();
     let history = history
         .map(|history| format!(" · [◷]({history})"))
         .unwrap_or_default();
     format!(
-        "> Generated by [{}]({run_url}){triggering}{history}\n\n{}",
-        run.workflow_name,
-        xml_marker(run, &run_url)
+        "> Generated by [{}]({run_url}){triggering}{history}",
+        run.workflow_name
     )
 }
 
@@ -2218,9 +2262,8 @@ fn strip_provenance(body: &str) -> String {
     result.trim_end_matches(is_js_space).to_owned()
 }
 
-/// `appendExecutionProvenance`: BODY with the marker of the run and job
-/// that published it.
-fn with_provenance(run: &Run, body: &str) -> String {
+/// `appendExecutionProvenance`: the marker of the run and job that published it.
+fn provenance(run: &Run) -> String {
     let run_url = format!(
         "{}/{}/actions/runs/{}",
         run.server, run.repository, run.run_id
@@ -2243,10 +2286,26 @@ fn with_provenance(run: &Run, body: &str) -> String {
         }
     }
     format!(
-        "{}\n\n{}\n<!-- gh-aw-execution: {payload} -->",
-        strip_provenance(body),
+        "\n\n{}\n<!-- gh-aw-execution: {payload} -->",
         xml_marker(run, &run_url)
     )
+}
+
+/// The guard writes its name as the last paragraph before we render any
+/// publisher text. Split it out so a line cut can't discard it.
+fn split_applied(body: &str) -> (&str, String) {
+    if names_applied(body, check::APPLIED_MARKER) {
+        return ("", format!("\n\n{}", hide_applied(body)));
+    }
+    if let Some((prose, name)) = body.rsplit_once('\n')
+        && names_applied(name, check::APPLIED_MARKER)
+    {
+        let (prose, separator) = prose
+            .strip_suffix('\n')
+            .map_or((prose, "\n"), |prose| (prose, "\n\n"));
+        return (prose, format!("{separator}{}", hide_applied(name)));
+    }
+    (body, String::new())
 }
 
 /// BODY as apply.yml's hook sends it: the name the guard put last in it
@@ -2288,13 +2347,6 @@ fn names_applied(line: &str, marker: &str) -> bool {
 
 /// `enforceCommentLimits`: why BODY is no comment gh-aw's handler posts.
 fn comment_limits(body: &str) -> Option<String> {
-    let length = utf16_len(body);
-    if length > MAX_BODY_UNITS {
-        return Some(format!(
-            "E006: Comment body exceeds maximum length of {MAX_BODY_UNITS} characters (got \
-             {length}). Reduce the comment body to {MAX_BODY_UNITS} characters or fewer."
-        ));
-    }
     let mut mentions = 0;
     outside_code(body, &mut |segment, _, _| {
         mentions += MENTION_RE
@@ -2565,7 +2617,14 @@ fn buffer_review_comment(
     );
     // Each comment reads on its own in the diff, apart from the review's
     // body: a policy's footer ends it too.
-    let body = run.with_visible_footer(&body);
+    let suffix = run
+        .visible_footer()
+        .map(|footer| format!("\n\n{footer}"))
+        .unwrap_or_default();
+    let body = match fit("", &body, &suffix) {
+        Ok(body) => body,
+        Err(err) => return Outcome::failed(op, format!("{err:#}")),
+    };
     let mut sent = json!({"path": path, "line": line, "body": body});
     let mut metadata = json!({"path": path, "line": line});
     if let Some(start) = comment.start_line {
@@ -3084,21 +3143,22 @@ fn publish_one(
             failure: Some(failure),
             ..
         } => Outcome::failed(op, failure.clone()),
-        Op::PullRequest { pr, labels, .. } => {
-            pull_request_outcome(op, (pr, labels), defaults, publisher, run, log)
-        }
+        Op::PullRequest {
+            pr, labels, notes, ..
+        } => pull_request_outcome(op, (pr, labels, notes), defaults, publisher, run, log),
         Op::Labels { request, .. } if request.add => add_labels(op, request, &publisher.github),
         Op::Labels { request, .. } => remove_labels(op, request, &publisher.github),
         Op::Close {
             repo,
             close,
+            notes,
             state_reason,
             triggering,
             ..
         } => close_item(
             op,
             repo,
-            close,
+            (close, notes),
             state_reason.as_deref(),
             triggering.as_deref(),
             &publisher.github,
@@ -3135,8 +3195,9 @@ fn issue_outcome(
             ),
         );
     }
+    let (prose, applied) = split_applied(&issue.body);
     let body = sanitize_with(
-        &issue.body,
+        prose,
         MAX_SANITIZED,
         &Mentions::Allowing {
             aliases: defaults,
@@ -3145,28 +3206,22 @@ fn issue_outcome(
         &|host| run.keeps_link(host),
     );
     // `formatIssueBody`: the footer and the workflow's marker after it.
-    let mut lines: Vec<String> = body.split('\n').map(str::to_owned).collect();
-    if let Some(parent) = issue.parent {
-        lines.push(format!("Related to #{parent}"));
-    }
+    let parent = issue
+        .parent
+        .map(|n| format!("\nRelated to #{n}"))
+        .unwrap_or_default();
     let history = history_url(run, repo, "issues", true);
-    lines.extend([
-        String::new(),
-        footer(run, issue.triggering.as_deref(), Some(&history)),
-        String::new(),
-        format!("<!-- gh-aw-workflow-id: {} -->", run.workflow_id),
-        String::new(),
-    ]);
-    let body = with_provenance(run, js_trim(&lines.join("\n")));
-    if utf16_len(&body) > MAX_BODY_UNITS {
-        return Outcome::failed(
-            op,
-            format!(
-                "ERR_VALIDATION: Issue body exceeds GitHub's maximum length of {MAX_BODY_UNITS} \
-                 characters"
-            ),
-        );
-    }
+    let suffix = format!(
+        "{}{applied}{parent}\n\n{}\n\n\n\n<!-- gh-aw-workflow-id: {} -->{}",
+        issue.notes.suffix,
+        visible_footer(run, issue.triggering.as_deref(), Some(&history)),
+        run.workflow_id,
+        provenance(run),
+    );
+    let body = match fit(&issue.notes.prefix, &strip_provenance(&body), &suffix) {
+        Ok(body) => body,
+        Err(err) => return Outcome::failed(op, format!("{err:#}")),
+    };
     if issue.comment_on_duplicate {
         match open_duplicate(github, repo, &issue.title) {
             Ok(Some(number)) => return duplicate_comment(op, github, repo, number, &body),
@@ -3188,7 +3243,7 @@ fn issue_outcome(
         "POST",
         &format!("/repos/{repo}/issues"),
         Some(
-            &json!({"title": issue.title, "body": hide_applied(&body), "labels": labels,
+            &json!({"title": issue.title, "body": body, "labels": labels,
             "assignees": []}),
         ),
         &format!("create_issue in {repo}"),
@@ -3210,7 +3265,7 @@ fn issue_outcome(
     {
         // Best effort, as the handler's: the issue is made.
         let path = format!("/repos/{repo}/issues/{parent}/comments");
-        let note = with_provenance(run, &format!("Created related issue: #{number}"));
+        let note = format!("Created related issue: #{number}{}", provenance(run));
         if let Err(also) = github.request("POST", &path, Some(&json!({"body": note}))) {
             log(&command(
                 "warning",
@@ -3258,7 +3313,7 @@ fn open_duplicate(github: &Github, repo: &str, title: &str) -> Result<Option<u64
 /// of REPO, its duplicate.
 fn duplicate_comment(op: &Op, github: &Github, repo: &str, number: u64, body: &str) -> Outcome {
     let path = format!("/repos/{repo}/issues/{number}/comments");
-    match github.request("POST", &path, Some(&json!({"body": hide_applied(body)}))) {
+    match github.request("POST", &path, Some(&json!({"body": body}))) {
         Ok(made) => Outcome::succeeded(
             op,
             json!({"success": true, "repo": repo, "duplicate_of": number,
@@ -3532,7 +3587,13 @@ fn comment(
     }
     aliases.extend(defaults.iter().cloned());
     let aliases = dedupe(aliases);
-    let body = item.get("body").and_then(Value::as_str).unwrap_or_default();
+    let (body, applied) =
+        split_applied(item.get("body").and_then(Value::as_str).unwrap_or_default());
+    let trailing = if applied.is_empty() {
+        ""
+    } else {
+        &body[body.trim_end_matches(is_js_space).len()..]
+    };
     let body = sanitize_with(
         body,
         MAX_SANITIZED,
@@ -3549,22 +3610,30 @@ fn comment(
         Ok(triggering) => triggering,
         Err(err) => return Outcome::failed(op, format!("{err:#}")),
     };
-    let verified = verified_push
-        .map(check::verified_push_note)
-        .unwrap_or_default();
-    let body = format!(
-        "{verified}{body}\n\n{}",
-        footer(
+    let verified = verified_push.map(verified_push_note).unwrap_or_default();
+    let notes = BodyNotes::read(item);
+    let suffix = format!(
+        "{}{applied}\n\n{}{}",
+        notes.suffix,
+        visible_footer(
             run,
             triggering.as_deref(),
             Some(&history_url(run, repo, "issues", false))
-        )
+        ),
+        provenance(run),
     );
-    let body = with_provenance(run, &body);
+    let prefix = format!("{verified}{}", notes.prefix);
+    let prose = format!("{}{trailing}", strip_provenance(&body));
+    if let Some(error) = comment_limits(&format!("{prefix}{prose}{suffix}")) {
+        return Outcome::failed(op, error);
+    }
+    let body = match fit(&prefix, &prose, &suffix) {
+        Ok(body) => body,
+        Err(err) => return Outcome::failed(op, format!("{err:#}")),
+    };
     if let Some(error) = comment_limits(&body) {
         return Outcome::failed(op, error);
     }
-    let body = hide_applied(&body);
     let body = if let Op::Comment {
         advisory: Some(advisory),
         ..
@@ -3634,33 +3703,26 @@ fn comment(
     }
 }
 
+fn verified_push_note(commit: &str) -> String {
+    format!("Fix run reply after its verified pushed commit `{commit}`.\n\n")
+}
+
 /// Opens the pull request PR and adds its LABELS, as gh-aw's handler
 /// does: labels the forge will not add are a warning, not a failure.
 fn pull_request_outcome(
     op: &Op,
-    (pr, labels): (&PullRequest, &[String]),
+    (pr, labels, notes): (&PullRequest, &[String], &BodyNotes),
     defaults: &[String],
     publisher: &GithubPublisher,
     run: &Run,
     log: &mut dyn FnMut(&Annotation),
 ) -> Outcome {
     let repo = pr.base_repo.as_deref().unwrap_or(&publisher.repo);
-    let body = match pull_request_body(&pr.body, defaults, repo, run) {
+    let body = match pull_request_body(&pr.body, notes, defaults, repo, run) {
         Ok(body) => body,
         Err(err) => return Outcome::failed(op, format!("{err:#}")),
     };
-    if utf16_len(&body) > MAX_BODY_UNITS {
-        return Outcome::failed(
-            op,
-            format!(
-                "Pull request body exceeds GitHub's maximum length of {MAX_BODY_UNITS} characters"
-            ),
-        );
-    }
-    let pr = PullRequest {
-        body: hide_applied(&body),
-        ..pr.clone()
-    };
+    let pr = PullRequest { body, ..pr.clone() };
     match publisher.open_pull_request(&pr) {
         Ok(made) => {
             if !labels.is_empty() {
@@ -3700,7 +3762,14 @@ fn pull_request_outcome(
 /// A pull request's BODY, without a first heading repeating the title, as
 /// gh-aw's handler writes it: sanitized, with the footer, the workflow's
 /// marker and the run's provenance.
-fn pull_request_body(body: &str, defaults: &[String], repo: &str, run: &Run) -> Result<String> {
+fn pull_request_body(
+    body: &str,
+    notes: &BodyNotes,
+    defaults: &[String],
+    repo: &str,
+    run: &Run,
+) -> Result<String> {
+    let (body, applied) = split_applied(body);
     let body = sanitize_with(
         body,
         MAX_SANITIZED,
@@ -3712,13 +3781,15 @@ fn pull_request_body(body: &str, defaults: &[String], repo: &str, run: &Run) -> 
     );
     let triggering = run.triggering(CREATE_PULL_REQUEST)?;
     let history = history_url(run, repo, "pullrequests", false);
-    let mut lines: Vec<String> = body.split('\n').map(str::to_owned).collect();
-    lines.push(String::new());
-    lines.push(footer(run, triggering.as_deref(), Some(&history)));
-    lines.push(String::new());
-    lines.push(format!("<!-- gh-aw-workflow-id: {} -->", run.workflow_id));
-    lines.push(String::new());
-    Ok(with_provenance(run, js_trim(&lines.join("\n"))))
+    let prose = strip_provenance(&body);
+    let suffix = format!(
+        "{}{applied}\n\n{}\n\n\n\n<!-- gh-aw-workflow-id: {} -->{}",
+        cap_suffix_references(&prose, &notes.suffix),
+        visible_footer(run, triggering.as_deref(), Some(&history)),
+        run.workflow_id,
+        provenance(run),
+    );
+    fit(&notes.prefix, &prose, &suffix)
 }
 
 /// `generateTemporaryId`: `aw_` and eight letters or digits.
@@ -3995,7 +4066,7 @@ fn label_records(answer: &Value, names: &[String]) -> Vec<Value> {
 fn close_item(
     op: &Op,
     repo: &str,
-    close: &Close,
+    (close, notes): (&Close, &BodyNotes),
     state_reason: Option<&str>,
     triggering: Option<&str>,
     github: &Github,
@@ -4005,7 +4076,8 @@ fn close_item(
     if js_trim(&close.body).is_empty() {
         return Outcome::failed(op, "No comment body provided".to_owned());
     }
-    let body = sanitize_with(&close.body, MAX_SANITIZED, &Mentions::All, &|host| {
+    let (body, applied) = split_applied(&close.body);
+    let body = sanitize_with(body, MAX_SANITIZED, &Mentions::All, &|host| {
         run.keeps_link(host)
     });
     let (noun, path) = match close.kind {
@@ -4017,12 +4089,25 @@ fn close_item(
         Err(err) => return Outcome::failed(op, format!("{err:#}")),
     };
     let closed_already = entity["state"] == "closed";
-    let body = format!("{}\n\n{}\n", js_trim(&body), footer(run, triggering, None));
-    let comment = github.request(
-        "POST",
-        &format!("/repos/{repo}/issues/{number}/comments"),
-        Some(&json!({"body": hide_applied(&body)})),
+    let suffix = format!(
+        "{}{applied}\n\n{}\n",
+        notes.suffix,
+        footer(run, triggering, None)
     );
+    // Like a failed POST, an oversized comment blocks an issue close but
+    // not a pull request close. Never post a shortened reason.
+    let body = format!("{}{}{suffix}", notes.prefix, js_trim(&body));
+    let comment = if utf16_len(&body) > MAX_BODY_UNITS {
+        Err(anyhow::anyhow!(
+            "Closing comment exceeds GitHub's body limit of {MAX_BODY_UNITS}"
+        ))
+    } else {
+        github.request(
+            "POST",
+            &format!("/repos/{repo}/issues/{number}/comments"),
+            Some(&json!({"body": body})),
+        )
+    };
     let posted = match (comment, close.kind) {
         (Ok(_), _) => true,
         (Err(err), ItemKind::Issue) => {
@@ -4823,7 +4908,7 @@ pub fn apply_with_guarded_push(
         Ok(held) => held,
         Err(error) => return refuse(vec![format!("{error:#}")]),
     };
-    let Split { ours, rest } = match split(items, &policy.native_handlers) {
+    let Split { ours, rest } = match split_for_publish(items, &policy.native_handlers, true) {
         Ok(split) => split,
         Err(errors) => return refuse(errors),
     };
@@ -7396,14 +7481,14 @@ mod tests {
                                 .unwrap()
                         };
                         assert!(
-                            dispute.starts_with(&format!(
-                                "{}{DISPUTE}\n",
-                                check::verified_push_note(sha)
-                            )),
+                            dispute.starts_with(&format!("{}{DISPUTE}\n", verified_push_note(sha))),
                             "{name}"
                         );
                         assert!(dispute.contains("gh-aw-execution:"), "{name}");
-                        assert!(utf16_len(dispute) <= MAX_BODY_UNITS, "{name}");
+                        assert!(
+                            utf16_len(dispute) <= super::super::body::MAX_BODY_UNITS,
+                            "{name}"
+                        );
                     }
                 }
             }

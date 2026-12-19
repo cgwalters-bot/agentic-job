@@ -604,9 +604,10 @@ fn validate(home: &Path, run: &RunFile) -> Result<Report> {
             report
                 .notes
                 .extend(redacted_links(&outputs.join(OUTPUTS_FILE), policy));
-            report
-                .problems
-                .extend(over_handler_limits(&collected.items));
+            report.problems.extend(over_handler_limits(
+                &collected.items,
+                &policy.native_handlers,
+            ));
             // What the collector refused is reported below in its words.
             if let Some(review) = &run.review
                 && collected.errors.is_empty()
@@ -773,7 +774,10 @@ fn review_refusal(
 /// handler would refuse at apply, after the session, over a limit of
 /// its own ([`check::handler_limits`]), or that would be applied saying
 /// nothing ([`unexplained_missing_data`]).
-fn over_handler_limits(items: &[serde_json::Map<String, Value>]) -> Vec<Problem> {
+fn over_handler_limits(
+    items: &[serde_json::Map<String, Value>],
+    native: &[String],
+) -> Vec<Problem> {
     items
         .iter()
         .enumerate()
@@ -783,7 +787,8 @@ fn over_handler_limits(items: &[serde_json::Map<String, Value>]) -> Vec<Problem>
                 number + 1,
                 item.get("type").and_then(Value::as_str).unwrap_or("?")
             );
-            let limits = check::handler_limits::refusals(item)
+            let fits = native.iter().any(|kind| kind == check::item_type(item));
+            let limits = check::handler_limits::refusals_for_route(item, fits)
                 .into_iter()
                 .map(|what| Problem {
                     at: at.clone(),

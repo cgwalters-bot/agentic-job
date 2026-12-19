@@ -5,7 +5,11 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
-use crate::{exit::Exit, files};
+use crate::{
+    exit::Exit,
+    files,
+    policy::{CREATE_PULL_REQUEST, Load, Policy},
+};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -21,6 +25,9 @@ pub struct Args {
     /// Caller issue number
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub issue: u64,
+    /// Trusted compiled policy for native PR routing.
+    #[arg(long)]
+    pub policy: Option<PathBuf>,
 }
 
 pub fn run(args: &Args) -> Result<Exit> {
@@ -28,6 +35,10 @@ pub fn run(args: &Args) -> Result<Exit> {
     let bytes = files::read_regular(&args.file, 4 << 20)
         .with_context(|| format!("reading {}", args.file.display()))?;
     let mut output: Value = serde_json::from_slice(&bytes).context("parsing checked outputs")?;
+    let policy = args.policy.as_deref().map(Policy::load).transpose()?;
+    let native = policy
+        .as_ref()
+        .is_some_and(|p| p.native_handlers.iter().any(|t| t == CREATE_PULL_REQUEST));
     let items = output["items"]
         .as_array_mut()
         .context("outputs have no items array")?;
@@ -38,27 +49,33 @@ pub fn run(args: &Args) -> Result<Exit> {
         format!("Refs {}#{}", args.item_repo, args.issue)
     };
     for item in items {
-        if item["type"] != "create_pull_request" {
+        if item["type"] != CREATE_PULL_REQUEST {
             continue;
         }
         ensure!(
             item["body"].is_null() || item["body"].is_string(),
             "pull request body is not text"
         );
-        item["body"] = reference_body(
-            item["body"].as_str().unwrap_or(""),
-            &reference,
-            same,
-            args.issue,
-        )
-        .into();
+        let body = item["body"].as_str().unwrap_or("");
+        if let Some(close) = close_before_reference(body, &reference, same, args.issue) {
+            if native {
+                // Protect only the reference we add, never lines copied from the body.
+                let suffix = item["publish_suffix"].as_str().unwrap_or_default();
+                let suffix = format!("{suffix}\n\n{reference}");
+                item["body"] = format!("{body}{close}").into();
+                item["publish_suffix"] = suffix.into();
+            } else {
+                item["body"] = format!("{body}{close}\n\n{reference}").into();
+            }
+        }
     }
     std::fs::write(&args.file, serde_json::to_vec(&output)?)
         .with_context(|| format!("writing {}", args.file.display()))?;
     Ok(Exit::Success)
 }
 
-fn reference_body(body: &str, reference: &str, same: bool, issue: u64) -> String {
+/// Whether to append the caller's reference, and any delimiter it needs first.
+fn close_before_reference(body: &str, reference: &str, same: bool, issue: u64) -> Option<String> {
     let mut fence: Option<(u8, usize)> = None;
     let mut comment = false;
     let mut found = false;
@@ -105,15 +122,14 @@ fn reference_body(body: &str, reference: &str, same: bool, issue: u64) -> String
         found |= line == reference || partial;
     }
     if found {
-        return body.to_owned();
+        return None;
     }
     // Close a truncated example so it cannot swallow the generated reference.
-    let close = if let Some((mark, count)) = fence {
+    Some(if let Some((mark, count)) = fence {
         format!("\n{}", char::from(mark).to_string().repeat(count))
     } else if comment {
         "\n-->".to_owned()
     } else {
         String::new()
-    };
-    format!("{body}{close}\n\n{reference}")
+    })
 }
