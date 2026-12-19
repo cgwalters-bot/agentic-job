@@ -1227,8 +1227,9 @@ jobs:
           ISSUE: ${{ steps.request.outputs.issue }}
           ITEM_REPO: ${{ inputs.item-repo || inputs.output-repo || github.repository }}
           # The pull request a review's verdict is on, for `handback check`
-          # to hold it to as check.yml's `review verdict` does; none for a
-          # draft classifier's review, whose budget only check has.
+          # to hold it to as check.yml's `review verdict` does. Classifier
+          # reviews instead carry the policy job's exact pull snapshot.
+          REVIEW_CLASSIFIER: ${{ steps.dispatch-review.outputs.review-draft-classifier }}
           REVIEW_TARGET: ${{ inputs.review && !inputs.advisory && !inputs.review-draft-classifier && steps.request.outputs.comment-target || '' }}
           REVIEW_HISTORY: ${{ inputs.review-history }}
           BINARY_SOURCE: ${{ steps.get-binary.outputs.source }}
@@ -1270,7 +1271,7 @@ jobs:
           fi
           jq -n --arg id "$ID" --arg repo "$REPO" --arg agent "$AGENT" --arg fake_profile "$PROFILE" \
             --arg agent_config_repo "$CONFIG_REPO" --arg review_head "$REVIEW_HEAD" --arg review_target "$REVIEW_TARGET" --arg artifact_prefix "$ARTIFACT_PREFIX" \
-            --arg fix_review_history "$fix_review_history" --arg fix_review_head "$fix_review_head" \
+            --arg review_classifier "$REVIEW_CLASSIFIER" --arg fix_review_history "$fix_review_history" --arg fix_review_head "$fix_review_head" \
             --arg apply_partial "$APPLY_PARTIAL" --arg watch_item "$watch_item" --arg source_sha "$SOURCE_SHA" '$ARGS.named' | tee "$JOB_DIR/run.json"
       # With the event's decision and the task, when there was one; a
       # refused event leaves its decision and nothing else.

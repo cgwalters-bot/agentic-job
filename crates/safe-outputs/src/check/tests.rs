@@ -180,6 +180,7 @@ impl Case {
             errors: Vec::new(),
         };
         let trusted = Trusted {
+            publication: None,
             continuation: None,
             comment: Some((REPO, 7)),
             run_id: Some("7"),

@@ -171,7 +171,7 @@ fn a_review_is_held_to_the_verdict_rule_in_the_session() {
     let output = handback("check");
     assert!(output.status.success(), "{output:?}");
 
-    // Draft classifier reviews have no local target, but still validate fields.
+    // Older run files omit the classifier context but still validate fields.
     file["review"] = json!({});
     std::fs::write(&path, file.to_string()).unwrap();
     let fields = json!({"schema": "agent-board/draft-review/v1",
@@ -179,7 +179,7 @@ fn a_review_is_held_to_the_verdict_rule_in_the_session() {
         "title": "docs: Correct spelling", "description": "", "semantic_diff": "pass",
         "description_assessment": "matches", "change_category": "docs", "risk": "none",
         "evidence": "Inspected the README diff", "reason": "Spelling only"});
-    let body = format!("VERDICT: APPROVE\n\n```agent-board-draft-review\n{fields}\n```\n");
+    let body = format!("VERDICT: APPROVE\n\n```agent-board-draft-review\n{fields}\n```");
     let classifier = json!({"type": "add_comment", "body": body, "item_number": 147});
     let mut extra = classifier.clone();
     extra["temporary_id"] = "aw_verdict1".into();
@@ -188,6 +188,20 @@ fn a_review_is_held_to_the_verdict_rule_in_the_session() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(output.status.code(), Some(1), "{stdout}");
     assert!(stdout.contains("remove \"temporary_id\""), "{stdout}");
+
+    file["review"]["classifier"] = json!({"bound": {
+        "repository": fields["repository"], "pr":147, "head": fields["reviewed_head"], "base":"main",
+        "title":fields["title"], "description":""
+    }, "budget":body.len()});
+    std::fs::write(&outputs, format!("{classifier}\n")).unwrap();
+    for (budget, success) in [(body.len(), true), (body.len() - 1, false)] {
+        file["review"]["classifier"]["budget"] = json!(budget);
+        std::fs::write(&path, file.to_string()).unwrap();
+        let output = handback("check");
+        assert_eq!(output.status.success(), success, "{output:?}");
+    }
+    file["review"] = json!({});
+    std::fs::write(&path, file.to_string()).unwrap();
 
     // An ordinary review run may also omit --review-target. Do not assume
     // that its comment has to carry a classifier result.

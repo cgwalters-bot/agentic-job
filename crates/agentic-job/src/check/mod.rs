@@ -38,6 +38,7 @@ use crate::policy::{
 };
 use crate::redact;
 use crate::run::public_addresses::PublicAddresses;
+use safe_outputs::apply::publish::PublicationContext;
 use safe_outputs::check::inline::CheckedTarget;
 use safe_outputs::check::{Collected, Publishers, Trusted};
 
@@ -470,9 +471,11 @@ fn check_outputs_to(
         dir,
         collected,
         policy,
-        comment,
-        run_id,
-        None,
+        Trusted {
+            comment,
+            run_id,
+            ..Default::default()
+        },
         &PublicAddresses::default(),
     )
 }
@@ -482,6 +485,7 @@ pub(crate) fn check_run_outputs_with_public(
     collected: &Path,
     policy: &Policy,
     run_id: &str,
+    publication: &PublicationContext,
     public: &PublicAddresses,
 ) -> Result<Verdict> {
     // Producer-side feedback uses the policy's destination: an advisory
@@ -501,9 +505,12 @@ pub(crate) fn check_run_outputs_with_public(
         dir,
         collected,
         policy,
-        comment,
-        Some(run_id),
-        policy.continuation.as_ref(),
+        Trusted {
+            comment,
+            run_id: Some(run_id),
+            publication: Some(publication),
+            continuation: policy.continuation.as_ref(),
+        },
         public,
     )
 }
@@ -512,16 +519,9 @@ fn check_outputs_with_public(
     dir: &Path,
     collected: &Path,
     policy: &Policy,
-    comment: Option<(&str, u64)>,
-    run_id: Option<&str>,
-    continuation: Option<&crate::policy::Continuation>,
+    trusted: Trusted<'_>,
     public: &PublicAddresses,
 ) -> Result<Verdict> {
-    let trusted = Trusted {
-        comment,
-        run_id,
-        continuation,
-    };
     let (mut verdict, _) = verdict_of(dir, collected, policy, trusted, false, public)?;
     report_json(&mut verdict)?;
     Ok(verdict)
@@ -922,6 +922,7 @@ pub fn run(args: &Args) -> Result<Exit> {
         .transpose()?
         .unwrap_or_default();
     let trusted = Trusted {
+        publication: Some(&PublicationContext::from_caller()),
         comment,
         run_id: args.run_id.as_deref(),
         continuation: continuation.as_ref(),
@@ -1131,6 +1132,7 @@ mod tests {
     const BASE: &str = "1111111111111111111111111111111111111111";
     const RUN_ID: &str = "7";
     const RUN_TRUSTED: Trusted<'static> = Trusted {
+        publication: None,
         comment: None,
         run_id: Some(RUN_ID),
         continuation: None,

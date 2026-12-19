@@ -158,6 +158,9 @@ pub struct Args {
     /// does; none for a draft classifier's review
     #[arg(long, value_name = "NUMBER", requires = "review_head", value_parser = clap::value_parser!(u64).range(1..))]
     pub review_target: Option<u64>,
+    /// Trusted policy snapshot for a draft classifier review.
+    #[arg(long, requires = "review_head", conflicts_with = "review_target")]
+    pub classifier_snapshot: Option<PathBuf>,
     /// Item to watch with `[session] watch-item`: GitHub's
     /// `OWNER/NAME#NUMBER` (new comments and body edits), or a public
     /// GitLab issue's `https://` address (new public comments only)
@@ -238,6 +241,7 @@ struct Plan {
     /// Private scratch directory holding `--review-history`'s JSON for this run.
     review_history: Option<tempfile::TempDir>,
     review_target: Option<u64>,
+    classifier: Option<crate::review::ClassifierRoute>,
     task: String,
     sandbox: Sandbox,
     /// The caller's OpenPGP certificate's file, which the sandbox's
@@ -862,6 +866,21 @@ impl Plan {
         );
         let run_id = run_id(&meta)?;
         let policy = policy::Policy::load(&args.policy)?;
+        let classifier_route = args
+            .classifier_snapshot
+            .as_deref()
+            .map(|path| {
+                crate::review::ClassifierRoute::read(
+                    path,
+                    &args.policy,
+                    &policy.repo,
+                    &policy.base,
+                    args.review_head
+                        .as_deref()
+                        .context("classifier snapshot requires review head")?,
+                )
+            })
+            .transpose()?;
         clone::check(&policy)?;
         // Diagnostics only: a run without the artifact service goes on.
         let evidence = upload_evidence
@@ -1016,6 +1035,7 @@ impl Plan {
             review_head: args.review_head.clone(),
             review_history,
             review_target: args.review_target,
+            classifier: classifier_route,
             task,
             sandbox,
             openpgp_cert,
@@ -1260,6 +1280,7 @@ impl Plan {
                     .filter(|_| self.policy.advisory.is_none())
                     .map(|_| crate::handback::Review {
                         target: self.review_target,
+                        classifier: self.classifier.clone(),
                     }),
             )?),
         });

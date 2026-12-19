@@ -239,6 +239,8 @@ struct RunFile {
     /// The commit the change is against.
     base: String,
     run_id: String,
+    #[serde(default)]
+    publication: safe_outputs::apply::publish::PublicationContext,
     commit: config::Commit,
     /// The clone of the policy's secondary pull request's repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,10 +254,11 @@ struct RunFile {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Review {
-    /// The pull request its verdict comment is on; only the check job
-    /// knows this for a draft classifier's review.
+    /// The pull request an ordinary verdict comment is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier: Option<crate::review::ClassifierRoute>,
 }
 
 /// A clone, and the commit its change is against.
@@ -342,6 +345,7 @@ pub(crate) fn run_file_with_isolation(
         "checkout": checkout.dir,
         "base": checkout.base_commit,
         "run_id": run_id,
+        "publication": safe_outputs::apply::publish::PublicationContext::from_caller(),
         "commit": commit,
     });
     if let Some(source) = isolation_source {
@@ -613,13 +617,14 @@ fn validate(home: &Path, run: &RunFile) -> Result<Report> {
             {
                 report
                     .problems
-                    .extend(review_refusal(&collected.items, review.target));
+                    .extend(review_refusal(&collected.items, review));
             }
             let verdict = check::check_run_outputs_with_public(
                 &outputs,
                 &path,
                 policy,
                 &run.run_id,
+                &run.publication,
                 &run.public_base,
             )?;
             base_shapes_checked = verdict.ok && verdict.patch.is_some();
@@ -754,12 +759,13 @@ fn redacted_links(requests: &Path, policy: &Policy) -> Vec<String> {
 }
 
 /// Apply the same verdict shape rules as `review verdict` to the collector's requests.
-fn review_refusal(
-    items: &[serde_json::Map<String, Value>],
-    target: Option<u64>,
-) -> Option<Problem> {
-    let refused =
-        crate::review::verdict::check_handback(&json!({ "items": items }), target).err()?;
+fn review_refusal(items: &[serde_json::Map<String, Value>], review: &Review) -> Option<Problem> {
+    let output = json!({ "items": items });
+    let refused = match &review.classifier {
+        Some(route) => route.validate(&output),
+        None => crate::review::verdict::check_handback(&output, review.target),
+    }
+    .err()?;
     Some(Problem {
         at: AGENT_OUTPUTS.to_owned(),
         what: refused.to_string(),
@@ -1420,6 +1426,7 @@ mod tests {
             checkout,
             base,
             run_id: "7".into(),
+            publication: Default::default(),
             review: None,
             commit: config::Commit::default(),
             secondary: None,

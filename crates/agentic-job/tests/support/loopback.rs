@@ -105,6 +105,18 @@ pub fn publish(
     items: &[Value],
     handlers: &Value,
 ) -> Output {
+    publish_as(bin, dir, repo, forge, items, handlers, "agentic-job")
+}
+
+pub fn publish_as(
+    bin: &str,
+    dir: &Path,
+    repo: &str,
+    forge: &Forge,
+    items: &[Value],
+    handlers: &Value,
+    workflow: &str,
+) -> Output {
     let outputs = dir.join("agent_output.json");
     std::fs::write(&outputs, json!({"items": items}).to_string()).unwrap();
     let config = dir.join("handler-config.json");
@@ -140,7 +152,7 @@ pub fn publish(
         .env("GITHUB_EVENT_NAME", "workflow_dispatch")
         .env("GH_AW_JOB_CHECK_RUN_ID", "9001")
         .env("GH_AW_WORKFLOW_ID", "agentic-job")
-        .env("GH_AW_WORKFLOW_NAME", "agentic-job")
+        .env("GH_AW_WORKFLOW_NAME", workflow)
         .env("GH_AW_SAFE_OUTPUTS_URLS", "allowed-or-code-region")
         .env("GH_AW_ALLOWED_DOMAINS", "github.com")
         .env("GH_TOKEN", "not-a-token")

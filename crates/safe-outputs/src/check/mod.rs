@@ -108,6 +108,7 @@ pub struct Handback<'a> {
 /// the rest.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Trusted<'a> {
+    pub publication: Option<&'a crate::apply::publish::PublicationContext>,
     pub continuation: Option<&'a crate::contract::Continuation>,
     /// The repository and issue or pull request comments go to, fixed by
     /// the caller.
@@ -181,6 +182,14 @@ fn drop_collectors_incomplete(items: &mut Vec<Map<String, Value>>) {
 /// it could make a re-run skip another request, so none may. GitHub's
 /// publishing hides the line naming it ([`crate::apply::publish`]).
 pub const APPLIED_MARKER: &str = "agentic-job-applied";
+
+pub fn applied_name(run: &str, index: usize, digest: &str) -> String {
+    format!("{APPLIED_MARKER}: {run}/{index}/{digest}")
+}
+
+pub fn with_applied_name(body: &str, name: &str) -> String {
+    format!("{body}\n\n{name}")
+}
 
 /// The fields whose text a request publishes for readers, which the
 /// bounds' `[provenance] footer` is to end: a body, a check run's summary
@@ -979,6 +988,7 @@ pub fn check(
     mut lifecycle: impl FnMut(Option<&Map<String, Value>>) -> Vec<String>,
 ) -> Checked {
     let Trusted {
+        publication,
         comment,
         run_id,
         continuation,
@@ -1135,6 +1145,28 @@ pub fn check(
     if !policy.native_handlers.is_empty() {
         let values: Vec<Value> = items.iter().cloned().map(Value::Object).collect();
         errors.extend(publishers.native_refusals(&values, &policy.native_handlers));
+        if let Some(template) = policy.provenance_footer.as_deref()
+            && policy
+                .native_handlers
+                .iter()
+                .any(|route| route == "close_pull_request")
+        {
+            for (index, item) in items.iter().enumerate() {
+                if item_type(item) == "close_pull_request"
+                    && let Some(body) = item.get("body").and_then(Value::as_str)
+                    && let Err(error) = crate::apply::publish::check_close_body(
+                        publication.unwrap_or(&Default::default()),
+                        policy,
+                        template,
+                        body,
+                        index,
+                        run_id,
+                    )
+                {
+                    errors.push(error.to_string());
+                }
+            }
+        }
     }
     errors.extend(
         items

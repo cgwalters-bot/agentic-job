@@ -269,6 +269,7 @@ runs:
         REVIEW_HEAD: ${{ steps.settings.outputs.review_head }}
         REVIEW_HISTORY_FILE: ${{ inputs.review-history-file }}
         REVIEW_TARGET: ${{ steps.settings.outputs.review_target }}
+        REVIEW_CLASSIFIER: ${{ steps.settings.outputs.review_classifier }}
         # The run's item, which `run` polls with GH_TOKEN for the agent
         # only where the installed configuration says (`[session] watch-item`).
         WATCH_ITEM: ${{ steps.settings.outputs.watch_item }}
@@ -314,6 +315,9 @@ runs:
         startup_codes=false
         registration_codes=false
         run_help=$("$binary" run --help) || run_help=
+        if [[ "$REVIEW_CLASSIFIER" == true && "$run_help" == *--classifier-snapshot* ]]; then
+          set -- "$@" --classifier-snapshot "$JOB_DIR/dispatch-review.json"
+        fi
         if [[ "$run_help" == *--startup-exit-codes* ]]; then
           startup_codes=true
           registration_codes=true

@@ -16,7 +16,7 @@
 //! approval.
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::verdict::positive;
@@ -55,7 +55,7 @@ pub(super) fn enabled(env: &dyn Fn(&str) -> String) -> Result<bool> {
 
 /// What a result must name: the pull request as the policy job bound it,
 /// or as submit reads it again before it publishes.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Bound {
     pub(super) repository: String,
     pub(super) pr: u64,
@@ -67,6 +67,31 @@ pub(super) struct Bound {
 }
 
 impl Bound {
+    /// Measure an actual shortest accepted result, not just the snapshot.
+    /// Unknown one-letter classifications are valid (and never quick).
+    /// REJECT is the shortest accepted verdict spelling.
+    pub(super) fn minimum_comment(&self) -> Result<String> {
+        let result = Classified {
+            schema: SCHEMA.into(),
+            repository: self.repository.clone(),
+            pr: self.pr,
+            reviewed_head: self.head.clone(),
+            title: self.title.clone(),
+            description: self.description.clone(),
+            semantic_diff: "x".into(),
+            description_assessment: "x".into(),
+            change_category: "x".into(),
+            risk: "x".into(),
+            evidence: "x".into(),
+            reason: "x".into(),
+            architecture_findings: None,
+        };
+        let fields = serde_json::to_string(&result)?
+            .replace(FENCE, &format!("\\u0061{}", &FENCE[1..]))
+            .replace("<!--", "\\u003c!--");
+        Ok(format!("VERDICT: REJECT\n```{FENCE}\n{fields}\n```"))
+    }
+
     /// An open draft pull request with an exact head, base and title.
     pub(super) fn of_pull(pull: &Value) -> Result<Self> {
         let text = |pointer: &str| pull.pointer(pointer).and_then(Value::as_str);
@@ -105,7 +130,7 @@ impl Bound {
 /// agent-board/draft-review/v1, field for field as the pass reads it. A
 /// field twice is refused here, where serde_json's `Value` would keep the
 /// last, so check and the pass cannot read two different results.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Classified {
     schema: String,
@@ -122,7 +147,7 @@ pub(super) struct Classified {
     reason: String,
     /// Absent where the architecture review did not run, empty where it
     /// found nothing.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     architecture_findings: Option<Vec<String>>,
 }
 

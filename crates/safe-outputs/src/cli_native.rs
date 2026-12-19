@@ -154,6 +154,7 @@ impl Checked {
             },
             policy,
             Trusted {
+                publication: Some(&safe_outputs::apply::publish::PublicationContext::from_caller()),
                 continuation: None,
                 comment: context.item.map(|n| (policy.repo.as_str(), n)),
                 run_id: None,

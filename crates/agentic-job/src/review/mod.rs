@@ -295,6 +295,8 @@ impl Command {
                         .then(|| {
                             let bound = classifier::Bound::of_pull(&pull)?;
                             let budget = classifier_budget(&env, &bound, policy.as_deref())?;
+                            let minimum = bound.minimum_comment()?.len();
+                            ensure!(minimum <= budget, "The shortest classifier result for this draft needs {minimum} bytes; its review trailer leaves {budget}");
                             Ok::<_, anyhow::Error>(classifier::task(&bound, budget))
                         })
                         .transpose()?;
@@ -474,6 +476,47 @@ const POLICY_FILE: &str = "policy.json";
 /// Read attribution from the trusted policy, not the accepted agent output.
 fn read_provenance_footer(path: &Path) -> Result<Option<String>> {
     Ok(<crate::policy::Policy as crate::policy::Load>::load(path)?.provenance_footer)
+}
+
+/// The classifier's admitted snapshot and its rendered review budget. Both
+/// come from the caller before the session, never from a verdict comment.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClassifierRoute {
+    bound: classifier::Bound,
+    budget: usize,
+}
+
+impl ClassifierRoute {
+    pub(crate) fn read(
+        path: &Path,
+        policy: &Path,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Self> {
+        let bound = classifier::Bound::of_pull(&read_pull(path)?)?;
+        ensure!(
+            bound.repository == repo && bound.base == base && bound.head == head,
+            "classifier snapshot does not match the policy review target"
+        );
+        let budget = classifier_budget(&env, &bound, Some(policy))?;
+        Ok(Self { bound, budget })
+    }
+
+    pub(crate) fn validate(&self, output: &Value) -> Result<()> {
+        if verdict::check_scoped(
+            output,
+            &self.bound.pr.to_string(),
+            Some(self.budget),
+            &self.bound.repository,
+            &Value::Null,
+        )?
+        .is_some()
+        {
+            classifier::bound_result(output, &self.bound)?;
+        }
+        Ok(())
+    }
 }
 
 fn classifier_budget(

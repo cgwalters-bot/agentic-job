@@ -1357,6 +1357,7 @@ mod tests {
                 &collected,
                 &policy,
                 "1",
+                &Default::default(),
                 &public,
             )
             .unwrap();

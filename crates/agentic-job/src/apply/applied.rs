@@ -477,7 +477,7 @@ pub(super) fn name(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    format!("agentic-job-applied: {run}/{index}/{digest}")
+    safe_outputs::check::applied_name(run, index, &digest)
 }
 
 /// The local git the guard reads and a replacement series is pushed with.
@@ -784,7 +784,10 @@ impl Guard<'_> {
                         body => js_string(body),
                     };
                     let mut item = item.clone();
-                    item.set("body", Js::String(format!("{body}\n\n{name}")));
+                    item.set(
+                        "body",
+                        Js::String(safe_outputs::check::with_applied_name(&body, &name)),
+                    );
                     kept.push(item);
                 }
             }

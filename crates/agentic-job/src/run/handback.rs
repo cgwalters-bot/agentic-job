@@ -4442,6 +4442,7 @@ mod tests {
                     &collected_path,
                     &policy,
                     RUN_ID,
+                    &Default::default(),
                     &crate::run::public_addresses::PublicAddresses::default(),
                 )
                 .unwrap()
