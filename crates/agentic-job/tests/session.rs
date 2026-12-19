@@ -3437,22 +3437,27 @@ fn only_the_agents_group_is_stopped() {
         text.trim().parse().unwrap()
     };
     let escaped = pid("escaped");
-    let stray_survived = session::process::is_running(pid("stray"));
+    let stray = pid("stray");
     std::fs::write(r.path("work").join("probe"), "probe").unwrap();
     let alive = r.path("work").join("alive");
-    for _ in 0..200 {
-        if alive.exists() {
-            break;
+    // The session signals the group but waits only for its leader. The
+    // stray may not have finished exiting by the time the session returns.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (stray_running, escaped_answered) = loop {
+        let stray_running = session::process::is_running(stray);
+        let escaped_answered = alive.exists();
+        if (!stray_running && escaped_answered) || Instant::now() >= deadline {
+            break (stray_running, escaped_answered);
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
+    };
     // Clean up before either assertion, including when the probe failed.
     let _ = Command::new("kill")
         .args(["-KILL", &escaped.to_string()])
         .status();
-    assert!(!stray_survived, "the background process survived");
+    assert!(!stray_running, "the background process survived");
     assert!(
-        alive.exists(),
+        escaped_answered,
         "the process that left its session did not answer after group cleanup"
     );
 }
