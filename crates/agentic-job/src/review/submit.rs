@@ -640,8 +640,14 @@ pub fn submit(
                 classifier_budget(env, &run, provenance_footer)
             })
             .transpose()?;
-        let verdict =
-            verdict::check_scoped(output, &run.pull.to_string(), budget, &run.repo, &labels)?;
+        let verdict = verdict::check_scoped(
+            output,
+            &run.pull.to_string(),
+            budget,
+            &run.repo,
+            &labels,
+            provenance_footer,
+        )?;
         ensure!(
             Verdict::word(verdict) == checked,
             "Checked output does not match the checked verdict"

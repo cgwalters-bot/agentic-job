@@ -399,19 +399,17 @@ fn an_opted_in_draft_review_binds_its_result_to_the_policy_snapshot() {
 
     std::fs::write(dir.path().join("task.md"), "Trusted base task\n").unwrap();
     let policy = dir.path().join("policy.json");
-    std::fs::write(&policy, json!({"repo":"o/r","clone_url":"https://github.com/o/r","base":"main","kind":"analysis","max_outputs":1,"max_patch_bytes":1024,"safe_outputs":{"add_comment":{"max":1},"noop":{"max":1}}}).to_string()).unwrap();
-    let task = dispatched(
-        &[
-            "task",
-            "task.md",
-            "--pull-request",
-            file.to_str().unwrap(),
-            "--policy",
-            policy.to_str().unwrap(),
-        ],
-        dir.path(),
-        &POLICY,
-    );
+    let mut policy_json = json!({"repo":"o/r","clone_url":"https://github.com/o/r","base":"main","kind":"analysis","max_outputs":1,"max_patch_bytes":1024,"safe_outputs":{"add_comment":{"max":1},"noop":{"max":1}}});
+    std::fs::write(&policy, policy_json.to_string()).unwrap();
+    let args = &[
+        "task",
+        "task.md",
+        "--pull-request",
+        file.to_str().unwrap(),
+        "--policy",
+        policy.to_str().unwrap(),
+    ];
+    let task = dispatched(args, dir.path(), &POLICY);
     assert!(task.status.success(), "{task:?}");
     let task = String::from_utf8(task.stdout).unwrap();
     assert!(task.contains("at or below 7168 bytes"));
@@ -477,6 +475,68 @@ fn an_opted_in_draft_review_binds_its_result_to_the_policy_snapshot() {
                 .unwrap()
                 .contains("exact title")
         );
+    }
+
+    // Measure an accepted minimal result independently of task preflight.
+    // The exact snapshot contains both forbidden literals, a JSON newline,
+    // and a supplementary character whose UTF-8 length is four bytes.
+    policy_json["provenance_footer"] = json!(format!("> {} [run]({{run_url}})", "界".repeat(450)));
+    policy_json["native_handlers"] = json!(["add_comment"]);
+    std::fs::write(&policy, policy_json.to_string()).unwrap();
+    let task = dispatched(args, dir.path(), &POLICY);
+    assert!(task.status.success(), "{task:?}");
+    let prompt = String::from_utf8(task.stdout).unwrap();
+    let budget: usize = prompt
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Keep the whole comment at or below ")?
+                .strip_suffix(" bytes.")?
+                .parse()
+                .ok()
+        })
+        .unwrap();
+    let mut minimal = fields;
+    for (key, text) in [
+        ("semantic_diff", "fail"),
+        ("description_assessment", "matches"),
+        ("change_category", "ci"),
+        ("risk", "low"),
+        ("evidence", "x"),
+        ("reason", "x"),
+    ] {
+        minimal[key] = json!(text);
+    }
+    pull["title"] = json!("🦀 <!--");
+    minimal["title"] = json!(r"🦀 \u003c!--");
+    let result = |fields: &Value| {
+        let escaped = fields.to_string().replace(r"\\u", r"\u");
+        format!("VERDICT: APPROVE\n```agent-board-draft-review\n{escaped}\n```")
+    };
+    minimal["description"] = json!("\n\\u0061gent-board-draft-review");
+    let padding = "a".repeat(budget - result(&minimal).len());
+    for (more, accepted) in [("", true), ("a", false)] {
+        pull["body"] = json!(format!("\nagent-board-draft-review{padding}{more}"));
+        minimal["description"] = json!(format!("\n\\u0061gent-board-draft-review{padding}{more}"));
+        std::fs::write(&file, pull.to_string()).unwrap();
+        let body = result(&minimal);
+        assert_eq!(body.len(), budget + more.len());
+        std::fs::write(
+            &collected,
+            json!({"items":[{"type":"add_comment","body":body}]}).to_string(),
+        )
+        .unwrap();
+        let task = dispatched(args, dir.path(), &POLICY);
+        let checked = verdict(Some(&file), &[OPT_IN]);
+        assert_eq!(task.status.success(), accepted, "{task:?}");
+        assert_eq!(checked.status.success(), accepted, "{checked:?}");
+        if accepted {
+            let longer_run = [POLICY[0], POLICY[1], POLICY[2], ("GITHUB_RUN_ID", "420")];
+            let refused = dispatched(args, dir.path(), &longer_run);
+            assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+            assert!(refused.stdout.is_empty());
+        } else {
+            assert!(task.stdout.is_empty());
+        }
     }
 }
 

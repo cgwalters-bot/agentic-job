@@ -268,9 +268,10 @@ jobs:
           BASE: ${{ fromJSON(inputs.policy).base }}
         run: |
           snapshot=$JOB_DIR/dispatch-review.json
+          set -- --policy "$JOB_DIR/policy.json"
           if [ "$REVIEW_DRAFT_CLASSIFIER" = true ]; then
             [ "$REVIEW" = true ] || { echo '::error::draft classification requires a policy review'; exit 1; }
-            set -- --pull-request "$snapshot" --policy "$JOB_DIR/policy.json"
+            set -- "$@" --pull-request "$snapshot"
           elif [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
             echo '::error::unexpected draft classifier snapshot without policy opt-in'; exit 1
           fi

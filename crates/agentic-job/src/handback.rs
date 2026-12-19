@@ -606,14 +606,14 @@ fn validate(home: &Path, run: &RunFile) -> Result<Report> {
                 .extend(redacted_links(&outputs.join(OUTPUTS_FILE), policy));
             report
                 .problems
-                .extend(over_handler_limits(&collected.items));
+                .extend(over_handler_limits(&collected.items, policy));
             // What the collector refused is reported below in its words.
             if let Some(review) = &run.review
                 && collected.errors.is_empty()
             {
                 report
                     .problems
-                    .extend(review_refusal(&collected.items, review.target));
+                    .extend(review_refusal(&collected.items, review.target, policy));
             }
             let verdict = check::check_run_outputs_with_public(
                 &outputs,
@@ -757,9 +757,14 @@ fn redacted_links(requests: &Path, policy: &Policy) -> Vec<String> {
 fn review_refusal(
     items: &[serde_json::Map<String, Value>],
     target: Option<u64>,
+    policy: &Policy,
 ) -> Option<Problem> {
-    let refused =
-        crate::review::verdict::check_handback(&json!({ "items": items }), target).err()?;
+    let refused = crate::review::verdict::check_handback(
+        &json!({ "items": items }),
+        target,
+        safe_outputs::check::native_provenance_footer(policy, "add_comment"),
+    )
+    .err()?;
     Some(Problem {
         at: AGENT_OUTPUTS.to_owned(),
         what: refused.to_string(),
@@ -773,7 +778,7 @@ fn review_refusal(
 /// handler would refuse at apply, after the session, over a limit of
 /// its own ([`check::handler_limits`]), or that would be applied saying
 /// nothing ([`unexplained_missing_data`]).
-fn over_handler_limits(items: &[serde_json::Map<String, Value>]) -> Vec<Problem> {
+fn over_handler_limits(items: &[serde_json::Map<String, Value>], policy: &Policy) -> Vec<Problem> {
     items
         .iter()
         .enumerate()
@@ -783,7 +788,7 @@ fn over_handler_limits(items: &[serde_json::Map<String, Value>]) -> Vec<Problem>
                 number + 1,
                 item.get("type").and_then(Value::as_str).unwrap_or("?")
             );
-            let limits = check::handler_limits::refusals(item)
+            let limits = check::handler_limits::session_refusals(item, policy)
                 .into_iter()
                 .map(|what| Problem {
                     at: at.clone(),

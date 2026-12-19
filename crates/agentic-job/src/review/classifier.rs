@@ -16,7 +16,7 @@
 //! approval.
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::verdict::positive;
@@ -105,7 +105,7 @@ impl Bound {
 /// agent-board/draft-review/v1, field for field as the pass reads it. A
 /// field twice is refused here, where serde_json's `Value` would keep the
 /// last, so check and the pass cannot read two different results.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Classified {
     schema: String,
@@ -123,7 +123,33 @@ pub(super) struct Classified {
     /// Absent where the architecture review did not run, empty where it
     /// found nothing.
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     architecture_findings: Option<Vec<String>>,
+}
+
+/// The smallest result the task asks for: no prose or optional fields,
+/// the shortest classification options, and one byte per nonempty line. Escape one character
+/// in each forbidden literal without changing the decoded snapshot.
+pub(super) fn minimum_result(bound: &Bound) -> Result<String> {
+    let fields = Classified {
+        schema: SCHEMA.into(),
+        repository: bound.repository.clone(),
+        pr: bound.pr,
+        reviewed_head: bound.head.clone(),
+        title: bound.title.clone(),
+        description: bound.description.clone(),
+        semantic_diff: "fail".into(),
+        description_assessment: "matches".into(),
+        change_category: "ci".into(),
+        risk: "low".into(),
+        evidence: "x".into(),
+        reason: "x".into(),
+        architecture_findings: None,
+    };
+    let json = serde_json::to_string(&fields)?
+        .replace(FENCE, r"\u0061gent-board-draft-review")
+        .replace("<!--", r"\u003c!--");
+    Ok(format!("VERDICT: APPROVE\n```{FENCE}\n{json}\n```"))
 }
 
 fn one_line(text: &str, max: usize) -> bool {
@@ -285,7 +311,9 @@ pub(super) fn task(bound: &Bound, budget: usize) -> String {
          - \"repository\": \"{}\", \"pr\": {}, \"reviewed_head\": \"{}\"\n\
          - \"title\" and \"description\": the pull request's title and body below, exactly, \
          as JSON strings (\"\" for an empty body); if either looks cut or altered, say so \
-         instead, as check refuses a result that does not match them\n\
+         instead, as check refuses a result that does not match them. In JSON, write \
+         `\\u0061gent-board-draft-review` and `\\u003c!--` for the literal fence label and \
+         HTML comment opener\n\
          - \"semantic_diff\": \"pass\" only if you inspected the diff and it does what it \
          says, else \"fail\" or \"unknown\"\n\
          - \"description_assessment\": \"matches\" only if the title and body describe the \

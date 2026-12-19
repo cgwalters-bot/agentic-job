@@ -187,6 +187,56 @@ pub const APPLIED_MARKER: &str = "agentic-job-applied";
 /// and text, and a project's draft issue body.
 const FOOTERED_FIELDS: &[&str] = &["body", "summary", "text", "draft_body"];
 
+/// A configured footer that the native GitHub publisher will actually use.
+pub fn native_provenance_footer<'a>(policy: &'a Policy, output: &str) -> Option<&'a str> {
+    policy.provenance_footer.as_deref().filter(|_| {
+        policy.forge == Forge::Github
+            && policy.native_handlers.iter().any(|routed| routed == output)
+    })
+}
+
+fn native_body_refusals(policy: &Policy, items: &[Map<String, Value>]) -> Vec<String> {
+    let Some(template) = policy
+        .provenance_footer
+        .as_deref()
+        .filter(|_| policy.forge == Forge::Github && !policy.native_handlers.is_empty())
+    else {
+        return Vec::new();
+    };
+    let mut problems = Vec::new();
+    for item in items {
+        let output = item_type(item);
+        if native_provenance_footer(policy, output).is_none() {
+            continue;
+        }
+        let extra = policy
+            .safe_outputs
+            .push_to_pull_request_branch
+            .as_ref()
+            .filter(|push| output == ADD_COMMENT && push.author.is_some())
+            .map_or(0, |push| verified_push_note(&push.head).len());
+        let max = handler_limits::native_body_limit(output, template).saturating_sub(extra);
+        for field in FOOTERED_FIELDS {
+            let units = match item.get(*field) {
+                Some(Value::String(text)) => text.encode_utf16().count(),
+                Some(Value::Array(lines)) if *field == "summary" => {
+                    lines
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|line| line.encode_utf16().count())
+                        .sum::<usize>()
+                        + lines.len().saturating_sub(1)
+                }
+                _ => continue,
+            };
+            if units > max {
+                problems.push(format!("a {output} with a {field} of {units} UTF-16 units, over {max} with the configured provenance footer"));
+            }
+        }
+    }
+    problems
+}
+
 fn holds_marker(value: &Value) -> bool {
     match value {
         Value::String(text) => text.to_ascii_lowercase().contains(APPLIED_MARKER),
@@ -873,7 +923,13 @@ fn unpushed_own_comment(policy: &Policy, items: &[Map<String, Value>]) -> Vec<St
             items
                 .iter()
                 .filter(|item| item_type(item) == ADD_COMMENT)
-                .flat_map(|item| handler_limits::refusals_with_extra_length(item, extra)),
+                .flat_map(|item| {
+                    if native_provenance_footer(policy, ADD_COMMENT).is_some() {
+                        handler_limits::session_refusals(item, policy)
+                    } else {
+                        handler_limits::refusals_with_extra_length(item, extra)
+                    }
+                }),
         );
     }
     problems
@@ -1093,6 +1149,7 @@ pub fn check(
         ));
     }
     errors.extend(unpushed_own_comment(policy, &items));
+    errors.extend(native_body_refusals(policy, &items));
     for (output, count) in counts {
         match policy.safe_outputs.max_of(output) {
             None => errors.push(format!(

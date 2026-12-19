@@ -21,6 +21,8 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::contract::Policy;
+
 const LIMITS_JSON: &str = include_str!("handler-limits.json");
 
 static LIMITS: LazyLock<Vec<Limit>> =
@@ -96,15 +98,49 @@ pub fn refusals(request: &Map<String, Value>) -> Vec<String> {
     refusals_with_extra_length(request, 0)
 }
 
+/// The native size check replaces only the legacy length check. Keep the
+/// other handler limits exactly as before.
+pub fn session_refusals(request: &Map<String, Value>, policy: &Policy) -> Vec<String> {
+    refusals_with_length(
+        request,
+        0,
+        super::native_provenance_footer(policy, super::item_type(request)).is_none(),
+    )
+}
+
+/// Body capacity after replacing the generated reserve's attribution.
+pub fn native_body_limit(output: &str, template: &str) -> usize {
+    let limit = LIMITS
+        .iter()
+        .find(|limit| limit.output == "add_comment" && matches!(limit.measure, Measure::Length))
+        .expect("the generated add_comment body limit");
+    limit
+        .max
+        .saturating_sub(crate::apply::publish::configured_body_reserve(
+            output,
+            template,
+            limit.footer,
+        ))
+}
+
 /// Like [`refusals`], with an additional native-only suffix in UTF-16 units.
 pub(super) fn refusals_with_extra_length(
     request: &Map<String, Value>,
     extra: usize,
 ) -> Vec<String> {
+    refusals_with_length(request, extra, true)
+}
+
+fn refusals_with_length(
+    request: &Map<String, Value>,
+    extra: usize,
+    check_length: bool,
+) -> Vec<String> {
     let output = request.get("type").and_then(Value::as_str);
     LIMITS
         .iter()
         .filter(|limit| Some(limit.output.as_str()) == output)
+        .filter(|limit| check_length || !matches!(limit.measure, Measure::Length))
         .filter_map(|limit| {
             let written = limit.measure.of(request.get(&limit.field)?)?;
             let footer = limit.footer

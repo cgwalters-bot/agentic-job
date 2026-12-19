@@ -156,7 +156,7 @@ pub enum Command {
         /// read it, which its result must name
         #[arg(long, value_name = "FILE")]
         pull_request: Option<PathBuf>,
-        /// The trusted policy, required for draft classifier reviews
+        /// The trusted policy for the footer reserve, required for draft classifier reviews
         #[arg(long, value_name = "FILE")]
         policy: Option<PathBuf>,
         /// Where a refusal is written as check's report, `{ok, errors}`
@@ -259,7 +259,10 @@ impl Command {
                         .classifier
                         .then(|| {
                             let bound = classifier::Bound::of_pull(&pull)?;
-                            let budget = classifier_budget(&env, &bound, policy.as_deref())?;
+                            let footer = read_provenance_footer(policy.as_deref().context("A draft classifier review needs --policy")?)?;
+                            let budget = classifier_budget(&env, &bound, footer.as_deref())?;
+                            let minimum = classifier::minimum_result(&bound)?.len();
+                            ensure!(minimum <= budget, "The smallest draft classifier result needs {minimum} bytes, but the review trailer leaves a budget of {budget} bytes");
                             Ok::<_, anyhow::Error>(classifier::task(&bound, budget))
                         })
                         .transpose()?;
@@ -311,9 +314,22 @@ impl Command {
                 };
                 let checked = read_output(collected).and_then(|output| {
                     let labels = review_label_bound(command_env)?;
+                    ensure!(
+                        bound.is_none() || policy.is_some(),
+                        "A draft classifier review needs --policy"
+                    );
+                    let policy = policy.as_deref().map(load_policy).transpose()?;
                     let budget = bound
                         .as_ref()
-                        .map(|bound| classifier_budget(command_env, bound, policy.as_deref()))
+                        .map(|bound| {
+                            classifier_budget(
+                                command_env,
+                                bound,
+                                policy
+                                    .as_ref()
+                                    .and_then(|policy| policy.provenance_footer.as_deref()),
+                            )
+                        })
                         .transpose()?;
                     let verdict = verdict::check_scoped(
                         &output,
@@ -321,6 +337,9 @@ impl Command {
                         budget,
                         &command_env("REVIEW_REPO"),
                         &labels,
+                        policy.as_ref().and_then(|policy| {
+                            safe_outputs::check::native_provenance_footer(policy, "add_comment")
+                        }),
                     )?;
                     if let (Some(bound), Some(_)) = (&bound, verdict) {
                         ensure!(
@@ -428,22 +447,24 @@ const POLICY_FILE: &str = "policy.json";
 
 /// Read attribution from the trusted policy, not the accepted agent output.
 fn read_provenance_footer(path: &Path) -> Result<Option<String>> {
-    Ok(<crate::policy::Policy as crate::policy::Load>::load(path)?.provenance_footer)
+    Ok(load_policy(path)?.provenance_footer)
+}
+
+fn load_policy(path: &Path) -> Result<crate::policy::Policy> {
+    <crate::policy::Policy as crate::policy::Load>::load(path)
 }
 
 fn classifier_budget(
     env: &dyn Fn(&str) -> String,
     bound: &classifier::Bound,
-    policy: Option<&Path>,
+    footer: Option<&str>,
 ) -> Result<usize> {
-    let footer =
-        read_provenance_footer(policy.context("A draft classifier review needs --policy")?)?;
     let run = submit::Run {
         repo: bound.repository.clone(),
         pull: bound.pr,
         head: bound.head.clone(),
     };
-    submit::classifier_budget(env, &run, footer.as_deref())
+    submit::classifier_budget(env, &run, footer)
 }
 
 /// The policy job's event step: the decision, narrowed where the run is a

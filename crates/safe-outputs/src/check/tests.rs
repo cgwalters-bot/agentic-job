@@ -947,6 +947,28 @@ fn own_author_comments_only_on_its_pull_request() {
             assert!(report.errors.iter().any(|error| error.starts_with("E006:")));
         }
     }
+    let template = format!("> 🦀 {}", "{run_url} ".repeat(42).trim_end());
+    let configured = handler_limits::native_body_limit(ADD_COMMENT, &template)
+        - verified_push_note(&"a".repeat(40)).len();
+    assert!(configured < budget);
+    to_seven.provenance_footer = Some(template);
+    for extra in [0, 1] {
+        let mut comment = item.clone();
+        comment["body"] = json!(format!(
+            "{}{}",
+            "🦀".repeat(configured / 2),
+            "é".repeat(configured % 2 + extra)
+        ));
+        let report = with(vec![push(), comment]).check(&to_seven);
+        assert_eq!(report.errors.is_empty(), extra == 0, "{:?}", report.errors);
+        if extra != 0 {
+            assert!(
+                report.errors[0].contains("configured provenance footer"),
+                "{:?}",
+                report.errors
+            );
+        }
+    }
 }
 
 /// The bounds' `[provenance] footer` is the caller's attribution policy,

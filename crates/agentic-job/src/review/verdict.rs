@@ -209,7 +209,7 @@ pub(super) fn inline_section<'a>(items: impl IntoIterator<Item = &'a Value>) -> 
 #[cfg(test)]
 pub fn check_outputs(output: &Value, number: &str, classifier: bool) -> Result<Option<Verdict>> {
     let budget = classifier.then_some(classifier::MAX_COMMENT_BYTES);
-    check_scoped(output, number, budget, "", &Value::Null)
+    check_scoped(output, number, budget, "", &Value::Null, None)
 }
 
 /// The caller's existing add_labels bound, never agent-supplied configuration.
@@ -219,6 +219,7 @@ pub(crate) fn check_scoped(
     classifier_budget: Option<usize>,
     repo: &str,
     label_bound: &Value,
+    native_footer: Option<&str>,
 ) -> Result<Option<Verdict>> {
     let Some(number) = positive(&Value::String(number.to_owned())) else {
         bail!("Review target must be a pull request number");
@@ -226,6 +227,7 @@ pub(crate) fn check_scoped(
     let Some(comment) = check_shape(output, Some(number))? else {
         return Ok(None);
     };
+    check_body_length(&comment.folded, native_footer)?;
     if let Some(label) = comment.label {
         ensure!(
             classifier_budget.is_none(),
@@ -269,15 +271,20 @@ pub(crate) fn check_scoped(
 
 /// Handback checks the common rules even without a target. In that case
 /// it cannot tell an ordinary review from a draft classifier review.
-pub(crate) fn check_handback(output: &Value, number: Option<u64>) -> Result<()> {
+pub(crate) fn check_handback(
+    output: &Value,
+    number: Option<u64>,
+    native_footer: Option<&str>,
+) -> Result<()> {
     ensure!(
         number.is_none_or(|n| (1..=MAX_SAFE_INTEGER).contains(&n)),
         "Review target must be a pull request number"
     );
-    if let Some(comment) = check_shape(output, number)?
-        && number.is_some()
-    {
-        classifier::refuse(&comment.folded)?;
+    if let Some(comment) = check_shape(output, number)? {
+        check_body_length(&comment.folded, native_footer)?;
+        if number.is_some() {
+            classifier::refuse(&comment.folded)?;
+        }
     }
     Ok(())
 }
@@ -371,10 +378,6 @@ fn check_shape(output: &Value, number: Option<u64>) -> Result<Option<CheckedComm
         bail!("Review comment must start with VERDICT: APPROVE or VERDICT: CHANGES");
     };
     let folded = format!("{body}{}", inline_section(inline.iter().copied()));
-    ensure!(
-        utf16_len(&folded) <= REVIEW_BODY_MAX,
-        "Review comment and inline comments together must be at most {REVIEW_BODY_MAX} characters"
-    );
     Ok(Some(CheckedComment {
         verdict,
         body,
@@ -382,6 +385,20 @@ fn check_shape(output: &Value, number: Option<u64>) -> Result<Option<CheckedComm
         has_inline: !inline.is_empty(),
         label,
     }))
+}
+
+fn check_body_length(folded: &str, native_footer: Option<&str>) -> Result<()> {
+    let max = native_footer.map_or(REVIEW_BODY_MAX, |footer| {
+        REVIEW_BODY_MAX.min(safe_outputs::check::handler_limits::native_body_limit(
+            "add_comment",
+            footer,
+        ))
+    });
+    ensure!(
+        utf16_len(folded) <= max,
+        "Review comment and inline comments together must be at most {max} characters"
+    );
+    Ok(())
 }
 
 /// The verdict BODY's first line names, if it is one line naming one.
@@ -428,6 +445,30 @@ mod tests {
 
     fn comment(body: &str) -> Value {
         json!({"type": "add_comment", "body": body})
+    }
+
+    #[test]
+    fn a_folded_verdict_reserves_the_native_footer() {
+        let template = format!("> 🦀 {}", "{run_url} ".repeat(42).trim_end());
+        let budget =
+            safe_outputs::check::handler_limits::native_body_limit("add_comment", &template);
+        assert!(budget < REVIEW_BODY_MAX);
+        let heading = "VERDICT: CHANGES\n";
+        let finding = json!({"type": REVIEW_COMMENT, "path": "src/lib.rs", "line": 1, "body": "é"});
+        let room = budget - heading.len() - utf16_len(&inline_section([&finding]));
+        for extra in [0, 1] {
+            let body = format!(
+                "{heading}{}{}",
+                "🦀".repeat(room / 2),
+                "é".repeat(room % 2 + extra)
+            );
+            let output = json!({"items": [comment(&body), finding]});
+            assert!(check_outputs(&output, "147", false).is_ok());
+            assert_eq!(
+                check_scoped(&output, "147", None, "", &Value::Null, Some(&template)).is_ok(),
+                extra == 0
+            );
+        }
     }
 
     #[test]

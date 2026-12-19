@@ -5519,12 +5519,14 @@ fn refusals_reach_the_conclusion_comment() {
             // No comment is no verdict: the binary writes the report the
             // refusal step reads, and fails the step before its output.
             let output = dir.path().join("verdict-output");
+            std::os::unix::fs::symlink(BIN, dir.path().join("agentic-job")).unwrap();
+            std::fs::write(dir.path().join("policy.json"), json!({"repo":"o/r","clone_url":"https://github.com/o/r","base":"main","kind":"analysis","max_outputs":1,"max_patch_bytes":1024,"safe_outputs":{"add_comment":{"max":1}}}).to_string()).unwrap();
             let verdict = run_step(
                 "check.yml",
                 "Validate the review verdict",
                 dir.path(),
                 &[
-                    ("JOB_DIR", bin_dir()),
+                    ("JOB_DIR", tmp),
                     ("GH_AW_TMP", tmp),
                     ("TARGET", "12"),
                     ("GITHUB_OUTPUT", path(&output)),

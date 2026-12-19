@@ -2164,6 +2164,51 @@ fn footer(run: &Run, triggering: Option<&str>, history: Option<&str>) -> String 
     )
 }
 
+/// Replace the attribution portion of the generated gh-aw reserve, leaving
+/// the allowance for apply's partial-work note and applied marker. Start
+/// with the same hosted GitHub fixture as safe-outputs/validation.mjs.
+pub(crate) fn configured_body_reserve(
+    output: &str,
+    template: &str,
+    default_reserve: usize,
+) -> usize {
+    let id = "9".repeat(20);
+    let mut run = Run {
+        server: "https://github.com".into(),
+        repository: format!("{}/{}", "o".repeat(39), "r".repeat(100)),
+        repository_id: id.clone(),
+        run_id: id.clone(),
+        run_attempt: id.clone(),
+        job: "apply".into(),
+        check_run_id: id.clone(),
+        workflow_id: "agentic-job".into(),
+        workflow_name: "w".repeat(MAX_WORKFLOW_NAME),
+        event_name: String::new(),
+        event: Value::Null,
+        actor: String::new(),
+        links: Links { domains: vec![] },
+        provenance_footer: None,
+    };
+    let history = history_url(&run, &run.repository, "discussions", false);
+    // The generator converts the 20-digit triggering ID to a JS Number.
+    let triggering = format!("#1{}", "0".repeat(id.len()));
+    let default = with_provenance(
+        &run,
+        &format!("\n\n{}", footer(&run, Some(&triggering), Some(&history))),
+    );
+
+    // Hyphens keep the URL length but expand in the execution marker.
+    // GitHub owners cannot have consecutive or leading/trailing hyphens.
+    run.repository = format!("{}o/{}", "o-".repeat(19), "-".repeat(100));
+    run.provenance_footer = Some(template.to_owned());
+    let configured = match output {
+        CREATE_REVIEW_COMMENT | "document" => run.with_visible_footer(""),
+        CLOSE_ISSUE | CLOSE_PULL_REQUEST => format!("\n\n{}\n", footer(&run, None, None)),
+        _ => with_provenance(&run, &format!("\n\n{}", footer(&run, None, None))),
+    };
+    default_reserve.saturating_sub(utf16_len(&default)) + utf16_len(&configured)
+}
+
 /// `stripExecutionProvenance`: BODY without the HTML comments that hold
 /// a reserved marker, end trimmed.
 fn strip_provenance(body: &str) -> String {

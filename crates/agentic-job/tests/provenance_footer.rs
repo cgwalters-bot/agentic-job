@@ -148,8 +148,7 @@ fn github_answer(method: &str, path: &str) -> (u16, Value) {
 
 /// What check makes of requests with the footer configured on GitHub:
 /// text gh-aw's handler would publish is refused naming the output; a
-/// comment routed here passes, as does one within gh-aw's reserve, with
-/// or without the key.
+/// comment routed here passes, as does one within the applicable reserve.
 #[test]
 fn check_refuses_what_could_not_carry_the_footer() {
     let check_run = json!({"type": "create_check_run", "name": "verdict", "conclusion": "neutral",
@@ -166,14 +165,48 @@ fn check_refuses_what_could_not_carry_the_footer() {
     );
 
     let short = json!({"type": "add_comment", "body": "Done."});
-    let long = json!({"type": "add_comment", "body": "x".repeat(63_000)});
     for footer in [Some(FOOTER), None] {
+        // The configured reserve includes the longest rendered execution
+        // marker; the pre-existing no-footer case still admits 63,000.
+        let units = if footer.is_some() { 62_000 } else { 63_000 };
+        let long = json!({"type": "add_comment", "body": "x".repeat(units)});
         let run = Run::new("github", "https://github.com", footer);
         for comment in [&short, &long] {
             let report = run.check(std::slice::from_ref(comment));
             assert_eq!(report["errors"], json!([]), "{footer:?}: {report}");
         }
     }
+}
+
+#[test]
+fn native_footer_boundary_includes_the_rendered_execution_marker() {
+    let template = format!("> 🦀 {}", "{run_url} ".repeat(42).trim_end());
+    let run = Run::new("github", "https://github.com", Some(&template));
+    let limit = safe_outputs::check::handler_limits::native_body_limit("add_comment", &template);
+    let exact = format!("{}{}", "🦀".repeat(limit / 2), "é".repeat(limit % 2));
+    for body in [exact.clone(), format!("{exact}é")] {
+        let report = run.check(&[json!({"type":"add_comment", "body":body})]);
+        assert_eq!(report["ok"], body == exact, "{:?}", report["errors"]);
+    }
+
+    // The longest hosted URL can expand further when serialized into the
+    // execution marker. Count the escapes independently of the reserve.
+    let repo = format!("{}o/r{}", "o-".repeat(19), "-".repeat(99));
+    let url = format!("https://github.com/{repo}/actions/runs/{}", "9".repeat(20));
+    let footer = template.replace("{run_url}", &url);
+    let marker = format!(
+        "<!-- gh-aw-agentic-workflow: {}, id: {}, workflow_id: agentic-job, run: {url} -->",
+        "w".repeat(100),
+        "9".repeat(20)
+    );
+    let execution = json!({"version":1, "repo_id":"9".repeat(20), "repository":repo,
+        "aw_workflow_id":"agentic-job", "run_id":"9".repeat(20), "run_attempt":"9".repeat(20),
+        "run_url":url, "publishing_job":{"key":"apply", "check_run_id":"9".repeat(20)}})
+    .to_string()
+    .replace('-', r"\u002d");
+    let published =
+        format!("{exact}\n\n{footer}\n\n{marker}\n<!-- gh-aw-execution: {execution} -->");
+    assert!(published.encode_utf16().count() <= 65_536);
 }
 
 /// What GitHub receives from `publish`: the comment ends with the footer,
