@@ -264,7 +264,8 @@ status. Run those commands in the consumer's event context so they recheck
 the live head before writing. Real reviews bind the exact commit; comment
 fallbacks name it, and the `review` status is written only when the same PR
 is the sole open one at that commit. GitHub does not make the live check and
-publication atomic.
+publication atomic. See the [threat model](../THREAT_MODEL.md#notifier-review-attribution)
+for the remaining attribution risk.
 
 ## Dispatched reviews
 
