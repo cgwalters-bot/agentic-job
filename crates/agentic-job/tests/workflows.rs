@@ -296,7 +296,7 @@ fn scripted_comments_negative_verification_detects_publication() {
 }
 
 #[test]
-fn javascript_ratchet_allows_only_named_corpus_harnesses() {
+fn javascript_ratchet_allows_only_named_files() {
     let doc = definition("ci.yml");
     let script = doc["jobs"]["javascript"]["steps"]
         .as_vec()
@@ -339,6 +339,17 @@ fn javascript_ratchet_allows_only_named_corpus_harnesses() {
             "crates/agentic-job/tests/corpus/handlers.test.mjs",
             true,
             true,
+        ),
+        (
+            "crates/agentic-job/src/run/opencode-foreground.js",
+            false,
+            true,
+        ),
+        ("crates/agentic-job/src/run/other.js", false, false),
+        (
+            "crates/agentic-job/src/run/opencode-foreground.js/extra.js",
+            false,
+            false,
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();

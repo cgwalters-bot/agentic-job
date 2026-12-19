@@ -78,8 +78,9 @@ output admission, not host isolation or publication.
 ## Code conventions
 
 - New logic goes in Rust. CI's `javascript` job lets JavaScript outside
-  `.github/actions/` and the corpus harness files it names only shrink. Keep
-  that allowance and the
+  `.github/actions/`, the corpus harness files it names and
+  `crates/agentic-job/src/run/opencode-foreground.js`, the managed opencode 2.x plugin that keeps
+  shell calls in the foreground, only shrink. Keep the harness allowance and the
   [pinned upstream parity drivers](safe-outputs.md#upstream-javascript-disposition)
   with their coverage until trusted caller evidence supports removing them;
   they do not meet the 1.0 no-JavaScript bar.

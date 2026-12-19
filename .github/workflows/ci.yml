@@ -229,12 +229,15 @@ jobs:
   # JavaScript outside the allowlist may only shrink: new logic goes in the
   # Rust binary. A change fails if it adds a .js, .mjs, .cjs or .ts file
   # (or its .mts/.cts form) anywhere but .github/actions/, whose
-  # probes must be JS to stand in for a third-party action, and the three
-  # named corpus harness files, or if it grows the line count outside them.
-  # Exact harness paths prevent unrelated JS from hiding in that directory.
+  # probes must be JS to stand in for a third-party action, the three
+  # named corpus harness files and the managed opencode plugin, or if it
+  # grows the line count outside them.
+  # Exact paths prevent unrelated JS from hiding in those directories.
   # collect.cjs/handlers.test.mjs drive the pinned upstream collector/handlers;
   # corpus.test.mjs stays temporarily until tracker#1455 enables safe deletion.
   # validation.mjs extracts upstream rules/limits and remains subject to shrinkage.
+  # opencode-foreground.js is the managed opencode 2.x plugin that keeps
+  # shell calls in the foreground.
   # Probe github-script steps and CI's apply-guard rerun exercise actual upstream
   # scripts; preserve them, not replacement handlers (see docs/safe-outputs.md).
   # Renames count as an add and a delete. Scripts inline in a
@@ -258,12 +261,12 @@ jobs:
             echo "::error::no base commit to compare with: '$BASE'"; exit 1
           fi
           js='[.][cm]?[jt]s$'
-          allowed='^([.]github/actions/|crates/agentic-job/tests/corpus/(corpus[.]test[.]mjs|handlers[.]test[.]mjs|collect[.]cjs)$)'
+          allowed='^([.]github/actions/|crates/agentic-job/tests/corpus/(corpus[.]test[.]mjs|handlers[.]test[.]mjs|collect[.]cjs)$|crates/agentic-job/src/run/opencode-foreground[.]js$)'
           # -z, so git does not quote a name with a tab or non-ASCII byte
           # (which would end it in `"`); a newline in one becomes `?`.
           added=$(git diff -z --no-renames --diff-filter=A --name-only "$BASE" HEAD | tr '\0\n' '\n?' | grep -iE "$js" | grep -vE "$allowed" || true)
           if [ -n "$added" ]; then
-            sed 's/^/::error::adds a JavaScript file outside .github\/actions\/ and the three named corpus harness files: /' <<< "$added"
+            sed 's/^/::error::adds a JavaScript file outside .github\/actions\/, the three named corpus harness files and the opencode plugin: /' <<< "$added"
             exit 1
           fi
           growth=$(git diff -z --no-renames --numstat "$BASE" HEAD | tr '\0\n' '\n?' |
