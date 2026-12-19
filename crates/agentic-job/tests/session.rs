@@ -773,6 +773,7 @@ fn try_run(
                 Vec::new()
             },
             max_repeats: setup.max_repeats,
+            ..Limits::default()
         },
         requests: (setup.count_requests || setup.unavailable_count).then_some(requests),
         rate_limit: setup.observe_rate_limits.then_some(rate_rx),

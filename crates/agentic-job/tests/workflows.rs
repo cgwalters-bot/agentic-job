@@ -4192,6 +4192,82 @@ fn policy_config_uses_its_own_binary_and_host_config_keeps_user_mode() {
     );
 }
 
+/// A binary that SOURCE_BUILD_COMMIT selects may predate
+/// `--uncapped-agents`: the step must not pass it one, and gives opencode
+/// the 1.x pin such a binary has. This one gets the pin by the request cap.
+#[test]
+fn policy_config_keeps_binaries_without_uncapped_agents() {
+    const CLAUDE: &str = "@agentclientprotocol/claude-agent-acp@0.88.0";
+    const OPENCODE: &str = "@opencode/cli@2.6.4";
+    const OPENCODE_1: &str = "opencode-ai@1.18.35";
+    let policy = definition("policy.yml");
+    let env = &named_step(&policy, "Write the configuration")["env"];
+    for (agent, pin) in [("claude", CLAUDE), ("opencode", OPENCODE)] {
+        assert!(
+            env["AGENTS"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("'{agent}' && '{pin}'"))
+        );
+    }
+    assert!(
+        env["UNCAPPED_AGENTS"]
+            .as_str()
+            .unwrap()
+            .contains(OPENCODE_1)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("bin")).unwrap();
+    let legacy = "#!/bin/bash\n\
+        for arg in \"$@\"; do\n\
+        [[ $arg != --uncapped-agents ]] || { echo \"unexpected argument '$arg'\" >&2; exit 2; }\n\
+        done\n\
+        [[ $2 != --help ]] || { echo 'Usage: agentic-job config [OPTIONS]'; exit 0; }\n\
+        printf '%s\\n' \"$@\"\n";
+    let budget = [("BUDGET", "100"), ("MAX_REQUESTS", "")];
+    let capped = [("BUDGET", "100"), ("MAX_REQUESTS", "150")];
+    for (current, agent, agents, uncapped, limits, expected) in [
+        (false, "claude", CLAUDE, "", &capped, CLAUDE),
+        (false, "opencode", OPENCODE, OPENCODE_1, &capped, OPENCODE_1),
+        (true, "claude", CLAUDE, "", &budget, CLAUDE),
+        (true, "opencode", OPENCODE, OPENCODE_1, &capped, OPENCODE),
+        (true, "opencode", OPENCODE, OPENCODE_1, &budget, OPENCODE_1),
+    ] {
+        let bin = dir.path().join("bin/agentic-job");
+        let _ = std::fs::remove_file(&bin);
+        if current {
+            std::fs::copy(BIN, &bin).unwrap();
+        } else {
+            executable(&bin, legacy);
+        }
+        let mut env = vec![
+            ("JOB_DIR", path(dir.path())),
+            ("AGENT", agent),
+            ("MODEL", "m"),
+            ("REPO", "example/repo"),
+            ("TIMEOUT", "15"),
+            ("URL", "http://127.0.0.1:9"),
+            ("REGISTER", "github-oidc"),
+            ("AUDIENCE", "test"),
+            ("AGENTS", agents),
+            ("UNCAPPED_AGENTS", uncapped),
+        ];
+        env.extend(limits);
+        let result = run_step("policy.yml", "Write the configuration", dir.path(), &env);
+        assert!(result.status.success(), "{agent} {result:?}");
+        let config = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        if current {
+            let config = agentic_job::config::Config::parse(&config).unwrap();
+            assert_eq!(config.setup.agents, [expected], "{agent} {limits:?}");
+        } else {
+            assert!(
+                config.contains(&format!("\nsetup.agents={expected}\n")),
+                "{config}"
+            );
+        }
+    }
+}
+
 #[test]
 fn caller_network_credentials_are_spent_before_the_agent() {
     let network = "./.github/agentic-job/network";

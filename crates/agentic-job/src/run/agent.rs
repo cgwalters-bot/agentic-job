@@ -168,6 +168,8 @@ pub(super) fn claude_switches(
 /// What keeps opencode 2.x's shell commands in the foreground, so that
 /// the model reads how each ended before its turn does.
 const OPENCODE_FOREGROUND_PLUGIN: &str = include_str!("opencode-foreground.js");
+/// The plugin's line that holds its limit, in seconds, as written.
+const OPENCODE_FOREGROUND_LIMIT: &str = "const LIMIT_SECONDS = 2400;";
 
 /// Keys of opencode's configuration that choose where inference goes.
 const OPENCODE_PROVIDER_KEYS: &[&str] = &["provider", "enabled_providers", "disabled_providers"];
@@ -1061,6 +1063,29 @@ fn opencode_foreground(configuration: &mut Configuration, foreground_only: bool)
         })?;
     plugins.push(json!(OPENCODE_FOREGROUND_ENTRY));
     *file = pretty(&Value::Object(config));
+    Ok(())
+}
+
+/// Sets the foreground plugin in CONFIGURATION, if it has one, to stop a
+/// shell command after SECONDS (`limits.foreground-minutes`), or never
+/// for zero.
+pub fn opencode_foreground_limit(configuration: &mut Configuration, seconds: u64) -> Result<()> {
+    let Some(plugin) = configuration
+        .files
+        .iter_mut()
+        .find(|file| file.path == OPENCODE_FOREGROUND_FILE)
+        .and_then(|file| file.content.as_mut())
+    else {
+        return Ok(());
+    };
+    ensure!(
+        plugin.matches(OPENCODE_FOREGROUND_LIMIT).count() == 1,
+        "the opencode foreground plugin has no single {OPENCODE_FOREGROUND_LIMIT:?}"
+    );
+    *plugin = plugin.replace(
+        OPENCODE_FOREGROUND_LIMIT,
+        &format!("const LIMIT_SECONDS = {seconds};"),
+    );
     Ok(())
 }
 
@@ -2268,6 +2293,16 @@ mod tests {
         }
         let err = generated(true, &opencode_source(r#", "plugins": "./mine""#)).unwrap_err();
         assert!(err.to_string().contains("must be a list"), "{err:#}");
+        for seconds in [0, 60, 2400] {
+            let mut got = generated(true, &Source::default()).unwrap();
+            opencode_foreground_limit(&mut got, seconds).unwrap();
+            let plugin = file(&got, OPENCODE_FOREGROUND_FILE).unwrap();
+            assert!(plugin.contains(&format!("\nconst LIMIT_SECONDS = {seconds};\n")));
+        }
+        let mut listening = generated(false, &Source::default()).unwrap();
+        let before = listening.clone();
+        opencode_foreground_limit(&mut listening, 60).unwrap();
+        assert_eq!(listening, before);
     }
 
     #[test]

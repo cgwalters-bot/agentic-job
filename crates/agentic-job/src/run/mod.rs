@@ -1195,6 +1195,7 @@ impl Plan {
             &source,
             &self.agent.context_windows,
         )?;
+        agent::opencode_foreground_limit(&mut configuration, self.limits.foreground_s)?;
         if self.agent.require_model {
             agent::require_model(self.kind, &mut configuration, &source)?;
         }

@@ -28,6 +28,9 @@ use crate::config;
 /// One AIC is a hundredth of a dollar.
 pub const AIC_PER_USD: f64 = 100.0;
 const SECONDS_PER_MINUTE: u64 = 60;
+/// `limits.foreground-minutes` when it is not set, or one less than the
+/// run's timeout if that is shorter.
+const DEFAULT_FOREGROUND_MINUTES: u64 = 40;
 
 /// What stops a session. `harness.json` records it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -52,6 +55,11 @@ pub struct Limits {
     /// the agent is told to change approach; one more has it hand back.
     #[serde(default)]
     pub max_repeats: Option<usize>,
+    /// How long one shell command may run in the foreground, for the
+    /// agents that stop it themselves (`agent::opencode_foreground_limit`);
+    /// zero for none. The session never sees it.
+    #[serde(skip)]
+    pub foreground_s: u64,
 }
 
 impl Limits {
@@ -100,6 +108,18 @@ impl Limits {
             REPEATS.start(),
             REPEATS.end()
         );
+        let foreground_minutes = match limits.foreground_minutes {
+            0 => DEFAULT_FOREGROUND_MINUTES.min(limits.timeout_minutes - 1),
+            minutes => {
+                ensure!(
+                    minutes < limits.timeout_minutes,
+                    "limits.foreground-minutes ({minutes}) must be less than limits.timeout-minutes \
+                     ({}), so that the agent hears that a command was stopped while it can still act",
+                    limits.timeout_minutes
+                );
+                minutes
+            }
+        };
         Ok(Self {
             timeout_s,
             // Exact below 2^53, far beyond any budget.
@@ -112,6 +132,8 @@ impl Limits {
                 .context("limits.max-worker-tasks is out of range")?,
             worker_subagents: Vec::new(),
             max_repeats,
+            // Below timeout_s, which did not overflow.
+            foreground_s: foreground_minutes * SECONDS_PER_MINUTE,
         })
     }
 
@@ -585,7 +607,13 @@ mod tests {
             max_requests,
             max_tasks,
             max_repeats: None,
+            foreground_s: 2400,
             ..Limits::default()
+        };
+        let foreground = |timeout_s, foreground_s| Limits {
+            timeout_s,
+            foreground_s,
+            ..capped(None, None, None)
         };
         let cases: &[(&str, Result<Limits, &str>)] = &[
             (
@@ -625,6 +653,22 @@ mod tests {
             (
                 "[limits]\ntimeout-minutes = 75\nuncapped = true\nmax-repeats = 18446744073709551615",
                 Err("between 2 and 100"),
+            ),
+            (
+                "[limits]\ntimeout-minutes = 75\nuncapped = true\nforeground-minutes = 74",
+                Ok(foreground(4500, 4440)),
+            ),
+            (
+                "[limits]\ntimeout-minutes = 30\nuncapped = true",
+                Ok(foreground(1800, 1740)),
+            ),
+            (
+                "[limits]\ntimeout-minutes = 1\nuncapped = true",
+                Ok(foreground(60, 0)),
+            ),
+            (
+                "[limits]\ntimeout-minutes = 75\nuncapped = true\nforeground-minutes = 75",
+                Err("must be less than limits.timeout-minutes (75)"),
             ),
             // No table at all is not an unlimited run.
             ("", Err("needs a timeout")),

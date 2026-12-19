@@ -142,6 +142,7 @@ provisioning a runner, or [interactive sessions](interactive.md) to join a run.
 | `max-tasks` | Delegated tasks: subagent calls, and OpenCode 2.x's child sessions that none of the agent's calls started. With [named workers](skills.md#worker-subagents), their calls count separately under `max-worker-tasks`. |
 | `max-worker-tasks` | Tasks addressed to configured workers. Workers also require `max-requests`; the lead agent's reported cost can omit worker usage. |
 | `max-repeats` | Warning threshold for consecutive completed calls with identical tool, input and result (2–100; off by default). If two more identical calls follow, the harness asks for hand-back, even on adapters that don't receive the warning. Unchanged polling results count too. |
+| `foreground-minutes` | How long one OpenCode 2.x shell command may run in a run without a listening session before it is stopped, and the agent told so in the call's result (40 by default, or one less than `timeout-minutes` if that is shorter, which leaves a 1-minute run none; must be less than `timeout-minutes`). It bounds each command, not the time left in the run, and a process the command started that ignores SIGTERM can outlive it. It needs coreutils' `timeout` and a POSIX shell; without them commands run with no limit. See [the sandbox](sandbox.md). |
 | `uncapped` | Set to `true` only when deliberately running without either `max-requests` or `budget`. A timeout is still required. |
 
 Set at least one of `max-requests` and `budget` unless you opt out with

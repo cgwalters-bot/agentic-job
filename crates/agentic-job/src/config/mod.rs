@@ -297,6 +297,10 @@ pub struct Limits {
     /// Identical tool calls in a row before the agent is told to change
     /// approach, and then asked to hand back; zero for no limit.
     pub max_repeats: u64,
+    /// How long one shell command of opencode 2.x may run in a run
+    /// without a listening session before it is stopped in the
+    /// foreground; less than `timeout-minutes`. Zero for the default.
+    pub foreground_minutes: u64,
     /// In AIC, hundredths of a dollar, of the cost the agent reports.
     pub budget: u64,
     /// Asks for a run with neither `max-requests` nor `budget`.

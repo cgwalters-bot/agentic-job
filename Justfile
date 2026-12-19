@@ -209,9 +209,9 @@ claude-acp-test:
 
 # Both pinned opencodes in a run without a listening session, against a
 # loopback stub: 2.x's shell commands must hand back their exit status in
-# the foreground, and 1.x must start as before (tests/opencode.rs). About
-# 25 seconds with a warm build. Needs bubblewrap and the registry; no npm
-# or model key.
+# the foreground, or say they were stopped at the run's foreground limit,
+# and 1.x must start as before (tests/opencode.rs). About 90 seconds with
+# a warm build. Needs bubblewrap and the registry; no npm or model key.
 opencode-acp-test:
     #!/usr/bin/env bash
     set -euo pipefail

@@ -8,8 +8,10 @@
 //! there that asked for it; the run's plugin keeps the first in the
 //! foreground and refuses the second (`run/opencode-foreground.js`). A
 //! 1-second timeout stands in for the 2-minute default: the same timer
-//! moves either. 1.x, which the workflow installs for a run without a
-//! request cap, must start as quickly with the same configuration.
+//! moves either. A command that outlives the run's foreground limit, a
+//! minute here, is stopped there and says so. 1.x, which the workflow
+//! installs for a run without a request cap, must start as quickly with
+//! the same configuration.
 //!
 //! Neither reaches npm's registry: a plugin opencode loads can make it
 //! install a package first.
@@ -34,19 +36,38 @@ const MAX_BODY: usize = 8 << 20;
 /// out of its reach.
 const DEAD_PROXY: &str = "http://127.0.0.1:1";
 
-/// What the model asks for, one call a turn, and the exit status each
-/// command must hand back: one that outlives its timeout, and one that
-/// asks for the background, is refused and never creates MARKER.
-fn calls(marker: &Path) -> [(Value, Option<i32>); 2] {
+/// The run's `limits.foreground-minutes`.
+const FOREGROUND_MINUTES: u64 = 1;
+
+/// What the model asks for, one call a turn, the exit status each command
+/// must hand back, and what its result must say: one that outlives its
+/// timeout; one that asks for the background, is refused and never
+/// creates MARKER; and one that outlives the foreground limit, which
+/// coreutils' timeout ends, with a kill since it ignores SIGTERM.
+fn calls(marker: &Path) -> [Call; 3] {
     let touch = format!("touch {}; exit 9", marker.display());
     [
         (
             json!({"command": "sleep 3; exit 7", "timeout": 1000}),
             Some(7),
+            None,
         ),
-        (json!({"command": touch, "background": true}), None),
+        (
+            json!({"command": touch, "background": true}),
+            None,
+            Some("Background commands are off"),
+        ),
+        (
+            json!({"command": format!("trap '' TERM; exec sleep {}", FOREGROUND_MINUTES * 60 + 60)}),
+            Some(137),
+            Some("stopped this command at the run's foreground limit of 1 minute"),
+        ),
     ]
 }
+
+/// A call's arguments, the exit status it must hand back, and text its
+/// result must hold.
+type Call = (Value, Option<i32>, Option<&'static str>);
 
 fn checked(command: &mut Command) -> Output {
     let output = command.output().unwrap();
@@ -82,7 +103,7 @@ fn run_opencode(root: &Path, prefix: &Path, home: &Path, url: &str) -> Output {
     let config = format!(
         "[agent]\nname = 'opencode'\nmodel = 'stub'\n\
          [host]\nenv = {{ PATH = {path:?}, HTTPS_PROXY = {DEAD_PROXY:?}, HTTP_PROXY = {DEAD_PROXY:?}, \
-         NO_PROXY = '127.0.0.1' }}\n[limits]\ntimeout-minutes = 2\nuncapped = true\n\
+         NO_PROXY = '127.0.0.1' }}\n[limits]\ntimeout-minutes = 3\nforeground-minutes = {FOREGROUND_MINUTES}\nuncapped = true\n\
          [egress]\nproxy = false\n[inference]\nurl = {url:?}\nregister = 'token-file'\ntoken-file = {token:?}\n"
     );
     for (name, contents) in [
@@ -232,7 +253,7 @@ fn pinned_opencode_keeps_commands_in_the_foreground() {
     // Each call's result reaches the model's next request, final: with
     // the command's exit status, or refused, and never with the shell ID
     // opencode gives a command it moved to the background.
-    for (n, (_, exit)) in calls.iter().enumerate() {
+    for (n, (_, exit, says)) in calls.iter().enumerate() {
         let result = turns
             .get(n + 1)
             .and_then(|input| {
@@ -249,6 +270,9 @@ fn pinned_opencode_keeps_commands_in_the_foreground() {
         );
         if let Some(exit) = exit {
             assert!(text.contains(&format!("Exit code: {exit}")), "{text}");
+        }
+        if let Some(says) = says {
+            assert!(text.contains(says), "call {n}: {text}");
         }
         assert!(!text.contains("shell ID"), "{text}");
     }
@@ -276,7 +300,7 @@ fn pinned_opencode_1_starts_with_the_same_configuration() {
 
 /// A run of OPENCODE in ROOT whose model makes CALLS: its output, and the
 /// input of each of the model's turns.
-fn session(opencode: &str, root: &Path, calls: &[(Value, Option<i32>)]) -> (Output, Vec<Value>) {
+fn session(opencode: &str, root: &Path, calls: &[Call]) -> (Output, Vec<Value>) {
     // pinned-agents installs PREFIX/bin/opencode, a link into PREFIX.
     let prefix = Path::new(opencode).parent().unwrap().parent().unwrap();
     let prefix = std::fs::canonicalize(prefix).unwrap();
@@ -285,7 +309,7 @@ fn session(opencode: &str, root: &Path, calls: &[(Value, Option<i32>)]) -> (Outp
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let stub = Arc::new(Stub {
-        calls: calls.iter().map(|(input, _)| input.to_string()).collect(),
+        calls: calls.iter().map(|(input, ..)| input.to_string()).collect(),
         turns: Mutex::default(),
     });
     let stop = Arc::new(AtomicBool::new(false));
