@@ -25,7 +25,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -941,8 +940,9 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
             ("AUDIENCE", "inert-audience".to_owned()),
             ("FORGEJO_RUN_NUMBER", "1".to_owned()),
         ]);
-        let before = (issuer.connections(), issuer.gets());
+        let before = issuer.stats();
         let (output, _) = run_step(&fixture, "publish", "publish", &publish, &env);
+        let after = issuer.stats();
         let stdout = String::from_utf8_lossy(&output.stdout);
         // Past the gate, apply fails on the mock's answers.
         assert!(!output.status.success(), "{server} {request}: {stdout}");
@@ -952,23 +952,32 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
             "{server} {request}: {stdout}"
         );
         if published {
-            assert!(issuer.gets() > before.1);
+            assert!(after.gets > before.gets);
         } else {
-            assert_eq!(issuer.connections(), before.0);
+            assert_eq!(after.connections, before.connections);
         }
         std::fs::remove_dir_all(&publish).unwrap();
     }
-    assert_eq!(clone.connections(), 0);
+    assert_eq!(clone.stats().connections, 0);
 }
 
 const HTTP_FIXTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy, Default)]
+struct LoopbackStats {
+    connections: usize,
+    gets: usize,
+}
+
+enum LoopbackRequest {
+    Stats(Sender<LoopbackStats>),
+    Stop,
+}
+
 /// A loopback fixture that counts complete GET headers and owns its worker.
 struct Loopback {
     url: String,
-    gets: Arc<AtomicUsize>,
-    connections: Arc<AtomicUsize>,
-    stop: Sender<()>,
+    request: Sender<LoopbackRequest>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -991,57 +1000,60 @@ impl Loopback {
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let url = format!("http://{}", socket.local_addr().unwrap());
-        let gets = Arc::new(AtomicUsize::new(0));
-        let connections = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&gets);
-        let accepted = Arc::clone(&connections);
-        let (stop, shutdown) = mpsc::channel();
+        let (request, requests) = mpsc::channel();
         let worker = thread::spawn(move || {
-            while shutdown.try_recv().is_err() {
-                match socket.accept() {
-                    Ok((mut stream, _)) => {
-                        accepted.fetch_add(1, Ordering::SeqCst);
-                        if complete_get(&mut stream) {
-                            let index = counted.fetch_add(1, Ordering::SeqCst);
-                            stream
-                                .set_write_timeout(Some(HTTP_FIXTURE_TIMEOUT))
-                                .unwrap();
-                            reply(index, &mut stream);
+            let mut stats = LoopbackStats::default();
+            loop {
+                let snapshot = match requests.recv_timeout(Duration::from_millis(10)) {
+                    Ok(LoopbackRequest::Stats(snapshot)) => Some(snapshot),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Ok(LoopbackRequest::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                // Drain after receiving the request: even a client that has
+                // already exited can still have a connection queued here.
+                loop {
+                    match socket.accept() {
+                        Ok((mut stream, _)) => {
+                            stats.connections += 1;
+                            if complete_get(&mut stream) {
+                                let index = stats.gets;
+                                stats.gets += 1;
+                                stream
+                                    .set_write_timeout(Some(HTTP_FIXTURE_TIMEOUT))
+                                    .unwrap();
+                                reply(index, &mut stream);
+                            }
                         }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(err) => panic!("loopback accept: {err}"),
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        if !matches!(
-                            shutdown.recv_timeout(Duration::from_millis(10)),
-                            Err(mpsc::RecvTimeoutError::Timeout)
-                        ) {
-                            break;
-                        }
-                    }
-                    Err(err) => panic!("loopback accept: {err}"),
+                }
+                if let Some(snapshot) = snapshot {
+                    let _ = snapshot.send(stats);
                 }
             }
         });
         Self {
             url,
-            gets,
-            connections,
-            stop,
+            request,
             worker: Some(worker),
         }
     }
 
-    fn gets(&self) -> usize {
-        self.gets.load(Ordering::SeqCst)
+    fn stats(&self) -> LoopbackStats {
+        let (send, receive) = mpsc::channel();
+        self.request.send(LoopbackRequest::Stats(send)).unwrap();
+        receive.recv().unwrap()
     }
 
-    fn connections(&self) -> usize {
-        self.connections.load(Ordering::SeqCst)
+    fn gets(&self) -> usize {
+        self.stats().gets
     }
 }
 
 impl Drop for Loopback {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        let _ = self.request.send(LoopbackRequest::Stop);
         let result = self.worker.take().unwrap().join();
         if !thread::panicking() {
             result.unwrap();
@@ -1134,8 +1146,12 @@ fn stock_mirror_discards_partial_download_on_retry() {
 fn stock_mirror_counts_only_complete_gets_and_releases_socket() {
     let mirror = Loopback::serve(Some((RELEASE_CONTENT_TYPE, Arc::from(b"test".as_slice()))));
     let addr = mirror.url.strip_prefix("http://").unwrap().to_owned();
+    // Don't wait for an HTTP response or EOF before taking the snapshot.
+    drop(TcpStream::connect(&addr).unwrap());
+    let stats = mirror.stats();
+    assert_eq!(stats.connections, 1);
+    assert_eq!(stats.gets, 0);
     for (request, count) in [
-        ("", 0),
         ("GET / HTTP/1.1\r\n", 0),
         ("HEAD / HTTP/1.1\r\n\r\n", 0),
         ("GET / HTTP/1.1\rX\r\n\r\n", 0),
@@ -1983,8 +1999,6 @@ const TRIAL_BASE_IMAGE: &str = "docker.io/library/ubuntu@sha256:0d5255be560e2d2d
 
 const TRIAL_IMAGE: &str = "agentic-job-trial:test";
 
-const STOCK_IMAGE: &str = "agentic-job-stock-trial:test";
-
 /// Where the job image holds the bounds, as docs/dispatch.md has it.
 const TRIAL_BOUNDS: &str = "/etc/agentic-job/bounds.toml";
 
@@ -2707,17 +2721,23 @@ impl Drop for Runner {
     }
 }
 
+struct StockRunner<'a> {
+    image: &'a str,
+    pin: &'a str,
+    socket: &'a DockerSocket,
+}
+
 /// Registers a runner for REPO's jobs labelled LABEL, with the throwaway
 /// server's registration SECRET, and starts it in a directory of its own
-/// in DIR. Without a stock image's bounds digest and socket, use a host runner with
-/// the checkout's binary on PATH, as an image's own.
+/// in DIR. Without a stock image, use a host runner with the checkout's
+/// binary on PATH, as an image's own.
 fn runner(
     forge: &Forge,
     dir: &Path,
     repo: &str,
     label: &str,
     secret: &str,
-    stock: Option<(&str, &DockerSocket)>,
+    stock: Option<StockRunner<'_>>,
 ) -> Runner {
     let output = forge.cli(&[
         "forgejo-cli",
@@ -2762,12 +2782,14 @@ fn runner(
     .output()
     .unwrap();
     assert_success("forgejo-runner create-runner-file", &output);
-    let config = match stock {
+    let config = match &stock {
         // Host networking reaches the disposable forge on loopback. Keep
         // the runner's Docker socket out of the job container.
-        Some((pin, _)) => format!(
-            "  labels: [\"{label}:docker://{STOCK_IMAGE}\"]\n  envs:\n    AGENT_BOUNDS_SHA256: \"{pin}\"\n\
-             container:\n  network: host\n  docker_host: '-'\n  force_pull: false\n"
+        Some(stock) => format!(
+            "  labels: [\"{label}:docker://{image}\"]\n  envs:\n    AGENT_BOUNDS_SHA256: \"{pin}\"\n\
+             container:\n  network: host\n  docker_host: '-'\n  force_pull: false\n",
+            image = stock.image,
+            pin = stock.pin,
         ),
         None => format!(
             "  labels: [\"{label}:host\"]\nhost:\n  workdir_parent: {}\n",
@@ -2783,8 +2805,8 @@ fn runner(
     let file = std::fs::File::create(&log).unwrap();
     let mut daemon = command(&["daemon", "--config", "config.yml"]);
     // Use the same local daemon as the image build, without mounting its socket.
-    if let Some((_, socket)) = stock {
-        socket.configure(&mut daemon);
+    if let Some(stock) = stock {
+        stock.socket.configure(&mut daemon);
     }
     let child = daemon
         .stdout(file.try_clone().unwrap())
@@ -3312,9 +3334,19 @@ create_pull_request = {{ max = 1 }}
     put_file(&forge, workflow, &mirrored, "main");
     let stock_bounds = std::fs::read(&bounds).unwrap();
     let socket = DockerSocket::selected(&mut Command::new("docker"));
+    // A cached tag must not let the runner pass if the build used another daemon.
+    let image = format!(
+        "agentic-job-stock-trial:test-{}",
+        dir.path().file_name().unwrap().to_str().unwrap()
+    );
     let mut docker = Command::new("docker");
+    // If the build honors this override, Buildx must fail instead of using
+    // the default builder on the selected socket.
+    docker
+        .env("DOCKER_BUILDKIT", "1")
+        .env("BUILDX_BUILDER", "missing-forgejo-test-builder");
     socket.configure_build(&mut docker);
-    build_trial_image(docker, dir.path(), &stock_bounds, STOCK_IMAGE, false);
+    build_trial_image(docker, dir.path(), &stock_bounds, &image, false);
     let digest = sha256_hex(&stock_bounds);
     let stock_runners = [
         ("stock", "123456789abcdef0123456789abcdef012345678"),
@@ -3330,7 +3362,11 @@ create_pull_request = {{ max = 1 }}
             &dispatch_repo,
             label,
             secret,
-            Some((&digest, &socket)),
+            Some(StockRunner {
+                image: &image,
+                pin: &digest,
+                socket: &socket,
+            }),
         )
     });
     set("PUT", "AGENT_BOUNDS", TRIAL_BOUNDS);
