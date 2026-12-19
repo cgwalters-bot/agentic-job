@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use serde_json::json;
+
 #[allow(clippy::unwrap_used)]
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -96,10 +98,11 @@ fn a_review_is_held_to_the_verdict_rule_in_the_session() {
     git(&repo, &["config", "user.name", "Test"]);
     git(&repo, &["config", "user.email", "test@example.org"]);
     git(&repo, &["commit", "--allow-empty", "-qm", "Base"]);
-    let policy = serde_json::from_value(serde_json::json!({
+    let policy = serde_json::from_value(json!({
         "repo": "example-org/example", "clone_url": "", "base": "main",
-        "kind": "analysis", "max_outputs": 1,
-        "safe_outputs": {"add_comment": {"max": 1}, "noop": {"max": 1}},
+        "kind": "analysis", "max_outputs": 2,
+        "safe_outputs": {"add_comment": {"max": 1}, "noop": {"max": 1},
+                         "add_labels": {"max": 1, "allowed": ["escalate"]}},
         "private": false, "allowed_domains": []
     }))
     .unwrap();
@@ -111,10 +114,10 @@ fn a_review_is_held_to_the_verdict_rule_in_the_session() {
     let mut file: serde_json::Value =
         serde_json::from_str(&run_file(&policy, &checkout, "1", &Default::default()).unwrap())
             .unwrap();
-    file["review"] = serde_json::json!({"target": 147});
+    file["review"] = json!({"target": 147});
     let path = home.path().join(RUN_FILE);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, file.to_string()).unwrap();
+    std::fs::write(&path, file.to_string()).unwrap();
     std::fs::write(
         home.path().join("out/outcome.json"),
         "{\"summary\":\"Reviewed.\"}\n",
@@ -129,8 +132,7 @@ fn a_review_is_held_to_the_verdict_rule_in_the_session() {
             .unwrap()
     };
     let outputs = home.path().join("out/safe-outputs.jsonl");
-    let verdict =
-        serde_json::json!({"type": "add_comment", "body": "VERDICT: CHANGES\nOne blocker."});
+    let verdict = json!({"type": "add_comment", "body": "VERDICT: CHANGES\nOne blocker."});
     let mut extra = verdict.clone();
     extra["temporary_id"] = "aw_verdict1".into();
 
@@ -155,6 +157,45 @@ fn a_review_is_held_to_the_verdict_rule_in_the_session() {
         "{line}"
     );
     assert!(!line.contains("`temporary_id`"), "{line}");
+
+    let noop = json!({"type": "noop", "message": "No review."});
+    let label = json!({"type": "add_labels", "repo": "example-org/example",
+                       "item_number": 147, "labels": ["escalate"]});
+    std::fs::write(&outputs, format!("{noop}\n{label}\n")).unwrap();
+    let output = handback("check");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("labels need a verdict comment"), "{stdout}");
+
+    std::fs::write(&outputs, format!("{verdict}\n{label}\n")).unwrap();
+    let output = handback("check");
+    assert!(output.status.success(), "{output:?}");
+
+    // Draft classifier reviews have no local target, but still validate fields.
+    file["review"] = json!({});
+    std::fs::write(&path, file.to_string()).unwrap();
+    let fields = json!({"schema": "agent-board/draft-review/v1",
+        "repository": "example-org/example", "pr": 147, "reviewed_head": "a".repeat(40),
+        "title": "docs: Correct spelling", "description": "", "semantic_diff": "pass",
+        "description_assessment": "matches", "change_category": "docs", "risk": "none",
+        "evidence": "Inspected the README diff", "reason": "Spelling only"});
+    let body = format!("VERDICT: APPROVE\n\n```agent-board-draft-review\n{fields}\n```\n");
+    let classifier = json!({"type": "add_comment", "body": body, "item_number": 147});
+    let mut extra = classifier.clone();
+    extra["temporary_id"] = "aw_verdict1".into();
+    std::fs::write(&outputs, format!("{extra}\n")).unwrap();
+    let output = handback("check");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("remove \"temporary_id\""), "{stdout}");
+
+    // An ordinary review run may also omit --review-target. Do not assume
+    // that its comment has to carry a classifier result.
+    for item in [classifier, verdict, noop] {
+        std::fs::write(&outputs, format!("{item}\n")).unwrap();
+        let output = handback("check");
+        assert!(output.status.success(), "{output:?}");
+    }
 }
 
 /// `handback check --stop-hook`, as Claude Code's managed Stop hook runs

@@ -131,7 +131,7 @@ fn is_inline(item: &Value) -> bool {
 /// One inline finding: a line, or lines, of the triggering pull request's
 /// diff. Check (src/check) already holds it to that pull request; here it
 /// also names no repository, and has only fields the review can carry.
-fn check_inline(item: &Map<String, Value>, number: u64) -> Result<()> {
+fn check_inline(item: &Map<String, Value>, number: Option<u64>) -> Result<()> {
     let present = |key: &str| item.get(key);
     let line = present("line").and_then(positive);
     let path = present("path").and_then(Value::as_str).unwrap_or_default();
@@ -146,12 +146,16 @@ fn check_inline(item: &Map<String, Value>, number: u64) -> Result<()> {
         && present("start_line")
             .is_none_or(|start| positive(start).is_some_and(|s| Some(s) <= line))
         && present("side").is_none_or(|side| side == "LEFT" || side == "RIGHT")
-        && present("pull_request_number").is_none_or(|n| positive(n) == Some(number));
+        && present("pull_request_number").is_none_or(|n| matches_target(n, number));
     ensure!(
         valid,
         "Review inline comment must be a body on a path and line of the triggering pull request"
     );
     Ok(())
+}
+
+fn matches_target(value: &Value, number: Option<u64>) -> bool {
+    positive(value).is_some_and(|n| number.is_none_or(|target| n == target))
 }
 
 /// Where an inline finding was, as plain text: a path is agent text that
@@ -219,15 +223,17 @@ pub(crate) fn check_scoped(
     let Some(number) = positive(&Value::String(number.to_owned())) else {
         bail!("Review target must be a pull request number");
     };
-    let (labels, rest): (Vec<&Value>, Vec<&Value>) = items(output)
-        .iter()
-        .partition(|i| i["type"] == "add_labels");
-    ensure!(labels.len() <= 1, "Review may request labels at most once");
-    if let Some(label) = labels.first() {
+    let Some(comment) = check_shape(output, Some(number))? else {
+        return Ok(None);
+    };
+    if let Some(label) = comment.label {
+        ensure!(
+            classifier_budget.is_none(),
+            "Draft classifier reviews cannot escalate"
+        );
         let allowed = label_bound["allowed"].as_array();
         ensure!(
-            classifier_budget.is_none()
-                && label_bound["max"] == 1
+            label_bound["max"] == 1
                 && allowed.is_some_and(|a| a.len() == 1 && a[0].is_string())
                 && label_bound["blocked"].as_array().is_none_or(|blocked| {
                     !blocked.iter().any(|name| {
@@ -241,20 +247,57 @@ pub(crate) fn check_scoped(
                 })
                 && !repo.is_empty()
                 && label["repo"] == repo
-                && positive(&label["item_number"]) == Some(number)
-                && label["labels"].as_array() == allowed
-                && label
-                    .as_object()
-                    .is_some_and(|fields| fields.keys().all(|key| [
-                        "type",
-                        "repo",
-                        "item_number",
-                        "labels"
-                    ]
-                    .contains(&key.as_str()))),
-            "Review escalation needs the caller's singleton add_labels bound on the reviewed PR; classifiers cannot escalate"
+                && label["labels"].as_array() == allowed,
+            "Review escalation needs the caller's singleton add_labels bound on the reviewed PR"
         );
     }
+    if let Some(max) = classifier_budget {
+        ensure!(
+            !comment.has_inline,
+            "A draft classifier review returns no inline comments"
+        );
+        classifier::result(comment.body)?;
+        ensure!(
+            comment.body.len() <= max,
+            "A draft classifier review's comment must be at most {max} bytes"
+        );
+    } else {
+        classifier::refuse(&comment.folded)?;
+    }
+    Ok(Some(comment.verdict))
+}
+
+/// Handback checks the common rules even without a target. In that case
+/// it cannot tell an ordinary review from a draft classifier review.
+pub(crate) fn check_handback(output: &Value, number: Option<u64>) -> Result<()> {
+    ensure!(
+        number.is_none_or(|n| (1..=MAX_SAFE_INTEGER).contains(&n)),
+        "Review target must be a pull request number"
+    );
+    if let Some(comment) = check_shape(output, number)?
+        && number.is_some()
+    {
+        classifier::refuse(&comment.folded)?;
+    }
+    Ok(())
+}
+
+struct CheckedComment<'a> {
+    verdict: Verdict,
+    body: &'a str,
+    folded: String,
+    has_inline: bool,
+    label: Option<&'a Value>,
+}
+
+/// Reject requests that would be lost beside a noop, and comment fields
+/// that could change where or how a verdict is posted. Caller-specific
+/// authorization and the classifier's byte budget are checked separately.
+fn check_shape(output: &Value, number: Option<u64>) -> Result<Option<CheckedComment<'_>>> {
+    let (labels, rest): (Vec<&Value>, Vec<&Value>) = items(output)
+        .iter()
+        .partition(|i| i["type"] == "add_labels");
+    ensure!(labels.len() <= 1, "Review may request labels at most once");
     let (inline, others): (Vec<&Value>, Vec<&Value>) = rest.into_iter().partition(|i| is_inline(i));
     let [item] = others[..] else {
         bail!("Review must return exactly one comment or noop");
@@ -266,9 +309,25 @@ pub(crate) fn check_scoped(
     if item["type"] == "noop" {
         ensure!(
             inline.is_empty() && labels.is_empty(),
-            "Review inline comments need a verdict comment, not a noop"
+            "Review inline comments and labels need a verdict comment, not a noop"
         );
         return Ok(None);
+    }
+    let label = labels.first().copied();
+    if let Some(label) = label {
+        ensure!(
+            label
+                .as_object()
+                .is_some_and(|fields| fields.keys().all(|key| [
+                    "type",
+                    "repo",
+                    "item_number",
+                    "labels"
+                ]
+                .contains(&key.as_str())))
+                && matches_target(&label["item_number"], number),
+            "Review escalation needs an add_labels request on the reviewed PR"
+        );
     }
     for comment in &inline {
         let Some(comment) = comment.as_object() else {
@@ -302,7 +361,7 @@ pub(crate) fn check_scoped(
     ensure!(
         fields
             .get("item_number")
-            .is_none_or(|n| positive(n) == Some(number)),
+            .is_none_or(|n| matches_target(n, number)),
         "Review comment's item_number must be the triggering pull request, or be left out"
     );
     let Some(body) = fields.get("body").and_then(Value::as_str) else {
@@ -316,20 +375,13 @@ pub(crate) fn check_scoped(
         utf16_len(&folded) <= REVIEW_BODY_MAX,
         "Review comment and inline comments together must be at most {REVIEW_BODY_MAX} characters"
     );
-    if let Some(max) = classifier_budget {
-        ensure!(
-            inline.is_empty(),
-            "A draft classifier review returns no inline comments"
-        );
-        classifier::result(body)?;
-        ensure!(
-            body.len() <= max,
-            "A draft classifier review's comment must be at most {max} bytes"
-        );
-    } else {
-        classifier::refuse(&folded)?;
-    }
-    Ok(Some(verdict))
+    Ok(Some(CheckedComment {
+        verdict,
+        body,
+        folded,
+        has_inline: !inline.is_empty(),
+        label,
+    }))
 }
 
 /// The verdict BODY's first line names, if it is one line naming one.

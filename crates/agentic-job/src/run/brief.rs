@@ -506,6 +506,13 @@ pub fn guide(
             };
             let fields = fields.unwrap_or_else(|| "as gh-aw's safe outputs define them".to_owned());
             let _ = writeln!(text, "  - `{name}`: {fields}");
+            if review && name == "add_comment" {
+                text.push_str(
+                    "    On a review verdict, a recognized `add_comment` field outside this list \
+                     is refused, not dropped. Leave `item_number` out or set it to the reviewed \
+                     pull request number.\n",
+                );
+            }
         }
     }
     if push.is_some() {

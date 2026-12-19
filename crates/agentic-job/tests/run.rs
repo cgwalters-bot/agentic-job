@@ -1091,15 +1091,24 @@ fn an_analysis_review_starts_at_the_admitted_head_without_a_patch() {
         "{\"untrusted\": \"Untrusted data\", \"reviews\": []}",
     );
     let body = "VERDICT: APPROVE\nREASON: Scripted review only.\nChecked the admitted commit.";
+    let comment = |number| json!({"type": "add_comment", "body": body, "item_number": number});
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let wrong = quote(&comment(148).to_string());
+    let right = quote(&comment(147).to_string());
+    let bin = quote(BIN);
     job.script(&json!([
         canary(),
-        {"execute": {"title": "Bash", "command": format!(
-            "grep -q 'Untrusted data' ~/../out/work/review-context.*/review-history.json && \
-             test \"$(git rev-parse HEAD)\" = {head} && git diff --stat origin/main...HEAD && \
-             printf '%s\\n' '{{\"type\":\"add_comment\",\"body\":\"VERDICT: APPROVE\\nREASON: Scripted review only.\\nChecked the admitted commit.\"}}' > ~/out/safe-outputs.jsonl"
-        )}},
         {"write": {"title": "Write", "path": "{home}/out/outcome.json",
             "content": "{\"summary\":\"Reviewed the admitted head.\",\"tests\":[]}"}},
+        {"execute": {"title": "Bash", "command": format!(
+            "set -e; grep -q 'Untrusted data' ~/../out/work/review-context.*/review-history.json; \
+             test \"$(git rev-parse HEAD)\" = {head}; git diff --stat origin/main...HEAD; \
+             printf '%s\\n' {wrong} > ~/out/safe-outputs.jsonl; \
+             status=0; {bin} handback check > ~/refusal.log 2>&1 || status=$?; \
+             test \"$status\" -eq 1; grep -q 'item_number.*triggering pull request' ~/refusal.log; \
+             printf '%s\\n' {right} > ~/out/safe-outputs.jsonl; \
+             {bin} handback check > ~/accepted.log 2>&1; touch ~/checked-verdict"
+        )}},
     ]));
     let got = Finished::of(
         job.own_command(&own_config(&plain(&proxy)))
@@ -1111,16 +1120,13 @@ fn an_analysis_review_starts_at_the_admitted_head_without_a_patch() {
             .unwrap(),
     );
     assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
-    // What `handback check` holds the verdict to, in the agent's run file.
-    let run_file: Value =
-        serde_json::from_str(&job.text("home/.config/agentic-job/handback.json")).unwrap();
-    assert_eq!(run_file["review"], json!({"target": 147}), "{run_file}");
+    assert!(job.path("home/checked-verdict").exists(), "{}", got.all());
     let outputs: Vec<Value> = job
         .text("out/safe-outputs/outputs.jsonl")
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(outputs, [json!({"type": "add_comment", "body": body})]);
+    assert_eq!(outputs, [comment(147)]);
     assert!(!job.path(PATCH).exists());
     assert!(
         !got.stdout
