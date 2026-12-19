@@ -250,6 +250,23 @@ impl Run {
         );
         Ok(Self { repo, pull, head })
     }
+
+    pub(super) fn require_current(&self, api: &dyn Api, base: &str) -> Result<()> {
+        ensure!(
+            !base.is_empty(),
+            "workflow_run publication requires the admitted base"
+        );
+        let pull = api.get(&format!("repos/{}/pulls/{}", self.repo, self.pull))?;
+        ensure!(
+            pull["number"] == self.pull
+                && pull["state"] == "open"
+                && pull["draft"] == false
+                && pull["head"]["sha"] == self.head
+                && pull["base"]["ref"] == base,
+            "the reviewed pull request is no longer open and ready at the admitted head and base"
+        );
+        Ok(())
+    }
 }
 
 /// The status for one finished run, or why it sets none.
@@ -347,6 +364,9 @@ pub fn report_status(env: &dyn Fn(&str) -> String, api: &dyn Api) -> Result<()> 
     match status {
         Status::Skip(why) => annotate("notice", &why),
         Status::Set { state, description } => {
+            if env("GITHUB_EVENT_NAME") == super::workflow_run::EVENT {
+                run.require_current(api, &env("BASE"))?;
+            }
             api.post(
                 &format!("repos/{}/statuses/{}", run.repo, run.head),
                 &json!({"context": "review", "state": state, "description": description,
@@ -799,6 +819,10 @@ pub fn submit(
     if !anchored.is_empty() {
         review["comments"] = serde_json::to_value(&anchored)?;
     }
+    let workflow_run = env("GITHUB_EVENT_NAME") == super::workflow_run::EVENT;
+    if workflow_run {
+        run.require_current(api, &base)?;
+    }
     let error = match api.post(&format!("repos/{repo}/pulls/{pull}/reviews"), &review) {
         Ok(data) => return review_url(&data),
         Err(error) => error,
@@ -824,8 +848,14 @@ pub fn submit(
         Some((message, _)) if !message.is_empty() => format!(" ({})", escape(message)),
         _ => String::new(),
     };
+    let reviewed = if workflow_run {
+        run.require_current(api, &base)?;
+        super::verdict::reviewed_sha(&run.head)
+    } else {
+        String::new()
+    };
     let comment = format!(
-        "{text}{}\n\nThe review could not be submitted: GitHub refused it with status 422{why}.\n\n{}\n\n{}",
+        "{text}{}{reviewed}\n\nThe review could not be submitted: GitHub refused it with status 422{why}.\n\n{}\n\n{}",
         inline_section(inline),
         trailer.footer,
         trailer.run_marker,
@@ -967,6 +997,76 @@ mod tests {
             output["provenance_footer"].as_str(),
             fake,
         )
+    }
+
+    #[test]
+    fn workflow_run_refuses_a_head_that_moves_before_a_write() {
+        struct MovingHead {
+            forge: Fake,
+            live_reads: std::cell::Cell<usize>,
+            move_on_read: usize,
+        }
+
+        impl Api for MovingHead {
+            fn get(&self, path: &str) -> Result<Value> {
+                let mut response = self.forge.get(path)?;
+                if path == "repos/owner/repo/pulls/12" {
+                    let read = self.live_reads.get() + 1;
+                    self.live_reads.set(read);
+                    if read >= self.move_on_read {
+                        response["head"]["sha"] = json!("b".repeat(40));
+                    }
+                }
+                Ok(response)
+            }
+
+            fn post(&self, path: &str, body: &Value) -> Result<Value> {
+                self.forge.post(path, body)
+            }
+        }
+
+        for move_on_read in [1, 2, 3, usize::MAX] {
+            let api = MovingHead {
+                forge: Fake {
+                    edits: vec![("/draft", json!(false)), ("/base/ref", json!("main"))],
+                    pulls: vec![json!({"number": 12, "head": {"sha": HEAD}})],
+                    refuse: Some((422, r#"{"message":"Review refused"}"#, false)),
+                    ..Fake::default()
+                },
+                live_reads: std::cell::Cell::new(0),
+                move_on_read,
+            };
+            let values = environment(&[
+                ("GITHUB_EVENT_NAME", "workflow_run"),
+                ("BASE", "main"),
+                ("APPLY_RESULT", "success"),
+                ("RESULT_URL", COMMENT_URL),
+            ]);
+            let env = |key: &str| values.get(key).cloned().unwrap_or_default();
+            let result = submit(&env, Some(&checked("VERDICT: APPROVE")), None, &api);
+            if move_on_read == usize::MAX {
+                assert_eq!(result.unwrap(), COMMENT_URL);
+                assert!(
+                    api.forge.posted.borrow()[0].1["body"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&verdict::reviewed_sha(HEAD))
+                );
+                report_status(&env, &api).unwrap();
+                assert_eq!(
+                    api.forge.posted.borrow()[1].0,
+                    format!("repos/owner/repo/statuses/{HEAD}")
+                );
+            } else {
+                if move_on_read == 1 {
+                    assert_eq!(result.unwrap(), "");
+                } else {
+                    assert!(result.is_err());
+                }
+                assert!(report_status(&env, &api).is_err());
+                assert!(api.forge.posted.borrow().is_empty());
+            }
+        }
     }
 
     // A carried approval is submitted with our body, without check's

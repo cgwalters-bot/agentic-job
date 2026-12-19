@@ -68,6 +68,10 @@ on:
         description: Public GitHub OWNER/REPO@COMMIT providing workflow/review.md; review-task becomes optional caller-base additions
         type: string
         default: ""
+      review-notifier:
+        description: Notifier filename under .github/workflows for opt-in workflow_run code reviews
+        type: string
+        default: ""
       review-item:
         description: Positive pull request number for an operator-dispatched review (not an event run)
         type: string
@@ -559,7 +563,7 @@ jobs:
       source-sha: ${{ job.workflow_sha }}
       # Event review agent checkout stays on its trusted base, not the head.
       # Dispatch uses the operator's trusted caller commit, not target code.
-      ref: ${{ inputs.review && !inputs.review-item && (github.event.pull_request.base.sha || inputs.base) || github.sha }}
+      ref: ${{ github.event_name == 'workflow_run' && github.sha || (inputs.review && !inputs.review-item && (github.event.pull_request.base.sha || inputs.base) || github.sha) }}
       # The caller's settings for check and apply, as given to this call.
       runner: ${{ inputs.runner }}
       repo: ${{ inputs.repo }}
@@ -579,6 +583,21 @@ jobs:
       status-comment: ${{ inputs.status-comment }}
       status-comment-mode: ${{ inputs.status-comment-mode }}
     steps:
+      # A notifier is a signal, not authority to choose the privileged code,
+      # task or destination. No review artifact or dispatch override is used.
+      - name: Require a default-branch workflow_run review
+        if: ${{ github.event_name == 'workflow_run' && (inputs.review || inputs.review-notifier != '') }}
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          NOTIFIER: ${{ inputs.review-notifier }}
+          MODE: ${{ inputs.event }}/${{ inputs.review }}/${{ inputs.advisory }}/${{ inputs.review-draft-classifier }}
+          OVERRIDES: ${{ inputs.review-item }}${{ inputs.review-head }}${{ inputs.task-artifact }}${{ inputs.comment-target }}${{ inputs.output-repo }}${{ inputs.item-repo }}
+          REPO: ${{ inputs.repo }}
+        run: |
+          [ "$MODE" = true/true/false/false ] && [ -z "$OVERRIDES" ] && [ -n "$NOTIFIER" ] &&
+            [ "$REPO" = "$GITHUB_REPOSITORY" ] && [ -n "$DEFAULT_BRANCH" ] &&
+            [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] && [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+            { echo '::error::workflow_run requires an opted-in event code review on the default branch'; exit 1; }
       # Outside the workspace, which the checkout below empties. An artifact
       # the caller's job uploaded seconds earlier may not be listed yet, so a
       # failed download is retried twice with 60 seconds of backoff; an earlier
@@ -666,7 +685,7 @@ jobs:
           # Read current trusted caller policy, even when the PR base is stale.
           # The separate `ref` output keeps the agent on its trusted base.
           # Dispatch uses the operator's trusted caller commit, not target code.
-          ref: ${{ github.event_name == 'pull_request_target' && github.workflow_sha || (inputs.review && !inputs.review-item && (github.event.pull_request.base.sha || inputs.base) || github.sha) }}
+          ref: ${{ github.event_name == 'workflow_run' && github.sha || github.event_name == 'pull_request_target' && github.workflow_sha || (inputs.review && !inputs.review-item && (github.event.pull_request.base.sha || inputs.base) || github.sha) }}
       # Logs, transcripts and patches are published, so nothing is run for
       # a repository that cannot be shown to be public. An answer that is
       # an error counts as not public. The one exception is a target that
@@ -738,6 +757,16 @@ jobs:
         run: |
           [ "$BUILD" != true ] || set -- --build
           bash "$SOURCE_DIR/secure-host/binary.sh" get --out "$JOB_DIR/bin" "$@"
+      - name: Resolve the notifier to one current pull request head
+        if: ${{ github.event_name == 'workflow_run' && inputs.review }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTIFIER: ${{ inputs.review-notifier }}
+          BASE: ${{ inputs.base }}
+          PRIVATE: ${{ steps.visibility.outputs.private }}
+        run: |
+          [ "$PRIVATE" != true ] || { echo '::error::workflow_run reviews require a public repository'; exit 1; }
+          "$JOB_DIR/bin/agentic-job" review resolve-workflow-run --notifier "$NOTIFIER" --base "$BASE" > "$RUNNER_TEMP/resolved-review.json"
       - name: Fetch the pinned shared code review task
         if: ${{ inputs.review-shared-task != '' }}
         env:
@@ -757,6 +786,7 @@ jobs:
           # A caller workflow running from a PR head could choose its own pin.
           case "$EVENT/$GITHUB_EVENT_NAME" in
             true/pull_request_target|true/issue_comment) ;;
+            true/workflow_run) [ -s "$RUNNER_TEMP/resolved-review.json" ] || exit 1 ;;
             false/workflow_dispatch) [ -n "$DEFAULT_BRANCH" ] && [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] ||
               { echo '::error::shared review dispatch must run from the caller default branch'; exit 1; } ;;
             *) echo '::error::review-shared-task requires a trusted caller workflow revision'; exit 1 ;;
@@ -779,7 +809,7 @@ jobs:
       # read here, as a number. Both are written outside the checkout, so
       # that nothing committed there can stand in for them.
       - name: Fetch the actor's permission, and the pull request a comment is on
-        if: ${{ inputs.event }}
+        if: ${{ inputs.event && github.event_name != 'workflow_run' }}
         env:
           GH_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
@@ -826,8 +856,12 @@ jobs:
             "$JOB_DIR/bin/agentic-job" review task "${args[@]}" -- "$REVIEW_TASK" > "$RUNNER_TEMP/task.md"
           elif [ -n "$TASK_ARTIFACT" ]; then cp "$RUNNER_TEMP/task-artifact/task.md" "$RUNNER_TEMP/task.md"
           else printf '%s\n' "$TASK" > "$RUNNER_TEMP/task.md"; fi
-          [ ! -e "$RUNNER_TEMP/permission.json" ] || set -- "$@" --actor-permission "$RUNNER_TEMP/permission.json"
-          [ ! -e "$RUNNER_TEMP/pull.json" ] || set -- "$@" --pull-request "$RUNNER_TEMP/pull.json"
+          if [ "$GITHUB_EVENT_NAME/$REVIEW" = workflow_run/true ]; then
+            set -- --resolved-review "$RUNNER_TEMP/resolved-review.json"
+          else
+            [ ! -e "$RUNNER_TEMP/permission.json" ] || set -- "$@" --actor-permission "$RUNNER_TEMP/permission.json"
+            [ ! -e "$RUNNER_TEMP/pull.json" ] || set -- "$@" --pull-request "$RUNNER_TEMP/pull.json"
+          fi
           state=0
           "$JOB_DIR/bin/agentic-job" event --allow "$ALLOW" --event-name "$GITHUB_EVENT_NAME" --event "$GITHUB_EVENT_PATH" \
             --actor "$ACTOR" --repository "$GITHUB_REPOSITORY" "$task_arg" "$RUNNER_TEMP/task.md" --out "$JOB_DIR" "$@" || state=$?
@@ -843,6 +877,7 @@ jobs:
           BASE: ${{ inputs.base }}
         run: |
           [ "$REVIEW" != true ] || set -- --base "$BASE"
+          [ "$GITHUB_EVENT_NAME/$REVIEW" != workflow_run/true ] || set -- "$@" --resolved-review "$RUNNER_TEMP/resolved-review.json"
           "$JOB_DIR/bin/agentic-job" review admit --decision "$JOB_DIR/event.json" --output "$GITHUB_OUTPUT" "$@" >> "$GITHUB_STEP_SUMMARY"
       # A run that pushes to a pull request starts from its branch at the
       # head read here with the read-only token, never from agent text or

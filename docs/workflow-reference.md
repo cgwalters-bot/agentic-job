@@ -21,6 +21,7 @@ is unset, which GitHub passes as `""`, `false` or `0` by its type.
 | `advisory` | boolean | `false` | Trusted-base opt-in head-bound advisory comment instead of a verdict; requires an event review |
 | `review-task` | string | `""` | Review task file in the trusted base checkout, never the review head |
 | `review-shared-task` | string | `""` | Public GitHub OWNER/REPO@COMMIT providing workflow/review.md; review-task becomes optional caller-base additions |
+| `review-notifier` | string | `""` | Notifier filename under .github/workflows for opt-in workflow_run code reviews |
 | `review-item` | string | `""` | Positive pull request number for an operator-dispatched review (not an event run) |
 | `review-head` | string | `""` | With `review-item`, the full commit SHA its pull request must still be at, not a draft; the review's task is then rendered by policy, and `agent` and `model` must be set |
 | `push-item` | string | `""` | Positive pull request number in `repo` whose branch a branch run starts from and pushes one commit to (`push_to_pull_request_branch`, off unless the bounds allow it); replaces `base`. Apply pushes only where its user may, never to a default or protected branch, and to a branch of anything but its user's fork (`repo` itself or another's fork) only where that repository accepts it |

@@ -874,6 +874,18 @@ jobs:
       - name: Which outputs agentic-job publishes
         id: route
         run: echo "native=$(jq -r '(.native_handlers // []) | length > 0' "$GH_AW_TMP/policy.json")" >> "$GITHUB_OUTPUT"
+      # Issue comments cannot bind their write to a commit as reviews can.
+      # Re-read the admitted PR before either publisher can post its verdict.
+      - name: Refuse a stale workflow_run review before publication
+        if: ${{ github.event_name == 'workflow_run' && fromJSON(inputs.policy).review == 'true' && fromJSON(inputs.policy).apply-staged != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL: ${{ fromJSON(inputs.policy).comment-target }}
+          HEAD_SHA: ${{ fromJSON(inputs.policy).review-head }}
+        run: |
+          [ "$ITEM_REPO" = "$GITHUB_REPOSITORY" ] || { echo '::error::workflow_run review must publish in the calling repository'; exit 1; }
+          chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
+          "$RUNNER_TEMP/apply-binary/agentic-job" review require-current-head
       # Policy's binary publishes the routed requests as gh-aw's handlers
       # would (docs/safe-outputs.md#agentic-jobs-own-handlers), with the
       # same token, settings and guard, and the same records, before

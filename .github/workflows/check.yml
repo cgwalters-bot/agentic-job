@@ -352,8 +352,11 @@ jobs:
       # output, which the submit job places as the review's comments.
       - name: Fold a review's inline findings into its comment
         if: ${{ success() && fromJSON(inputs.policy).review == 'true' && fromJSON(inputs.policy).expect-check-refusal != 'true' }}
+        env:
+          HEAD_SHA: ${{ fromJSON(inputs.policy).review-head }}
         run: |
-          "$JOB_DIR/agentic-job" review fold "$GH_AW_TMP/agent_output.json" > "$RUNNER_TEMP/folded.json"
+          [ "$GITHUB_EVENT_NAME" != workflow_run ] || set -- --head "$HEAD_SHA"
+          "$JOB_DIR/agentic-job" review fold "$GH_AW_TMP/agent_output.json" "$@" > "$RUNNER_TEMP/folded.json"
           mv "$RUNNER_TEMP/folded.json" "$GH_AW_TMP/folded.json"
       - id: upload
         if: ${{ success() && fromJSON(inputs.policy).expect-check-refusal != 'true' }}

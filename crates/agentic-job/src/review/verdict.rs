@@ -15,7 +15,7 @@
 
 use std::sync::LazyLock;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use serde_json::{Map, Value};
 
@@ -416,6 +416,35 @@ pub fn fold(mut output: Value) -> Value {
     output
 }
 
+pub(super) fn reviewed_sha(head: &str) -> String {
+    format!("\n\nReviewed SHA: {head}")
+}
+
+pub(super) fn attributed_fallback(output: Value, head: &str) -> Result<Value> {
+    ensure!(
+        super::SHA.is_match(head),
+        "the reviewed head must be an exact SHA"
+    );
+    let mut output = fold(output);
+    if let Some(items) = output["items"].as_array_mut() {
+        for item in items
+            .iter_mut()
+            .filter(|item| item["type"] == "add_comment")
+        {
+            let body = item["body"]
+                .as_str()
+                .context("checked review comment has no body")?;
+            let body = format!("{body}{}", reviewed_sha(head));
+            ensure!(
+                utf16_len(&body) <= REVIEW_BODY_MAX,
+                "SHA-attributed review comment exceeds {REVIEW_BODY_MAX} characters"
+            );
+            item["body"] = Value::String(body);
+        }
+    }
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -428,6 +457,18 @@ mod tests {
 
     fn comment(body: &str) -> Value {
         json!({"type": "add_comment", "body": body})
+    }
+
+    #[test]
+    fn workflow_run_budget_includes_the_reviewed_sha() {
+        let head = "a".repeat(40);
+        let prefix = "VERDICT: APPROVE\n";
+        let padding = REVIEW_BODY_MAX - utf16_len(prefix) - utf16_len(&reviewed_sha(&head));
+        for (extra, fits) in [(0, true), (1, false)] {
+            let body = format!("{prefix}{}", "x".repeat(padding + extra));
+            let output = json!({"items": [comment(&body)]});
+            assert_eq!(attributed_fallback(output, &head).is_ok(), fits);
+        }
     }
 
     #[test]

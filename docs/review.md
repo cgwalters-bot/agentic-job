@@ -223,12 +223,48 @@ provenance. Until it can be verified, history omits fix-run disputes.
 A trusted caller of `policy.yml` or `agentic-job.yml` can set
 `review-shared-task: OWNER/REPO@COMMIT` to use a public repository's
 `workflow/review.md` at a full commit SHA. Set it in the calling workflow,
-never from event data, on `pull_request_target`, `issue_comment` or a
-dispatch from the default branch. `review-task` may name a committed file of
+never from event data, on `pull_request_target`, `issue_comment`, a resolved
+[`workflow_run`](#reviews-from-a-notifier), or a dispatch from the default
+branch. `review-task` may name a committed file of
 local additions. A missing or blank file fails policy, and a task over
 262,144 bytes is refused rather than cut.
 Follow the [task-writing rule](dispatch.md) in both
 the shared task and local additions.
+
+## Reviews from a notifier
+
+A public repository can use a no-op `pull_request` notifier with `permissions: {}`
+and a separate default-branch workflow subscribed to that notifier's
+`workflow_run: completed` deliveries. The notifier needs no checkout, cache,
+secrets or artifacts. Use `opened`, `synchronize`, `reopened` and
+`ready_for_review`; keep `/review` for pull requests whose notifier cannot run.
+The bundled `review.yml` still uses its existing triggers.
+
+In the consumer's call to `policy.yml` (or `agentic-job.yml`), set
+`event: true`, `review: true`, `review-notifier: review-signal.yml` (the exact
+filename under `.github/workflows`), and `base` to the branch to review. Grant
+the consumer `actions: read` for the resolver and keep the normal review inputs,
+including `review-task` or `review-shared-task`. The
+trusted bounds must list `workflow_run` in `[github.trigger].events`; the
+usual actor, fork, base and output bounds still apply. Retain `issue_comment`
+in the command bounds for `/review`. Do not pass a PR number, a head SHA or
+a task artifact to policy for this event, or override the comment destination.
+Policy uses the default-branch
+consumer commit for its bounds, local task and setup, not the notifier SHA.
+
+Policy reads the successful notifier attempt from GitHub. It must name exactly
+one PR against the configured base, with the run's head repository ID, branch
+and exact SHA. That PR must still be open, non-draft and match those refs.
+If GitHub omits the association (as it can for forks), use `/review` instead.
+Policy never reads notifier artifacts. The complete workflow posts the checked comment fallback.
+For real reviews and commit statuses, compose `policy.yml`, check and apply,
+and route submit and status using policy's outputs: `comment-target`,
+`review-head` and `base` supply `PULL`, `HEAD_SHA` and `BASE` for submit and
+status. Run those commands in the consumer's event context so they recheck
+the live head before writing. Real reviews bind the exact commit; comment
+fallbacks name it, and the `review` status is written only when the same PR
+is the sole open one at that commit. GitHub does not make the live check and
+publication atomic.
 
 ## Dispatched reviews
 

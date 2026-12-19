@@ -28,6 +28,7 @@ pub mod history;
 mod submit;
 mod task;
 pub(crate) mod verdict;
+pub(crate) mod workflow_run;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
@@ -112,6 +113,15 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         pull_request: PathBuf,
     },
+    /// Resolve the current workflow_run delivery against a trusted notifier and base
+    ResolveWorkflowRun {
+        #[arg(long)]
+        notifier: String,
+        #[arg(long)]
+        base: String,
+    },
+    /// Refuse publication if the admitted workflow_run review is no longer current
+    RequireCurrentHead,
     /// Append an event decision's outputs to OUTPUT and print its summary
     /// line, removing the task beside a refused decision; with `--base`,
     /// first narrow the decision, in place, to a review of an exact pull
@@ -123,6 +133,9 @@ pub enum Command {
         /// A review's configured base branch
         #[arg(long)]
         base: Option<String>,
+        /// Policy-local output of `resolve-workflow-run`, for that review only
+        #[arg(long, requires = "base")]
+        resolved_review: Option<PathBuf>,
         /// The step's $GITHUB_OUTPUT
         #[arg(long, value_name = "FILE")]
         output: PathBuf,
@@ -168,6 +181,9 @@ pub enum Command {
     Fold {
         #[arg(value_name = "FILE")]
         accepted: PathBuf,
+        /// Attribute a workflow_run fallback comment to the admitted commit
+        #[arg(long)]
+        head: Option<String>,
     },
     /// Append `from` and `why` to OUTPUT when the pull request's new head
     /// carries the previous head's approval: a rebase onto the base, or
@@ -229,11 +245,30 @@ impl Command {
                 let request = Dispatch::from_env()?;
                 println!("{}", request.resolve(&read_pull(pull_request)?)?);
             }
+            Self::ResolveWorkflowRun { notifier, base } => {
+                let api = submit::Github::from_env(command_env)?;
+                let review = workflow_run::resolve(command_env, notifier, base, &api)?;
+                println!("{}", serde_json::to_string(&review)?);
+            }
+            Self::RequireCurrentHead => {
+                let api = submit::Github::from_env(command_env)?;
+                let run = submit::Run::read(command_env)?;
+                run.require_current(&api, &command_env("BASE"))?;
+            }
             Self::Admit {
                 decision,
                 base,
+                resolved_review,
                 output,
-            } => println!("{}", admit_event(decision, base.as_deref(), output)?),
+            } => println!(
+                "{}",
+                admit_event(
+                    decision,
+                    base.as_deref(),
+                    resolved_review.as_deref(),
+                    output
+                )?
+            ),
             Self::Task {
                 file,
                 shared_task,
@@ -322,6 +357,9 @@ impl Command {
                         &command_env("REVIEW_REPO"),
                         &labels,
                     )?;
+                    if command_env("GITHUB_EVENT_NAME") == workflow_run::EVENT {
+                        verdict::attributed_fallback(output.clone(), &command_env("REVIEW_HEAD"))?;
+                    }
                     if let (Some(bound), Some(_)) = (&bound, verdict) {
                         ensure!(
                             target == &bound.pr.to_string(),
@@ -349,7 +387,14 @@ impl Command {
                     }
                 }
             }
-            Self::Fold { accepted } => println!("{}", verdict::fold(read_output(accepted)?)),
+            Self::Fold { accepted, head } => {
+                let output = read_output(accepted)?;
+                let folded = match head {
+                    Some(head) => verdict::attributed_fallback(output, head)?,
+                    None => verdict::fold(output),
+                };
+                println!("{folded}");
+            }
             Self::Carry { output } => {
                 carry::carry(&env, &submit::Github::from_env(&env)?, output)?;
             }
@@ -449,13 +494,21 @@ fn classifier_budget(
 /// The policy job's event step: the decision, narrowed where the run is a
 /// review, as the outputs later jobs route by, and its summary line. A
 /// refused decision leaves no task behind for a later step to pick up.
-fn admit_event(path: &Path, base: Option<&str>, output: &Path) -> Result<String> {
+fn admit_event(
+    path: &Path,
+    base: Option<&str>,
+    context: Option<&Path>,
+    output: &Path,
+) -> Result<String> {
     let bytes =
         files::read_regular(path, MAX_DECISION_BYTES).context("reading the event decision")?;
     let mut decision: Value =
         serde_json::from_slice(&bytes).context("parsing the event decision as JSON")?;
     if let Some(base) = base {
-        decision = admit(decision, base);
+        let context = context
+            .map(workflow_run::ResolvedReview::load)
+            .transpose()?;
+        decision = admit(decision, base, context.as_ref());
         std::fs::write(path, serde_json::to_vec_pretty(&decision)?)
             .with_context(|| format!("writing {}", path.display()))?;
     }
@@ -504,7 +557,7 @@ fn admit_event(path: &Path, base: Option<&str>, output: &Path) -> Result<String>
 /// The decision, or the same refused: a review needs an admitted pull
 /// request event, or a `review` command on one, on `base` at an exact
 /// commit. Run only from the reusable workflow's pinned source.
-fn admit(mut decision: Value, base: &str) -> Value {
+fn admit(mut decision: Value, base: &str, context: Option<&workflow_run::ResolvedReview>) -> Value {
     if decision["admitted"] != true {
         return decision;
     }
@@ -523,7 +576,9 @@ fn admit(mut decision: Value, base: &str) -> Value {
             ))
             || (event == "issue_comment"
                 && action == "created"
-                && decision["command"] == "review"));
+                && decision["command"] == "review")
+            || (event == workflow_run::EVENT
+                && context.is_some_and(|review| review.matches_decision(&decision))));
     if !valid && let Some(fields) = decision.as_object_mut() {
         fields.insert("admitted".into(), json!(false));
         fields.insert(
@@ -855,7 +910,7 @@ mod tests {
         }
         admitted.push(json!({"event":"issue_comment", "action":"created", "command":"review"}));
         for changes in admitted {
-            let got = admit(merged(&decision, &changes), "main");
+            let got = admit(merged(&decision, &changes), "main", None);
             assert_eq!(got["admitted"], true, "{changes}");
         }
         for changes in [
@@ -871,12 +926,12 @@ mod tests {
             json!({"action":"labeled"}),
             json!({"event":"issue_comment", "action":"created", "command":"agent"}),
         ] {
-            let got = admit(merged(&decision, &changes), "main");
+            let got = admit(merged(&decision, &changes), "main", None);
             assert_eq!(got["admitted"], false, "{changes}");
         }
         // A refusal keeps the event's own reason.
         let refused = json!({"admitted":false, "reason":"not a member"});
-        assert_eq!(admit(refused.clone(), "main"), refused);
+        assert_eq!(admit(refused.clone(), "main", None), refused);
     }
 
     #[test]

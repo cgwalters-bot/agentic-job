@@ -22,6 +22,8 @@
 pub(crate) mod context;
 mod guards;
 
+use crate::review::workflow_run::{self, ResolvedReview};
+
 /// What is not text stripped, as from an event's: also for the updates of
 /// a run's item (`session::steer`).
 pub use context::sanitize;
@@ -56,6 +58,7 @@ pub const EVENTS: &[&str] = &[
     "pull_request_review_comment",
     "schedule",
     "workflow_dispatch",
+    workflow_run::EVENT,
 ];
 
 /// The pull-request events: the same payload, read the same way. A
@@ -74,7 +77,7 @@ pub const ALL_ROLES: &str = "all";
 
 /// The most an event payload, a permission response and a caller's task
 /// may be, in bytes.
-const MAX_EVENT_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_EVENT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PERMISSION_BYTES: u64 = 64 * 1024;
 const MAX_PULL_REQUEST_BYTES: u64 = 1024 * 1024;
 /// The caller's own task. With the event's text ([`context::MAX_TEXT_BYTES`])
@@ -102,7 +105,7 @@ static COMMAND_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^/([A-Za-z0-9][A-Za-z0-9._-]*)(?:[ \t]|\r?\n|$)").expect("a valid pattern")
 });
 
-static LOGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static LOGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$").expect("a valid pattern")
 });
 
@@ -114,7 +117,7 @@ static SHA_RE: LazyLock<Regex> =
 /// A branch name as git allows one: no space or control character, none
 /// of its special characters, not starting with a dash. The pull
 /// request's base becomes the run's base, which the bounds then check.
-static REF_RE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static REF_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[^\s~^:?*\[\\\x00-\x1f-][^\s~^:?*\[\\\x00-\x1f]*$").expect("a valid pattern")
 });
 
@@ -146,6 +149,9 @@ pub struct Args {
     /// only where forks are
     #[arg(long, value_name = "FILE")]
     pub pull_request: Option<PathBuf>,
+    /// Policy-local output of `review resolve-workflow-run`, for that event only
+    #[arg(long, conflicts_with_all = ["actor_permission", "pull_request"])]
+    resolved_review: Option<PathBuf>,
     /// The caller's own task text, put before the event's
     #[arg(long, value_name = "FILE")]
     pub task: Option<PathBuf>,
@@ -243,7 +249,7 @@ impl Trigger {
 }
 
 /// The response of the collaborator-permission API, the two fields read.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Permission {
     /// The coarse level (`admin`, `write`, `read`, `none`).
     pub permission: String,
@@ -255,7 +261,7 @@ pub struct Permission {
     pub user: PermissionUser,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PermissionUser {
     pub login: String,
 }
@@ -359,6 +365,7 @@ pub struct Input<'a> {
     pub permission: Option<&'a Permission>,
     /// The pull request a comment is on, fetched by the workflow.
     pub pull_request: Option<&'a Value>,
+    pub(crate) resolved_review: Option<&'a ResolvedReview>,
 }
 
 pub fn run(args: &Args) -> Result<Exit> {
@@ -406,6 +413,11 @@ pub fn run(args: &Args) -> Result<Exit> {
             String::from_utf8(bytes).with_context(|| format!("{}: not UTF-8", path.display()))
         })
         .transpose()?;
+    let resolved_review = args
+        .resolved_review
+        .as_deref()
+        .map(ResolvedReview::load)
+        .transpose()?;
     let mut outcome = decide(&Input {
         trigger,
         event_name: &args.event_name,
@@ -414,6 +426,7 @@ pub fn run(args: &Args) -> Result<Exit> {
         repository: &args.repository,
         permission: permission.as_ref(),
         pull_request: pull_request.as_ref(),
+        resolved_review: resolved_review.as_ref(),
     });
     // Discussion numbers are not issue numbers. Until the workflow can route
     // their notifications and outputs separately, do not publish an admission.
@@ -522,23 +535,32 @@ fn read(input: &Input<'_>, outcome: &mut Outcome) -> std::result::Result<String,
     if !input.trigger.events.iter().any(|allowed| allowed == event) {
         return Err(format!("the bounds do not let a {event} event start a run"));
     }
+    if event == workflow_run::EVENT {
+        let review = input
+            .resolved_review
+            .filter(|r| r.matches_event(input.payload))
+            .ok_or("workflow_run requires a validated review context for this completion")?;
+        if !input.trigger.labels.is_empty() {
+            return Err("workflow_run cannot satisfy an event label bound".into());
+        }
+        check_repository(input)?;
+        outcome.decision.actor.clone_from(&review.actor);
+        outcome.decision.role = check_actor(
+            input.trigger,
+            &review.actor,
+            review.bot,
+            review.permission.as_ref(),
+        )?;
+        return record_pull(input, &review.pull, workflow_run::ACTION, None, outcome);
+    }
     if !LOGIN_RE.is_match(input.actor) {
         return Err("the actor is not a login".to_string());
-    }
-    let payload_repo = str_at(input.payload, &["repository", "full_name"]);
-    if event != "schedule"
-        && payload_repo.is_none_or(|repo| !repo.eq_ignore_ascii_case(input.repository))
-    {
-        return Err(format!(
-            "the event's repository {} is not {}",
-            payload_repo.unwrap_or("(none)"),
-            input.repository
-        ));
     }
     if event == "schedule" {
         outcome.decision.concurrency = "schedule".to_string();
         return Ok("a schedule".to_string());
     }
+    check_repository(input)?;
     // A schedule has no sender; every other event has, and it is the actor.
     let sender = str_at(input.payload, &["sender", "login"]).ok_or("the event has no sender")?;
     if sender != input.actor {
@@ -547,7 +569,9 @@ fn read(input: &Input<'_>, outcome: &mut Outcome) -> std::result::Result<String,
             input.actor
         ));
     }
-    outcome.decision.role = check_actor(input)?;
+    let bot =
+        input.actor.ends_with("[bot]") || str_at(input.payload, &["sender", "type"]) == Some("Bot");
+    outcome.decision.role = check_actor(input.trigger, input.actor, bot, input.permission)?;
     if event == "workflow_dispatch" {
         outcome.decision.concurrency = "dispatch".to_string();
         return Ok(format!("dispatched by {}", input.actor));
@@ -564,27 +588,41 @@ fn read(input: &Input<'_>, outcome: &mut Outcome) -> std::result::Result<String,
     }
 }
 
+fn check_repository(input: &Input<'_>) -> std::result::Result<(), String> {
+    let repo = str_at(input.payload, &["repository", "full_name"]);
+    if repo.is_none_or(|name| !name.eq_ignore_ascii_case(input.repository)) {
+        return Err(format!(
+            "the event's repository {} is not {}",
+            repo.unwrap_or("(none)"),
+            input.repository
+        ));
+    }
+    Ok(())
+}
+
 /// Who the actor is: a bot on the list, or a collaborator with a listed
 /// role. The bot check comes first so that a bot is never admitted by a
 /// role it happens to hold.
-fn check_actor(input: &Input<'_>) -> std::result::Result<Option<String>, String> {
-    let actor = input.actor;
-    let is_bot = actor.ends_with("[bot]")
-        || str_at(input.payload, &["sender", "type"]).is_some_and(|kind| kind == "Bot");
+fn check_actor(
+    trigger: &Trigger,
+    actor: &str,
+    is_bot: bool,
+    permission: Option<&Permission>,
+) -> std::result::Result<Option<String>, String> {
     if actor == GITHUB_ACTIONS {
         return Err("github-actions[bot] may not start a run: that is a loop".to_string());
     }
     if is_bot {
-        return if input.trigger.bots.iter().any(|bot| bot == actor) {
+        return if trigger.bots.iter().any(|bot| bot == actor) {
             Ok(None)
         } else {
             Err(format!("{actor} is a bot the bounds do not list"))
         };
     }
-    if input.trigger.roles.iter().any(|role| role == ALL_ROLES) {
+    if trigger.roles.iter().any(|role| role == ALL_ROLES) {
         return Ok(None);
     }
-    let Some(permission) = input.permission else {
+    let Some(permission) = permission else {
         return Err(format!(
             "no permission of {actor} was given, and one is needed"
         ));
@@ -596,12 +634,12 @@ fn check_actor(input: &Input<'_>) -> std::result::Result<Option<String>, String>
         ));
     }
     let role = permission.role();
-    if input.trigger.roles.iter().any(|allowed| allowed == role) {
+    if trigger.roles.iter().any(|allowed| allowed == role) {
         Ok(Some(role.to_string()))
     } else {
         Err(format!(
             "{actor} has the role {role:?}, and the bounds admit {:?}",
-            input.trigger.roles
+            trigger.roles
         ))
     }
 }
@@ -763,6 +801,16 @@ fn read_pull_request(
         .payload
         .get("pull_request")
         .ok_or("no pull request in the event")?;
+    record_pull(input, pull, action, command, outcome)
+}
+
+fn record_pull(
+    input: &Input<'_>,
+    pull: &Value,
+    action: &str,
+    command: Option<String>,
+    outcome: &mut Outcome,
+) -> std::result::Result<String, String> {
     let item = item_of(input, pull, ItemKind::PullRequest)?;
     let head = Some(check_head(input, pull)?);
     outcome.text = Text {
@@ -782,7 +830,10 @@ fn read_pull_request(
     decision.base = base_of(pull)?;
     decision.head = head;
     decision.command = command;
-    let reason = format!("pull request #{} {action} by {}", item.number, input.actor);
+    let reason = format!(
+        "pull request #{} {action} by {}",
+        item.number, decision.actor
+    );
     decision.item = Some(item);
     Ok(reason)
 }
@@ -1096,6 +1147,7 @@ mod tests {
                 repository: "octo/repo",
                 permission: Some(&permission),
                 pull_request: None,
+                resolved_review: None,
             });
             assert_eq!(
                 outcome.decision.admitted, admitted,

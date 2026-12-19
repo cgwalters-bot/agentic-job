@@ -7363,16 +7363,6 @@ const TEXTS: &[(&str, &str, &[&str])] = &[
       (github.event_name == 'workflow_dispatch' && needs.pool.result == 'success'))
 "],
     ),
-    // The policy job reads the bounds at the workflow's commit for
-    // pull_request_target, and the agent stays on the event's base.
-    (
-        "policy.yml",
-        "policy",
-        &[
-            "\n      ref: ${{ inputs.review && !inputs.review-item && (github.event.pull_request.base.sha || inputs.base) || github.sha }}\n",
-            "\n          ref: ${{ github.event_name == 'pull_request_target' && github.workflow_sha || (inputs.review && !inputs.review-item && (github.event.pull_request.base.sha || inputs.base) || github.sha) }}\n",
-        ],
-    ),
     // Without AGENT_CONFIG, review and dispatch read this source's
     // hosted.toml, which the policy job checks out before reading it.
     (
@@ -8230,6 +8220,37 @@ fn evaluate(expression: &str, context: &[(&str, Expr)]) -> Expr {
     let value = parser.or();
     assert_eq!(parser.at, parser.tokens.len(), "{expression:?}");
     value
+}
+
+#[test]
+fn workflow_run_uses_the_consumer_commit_for_policy_and_setup() {
+    let policy = definition("policy.yml");
+    let job = &policy["jobs"]["policy"];
+    let checkout = job["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .find(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|action| action.starts_with("actions/checkout@"))
+                && step["with"]["path"].as_str().is_none()
+        })
+        .unwrap();
+    let consumer = "c".repeat(40);
+    let context = [
+        ("github.event_name", Expr::text("workflow_run")),
+        ("github.sha", Expr::text(&consumer)),
+        (
+            "github.event.workflow_run.head_sha",
+            Expr::text(&"a".repeat(40)),
+        ),
+        ("inputs.base", Expr::text("stable")),
+        ("inputs.review", Expr::Bool(true)),
+    ];
+    for value in [&checkout["with"]["ref"], &job["outputs"]["ref"]] {
+        assert_eq!(evaluate(expression(value), &context).render(), consumer);
+    }
 }
 
 struct Parser<'a> {

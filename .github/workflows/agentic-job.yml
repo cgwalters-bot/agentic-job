@@ -72,6 +72,10 @@ on:
         description: Public GitHub OWNER/REPO@COMMIT providing workflow/review.md; review-task becomes optional caller-base additions
         type: string
         default: ""
+      review-notifier:
+        description: Notifier filename under .github/workflows for opt-in workflow_run code reviews
+        type: string
+        default: ""
       review-item:
         description: Positive pull request number for an operator-dispatched review (not an event run)
         type: string
@@ -523,6 +527,7 @@ jobs:
       advisory: ${{ inputs.advisory }}
       review-task: ${{ inputs.review-task }}
       review-shared-task: ${{ inputs.review-shared-task }}
+      review-notifier: ${{ inputs.review-notifier }}
       review-item: ${{ inputs.review-item }}
       review-head: ${{ inputs.review-head }}
       push-item: ${{ inputs.push-item }}
