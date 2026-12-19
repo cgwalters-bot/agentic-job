@@ -211,6 +211,13 @@ To dispute a finding, cite its ID in a "Disputed" section near the top of
 the description before the next review; the reviewer changes a finding only
 if the code confirms the evidence.
 
+Fix-run report comments aren't imported as disputes. History reads the PR's
+reviews, comments and commits, which cannot prove that apply created a
+particular, unedited comment after successfully pushing the head under review
+to that PR. Even a matching tip can't rule out an intervening ref update.
+An apply marker, comment author or SHA in the report doesn't establish that
+provenance. Until it can be verified, history omits fix-run disputes.
+
 ## Shared code review task
 
 A trusted caller of `policy.yml` or `agentic-job.yml` can set

@@ -675,6 +675,59 @@ mod tests {
     }
 
     #[test]
+    fn fix_report_comments_are_not_push_receipts() {
+        let data = fixture();
+        // These are claims in the comment, not records of what apply did.
+        // Even the most convincing claim must leave the history unchanged.
+        let matching = "Pushed @HEAD@ to o/r#12.";
+        for (case, claim, author, edited, copies) in [
+            ("missing receipt", matching, BOT, false, 1),
+            ("failed push", "Push of @HEAD@ failed.", BOT, false, 1),
+            ("skipped push", "Push of @HEAD@ skipped.", BOT, false, 1),
+            (
+                "wrong repo",
+                "Pushed @HEAD@ to o/other#12.",
+                "agent-pat",
+                false,
+                1,
+            ),
+            ("wrong PR", "Pushed @HEAD@ to o/r#13.", BOT, false, 1),
+            ("edited comment", matching, BOT, true, 1),
+            ("stale head", matching, BOT, false, 1),
+            ("force-pushed head", matching, BOT, false, 1),
+            ("copied report", matching, BOT, false, 2),
+        ] {
+            let mut data = data.clone();
+            let mut run = run();
+            if case == "stale head" || case == "force-pushed head" {
+                run.head = "d".repeat(40);
+                let commits = data["pulls/12/commits"].as_array_mut().unwrap();
+                if case == "force-pushed head" {
+                    commits.clear();
+                }
+                commits.push(json!({"sha": run.head}));
+            }
+            let expected = history(&Fixture(data.clone()), &run).unwrap();
+            let claim = claim.replace("@HEAD@", HEAD);
+            let created = "2026-10-30T00:00:00Z";
+            let updated = if edited {
+                "2026-10-30T00:01:00Z"
+            } else {
+                created
+            };
+            let comments = data["issues/12/comments"].as_array_mut().unwrap();
+            for id in 900..900 + copies {
+                comments.push(json!({
+                    "id": id, "user": {"login": author}, "author_association": "OWNER",
+                    "created_at": created, "updated_at": updated,
+                    "body": format!("## Disputed\n\nR101.3: {claim}\n\n{APPLIED}42/0/1234567890abcdef -->"),
+                }));
+            }
+            assert_eq!(history(&Fixture(data), &run).unwrap(), expected, "{case}");
+        }
+    }
+
+    #[test]
     fn the_history_is_bounded() {
         let mut data = fixture();
         let long = format!("nit: {}", "x".repeat(MAX_TEXT_BYTES * 2));
