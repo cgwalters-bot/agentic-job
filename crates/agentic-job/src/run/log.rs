@@ -1,5 +1,4 @@
-//! The condensed transcript on its way to the job's log and to
-//! `condensed.log`: a line per event of the session, with the agent's
+//! The staged `condensed.log`: a line per event of the session, with the agent's
 //! words in it.
 //!
 //! Two things are done to every line. Secrets are replaced: the values
@@ -42,20 +41,17 @@ pub fn shown(redactor: &Shared, line: &str) -> String {
     one_line(&redactor.with(|redactor| redactor.redact(line).into_owned()))
 }
 
-/// A writer that passes on whole lines, each as [`shown`], to the job's
-/// log and to a file.
-pub struct Condensed<W: Write> {
-    log: W,
+/// A writer that passes whole lines, each as [`shown`], to the staged file.
+pub struct Condensed {
     file: File,
     redactor: Shared,
     /// The line being written, until its newline.
     line: Vec<u8>,
 }
 
-impl<W: Write> Condensed<W> {
-    pub fn new(log: W, file: File, redactor: Shared) -> Self {
+impl Condensed {
+    pub fn new(file: File, redactor: Shared) -> Self {
         Self {
-            log,
             file,
             redactor,
             line: Vec::new(),
@@ -65,15 +61,11 @@ impl<W: Write> Condensed<W> {
     fn emit(&mut self, line: &[u8]) -> io::Result<()> {
         let text = String::from_utf8_lossy(line);
         let clean = format!("{}\n", shown(&self.redactor, text.trim_end_matches('\n')));
-        // The file first: it is what is uploaded, and a log nobody reads
-        // any more must not cost it a line.
-        let filed = self.file.write_all(clean.as_bytes());
-        self.log.write_all(clean.as_bytes())?;
-        filed
+        self.file.write_all(clean.as_bytes())
     }
 }
 
-impl<W: Write> Write for Condensed<W> {
+impl Write for Condensed {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.line.extend_from_slice(buf);
         while let Some(end) = self.line.iter().position(|&b| b == b'\n') {
@@ -86,12 +78,11 @@ impl<W: Write> Write for Condensed<W> {
     /// What is held of an unfinished line stays held: a secret may be
     /// half written.
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        self.log.flush()
+        self.file.flush()
     }
 }
 
-impl<W: Write> Drop for Condensed<W> {
+impl Drop for Condensed {
     fn drop(&mut self) {
         let rest = std::mem::take(&mut self.line);
         if !rest.is_empty() {
@@ -105,26 +96,6 @@ impl<W: Write> Drop for Condensed<W> {
 mod tests {
     use super::*;
 
-    #[derive(Clone, Default)]
-    struct Buffer(Arc<Mutex<Vec<u8>>>);
-
-    impl Buffer {
-        fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-        }
-    }
-
-    impl Write for Buffer {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     fn redactor() -> Shared {
         Shared::new(Redactor::new(["praxis-run-abcdef", "short"]).unwrap())
     }
@@ -133,9 +104,9 @@ mod tests {
     fn secrets_are_replaced_even_when_written_in_pieces() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("condensed.log");
-        let (out, redactor) = (Buffer::default(), redactor());
+        let redactor = redactor();
         let token = format!("gh{}_{}", "p", "a1B2".repeat(10));
-        let mut log = Condensed::new(out.clone(), File::create(&path).unwrap(), redactor.clone());
+        let mut log = Condensed::new(File::create(&path).unwrap(), redactor.clone());
         for piece in [
             "the token is praxis-run-",
             "abcdef, twice: praxis-run-abcdef\nand ",
@@ -146,10 +117,9 @@ mod tests {
         }
         let two = "the token is [REDACTED], twice: [REDACTED]\n\
                    and [REDACTED] is a shape, short is not\n";
-        assert_eq!(out.text(), two);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), two);
         drop(log);
         let all = format!("{two}no newline, [REDACTED]\n");
-        assert_eq!(out.text(), all);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), all);
         assert_eq!(redactor.count(), 4);
     }

@@ -55,7 +55,7 @@ pub const REFUSED_DIR: &str = "refused-handback";
 const STAGING_DIR: &str = "staging";
 const TRANSCRIPT_DIR: &str = "transcript";
 /// The largest file that is published.
-const MAX_FILE_BYTES: u64 = 1 << 30;
+pub(super) const MAX_FILE_BYTES: u64 = 1 << 30;
 /// The largest hand-back file that public-base evidence may exempt lines of.
 const MAX_BASE_BYTES: u64 = 1 << 20;
 /// zstd's default level.
@@ -99,6 +99,25 @@ impl std::fmt::Display for SecretAt {
 }
 
 impl std::error::Error for SecretAt {}
+
+pub(super) fn refusal_code(err: &anyhow::Error) -> &'static str {
+    if err.is::<SecretAt>() {
+        "secret_found"
+    } else if let Some(code) = err.downcast_ref::<GateRefusal>() {
+        code.0
+    } else {
+        "staging_read"
+    }
+}
+
+#[derive(Debug)]
+struct GateRefusal(&'static str);
+
+impl std::fmt::Display for GateRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
 
 /// Writes where ERR, the gate's refusal, found a secret to
 /// [`SECRET_AT_FILE`]; nothing for any other refusal.
@@ -326,10 +345,12 @@ impl Staging {
         redactor: &Shared,
         public: &PublicAddresses,
     ) -> Result<()> {
-        ensure!(
-            gate.ended,
-            "the run was not ended at the inference proxy, so its token may still be live"
-        );
+        if !gate.ended {
+            return Err(anyhow::anyhow!(
+                "the run was not ended at the inference proxy, so its token may still be live"
+            )
+            .context(GateRefusal("token_active")));
+        }
         for (label, dir) in [
             (RUN_DIR, self.run()),
             (TRANSCRIPT_DIR, self.transcript()),
@@ -349,9 +370,7 @@ impl Staging {
                         .nth(line - 1)
                         .is_some_and(|line| redact::is_private_key(line.as_bytes()))
                     {
-                        eprintln!(
-                            "{label}/{name}, line {line}: base already contains this; allowed"
-                        );
+                        eprintln!("base already contains this; allowed");
                     }
                 }
                 let found = redactor
@@ -368,11 +387,12 @@ impl Staging {
                 }
             }
         }
-        ensure!(
-            !gate.fake_agent || redactor.count() > 0,
-            "the redaction replaced nothing in a run of the fake agent, whose session prints a \
-             secret-shaped string"
-        );
+        if gate.fake_agent && redactor.count() == 0 {
+            return Err(anyhow::anyhow!(
+                "the redaction replaced nothing in a run of the fake agent"
+            )
+            .context(GateRefusal("redaction_inactive")));
+        }
         Ok(())
     }
 

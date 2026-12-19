@@ -43,7 +43,7 @@ pub mod brief;
 pub mod clone;
 pub mod egress;
 pub mod enter;
-mod evidence;
+pub mod evidence;
 pub mod gate;
 pub mod handback;
 pub mod inference;
@@ -227,9 +227,8 @@ struct Plan {
     /// Where the session keeps the agent's resources, sampled late in the
     /// run, for the transcript; none for a run that samples none.
     sample_resources: Option<session::Samples>,
-    /// Where snapshots go while the agent runs, and the prefix of their
-    /// names; none for a run that uploads none.
-    evidence: Option<(evidence::Service, String)>,
+    /// Collect optional evidence for a separate post-publication upload.
+    evidence: bool,
     identity: Identity,
     /// What `policy` allowed this run: the target, and where it is cloned
     /// from.
@@ -863,16 +862,6 @@ impl Plan {
         let run_id = run_id(&meta)?;
         let policy = policy::Policy::load(&args.policy)?;
         clone::check(&policy)?;
-        // Diagnostics only: a run without the artifact service goes on.
-        let evidence = upload_evidence
-            .then(|| anyhow::Ok((evidence::Service::from_env()?, evidence::prefix()?)))
-            .and_then(|found| {
-                found
-                    .inspect_err(|err| {
-                        eprintln!("warning: no evidence is uploaded while the agent runs: {err:#}")
-                    })
-                    .ok()
-            });
         if policy.private {
             check_private(
                 config.egress.proxy,
@@ -1004,7 +993,7 @@ impl Plan {
             nudges,
             goal,
             sample_resources: sample_resources.then(session::Samples::default),
-            evidence,
+            evidence: upload_evidence,
             identity: Identity {
                 oidc,
                 run_token,
@@ -1447,11 +1436,7 @@ impl Plan {
             launch: self.sandbox.launch(author.launch_env())?,
             clients: Clients::none(),
             bridge,
-            log: Box::new(log::Condensed::new(
-                std::io::stdout(),
-                condensed,
-                redactor.clone(),
-            )),
+            log: Box::new(log::Condensed::new(condensed, redactor.clone())),
             output,
             restate,
             mcp_servers: prepared.mcp.into_iter().collect(),
@@ -1459,21 +1444,18 @@ impl Plan {
             nudges: self.nudges,
             goal: self.goal,
             sample_resources: self.sample_resources.clone(),
-            on_notice: self.evidence.as_ref().map(|_| Arc::new(Notify::new())),
+            on_notice: self.evidence.then(|| Arc::new(Notify::new())),
         };
         Ok((options, counter, redactor))
     }
 
-    /// Starts the uploads of snapshots while the agent runs, at each
+    /// Starts collecting snapshots while the agent runs, at each
     /// notice of ON_NOTICE among others; none for a run that uploads none.
-    fn upload_evidence(&self, on_notice: Option<Arc<Notify>>) -> Option<evidence::Running> {
-        let ((service, prefix), on_notice) = self.evidence.clone().zip(on_notice)?;
+    fn collect_evidence(&self, on_notice: Option<Arc<Notify>>) -> Option<evidence::Running> {
         let evidence = evidence::Evidence {
-            service,
-            prefix,
             samples: self.sample_resources.clone(),
         };
-        Some(evidence.start(on_notice))
+        Some(evidence.start(on_notice?))
     }
 
     /// Takes the results of SESSION: the agent's hand-back, the
@@ -1561,34 +1543,31 @@ impl Plan {
             // The reasons quote what the agent wrote, and enter the
             // summary after the staged files are redacted.
             session.redactor.with(|redactor| change.redact(redactor));
-            if let Some(why) = &change.dropped {
-                eprintln!("warning: no change handed back: {}", enter::one_line(why));
+            if change.dropped.is_some() {
+                eprintln!("warning: no change handed back");
             }
-            if let Some(why) = &change.requests_dropped {
-                eprintln!("warning: no requests handed back: {}", enter::one_line(why));
+            if change.requests_dropped.is_some() {
+                eprintln!("warning: no requests handed back");
             }
-            if let Some(why) = &change.secondary_dropped {
-                eprintln!("warning: {}", enter::one_line(why));
+            if change.secondary_dropped.is_some() {
+                eprintln!("warning: secondary change dropped");
             }
-            if let Some(why) = &change.memory_dropped {
-                eprintln!("warning: no memory handed back: {}", enter::one_line(why));
+            if change.memory_dropped.is_some() {
+                eprintln!("warning: no memory handed back");
             }
-            if let Some(why) = &change.test_evidence_dropped {
-                eprintln!(
-                    "warning: no test evidence handed back: {}",
-                    enter::one_line(why)
-                );
+            if change.test_evidence_dropped.is_some() {
+                eprintln!("warning: no test evidence handed back");
             }
             change
         };
         // One that changed nothing, or whose change was not handed back,
         // still failed: there is nothing partial to go on from.
         let stopped_short = stopped_short.filter(|_| change.handed_back_patch());
-        if let Some(stopped) = &stopped_short {
-            eprintln!(
-                "warning: {}: handing back the working tree as a partial change",
-                stopped.message.as_deref().unwrap_or_default()
-            );
+        if stopped_short.is_some() {
+            if settled.forgotten {
+                eprintln!("warning: {TOKEN_LOST}");
+            }
+            eprintln!("warning: handing back the working tree as a partial change");
         }
         // One on a forgotten token that has nothing partial fails.
         let token_failed = token_lost
@@ -1662,8 +1641,9 @@ impl Plan {
         let handback_replacements = staging
             .redact_handback_with_public(&session.redactor, &session.public_base)
             .inspect_err(|err| {
-                if let Err(why) = staging.record_refusal(&self.out, err) {
-                    eprintln!("warning: {}", enter::one_line(&format!("{why:#}")));
+                eprintln!("error: hand-back redaction failed (handback_redaction)");
+                if staging.record_refusal(&self.out, err).is_err() {
+                    eprintln!("warning: could not record staging refusal");
                 }
             })?;
 
@@ -1793,8 +1773,12 @@ impl Plan {
         if let Err(err) =
             staging.check_with_public_addresses(gate, &session.redactor, &session.public_base)
         {
-            if let Err(why) = staging.record_refusal(&self.out, &err) {
-                eprintln!("warning: {}", enter::one_line(&format!("{why:#}")));
+            eprintln!(
+                "error: staging gate refused publication ({})",
+                upload::refusal_code(&err)
+            );
+            if staging.record_refusal(&self.out, &err).is_err() {
+                eprintln!("warning: could not record staging refusal");
             }
             return Err(err);
         }
@@ -1807,7 +1791,11 @@ impl Plan {
             .map(|jsonl| (session::RESOURCES_FILE, jsonl))
             .into_iter()
             .collect();
-        staging.publish_with(&self.out, stopped, &resources)?;
+        staging
+            .publish_with(&self.out, stopped, &resources)
+            .inspect_err(|_| {
+                eprintln!("error: could not publish staged results (staging_publish)")
+            })?;
         eprintln!(
             "The agent {} ended: {}. Redacted {} string(s).",
             self.kind.as_str(),
@@ -1980,7 +1968,8 @@ async fn supervise(plan: Plan, args: &Args) -> Result<Exit> {
     let still_preparing = prepared.is_err();
     // Why the session failed, for a session that is summed up without
     // a result of its own: still the run's error once that is done.
-    let mut internal_error = None;
+    let mut internal_error = false;
+    let mut evidence = None;
     let stage = match prepared {
         Err(name) => Stage::Interrupted(name),
         Ok(Err(panic)) => Stage::Broken(anyhow::Error::from(panic).context("preparing the run")),
@@ -1995,10 +1984,10 @@ async fn supervise(plan: Plan, args: &Args) -> Result<Exit> {
                 Ok((options, _counter, redactor)) => {
                     let started = chrono::Utc::now();
                     let limits = options.limits.clone();
-                    let uploads = plan.upload_evidence(options.on_notice.clone());
+                    let collection = plan.collect_evidence(options.on_notice.clone());
                     let ended = signals.or(session::run(options)).await;
-                    if let Some(uploads) = uploads {
-                        uploads.stop();
+                    if let Some(collection) = collection {
+                        evidence = collection.stop().await;
                     }
                     match ended {
                         Err(name) => Stage::Interrupted(name),
@@ -2011,7 +2000,7 @@ async fn supervise(plan: Plan, args: &Args) -> Result<Exit> {
                                 started,
                                 finished,
                             );
-                            internal_error = Some(err);
+                            internal_error = true;
                             Stage::Ended(Session {
                                 result: Box::new(result),
                                 internal_error: true,
@@ -2145,7 +2134,7 @@ async fn supervise(plan: Plan, args: &Args) -> Result<Exit> {
     }
     // A signal while its results were taken is what stopped the run.
     if matches!(stage, Stage::Interrupted(_)) {
-        internal_error = None;
+        internal_error = false;
     }
     let exit = match stage {
         Stage::NotStarted(err) => {
@@ -2183,26 +2172,24 @@ async fn supervise(plan: Plan, args: &Args) -> Result<Exit> {
         Stage::Ended(_) => bail!("the session's results were not taken"),
         Stage::Broken(err) => return Err(err),
     };
-    if let Some(err) = internal_error {
-        if let Some(Err(why)) = &published {
-            eprintln!(
-                "error: nothing of this run may be uploaded: {}",
-                enter::one_line(&format!("{why:#}"))
-            );
-        }
-        return Err(err);
-    }
     ensure!(
         !unclean,
         "the run could not be cleaned up after: see the errors above"
     );
-    if let Some(Err(err)) = published {
-        return Err(err.context(format!(
+    if matches!(published, Some(Err(_))) {
+        bail!(
             "nothing of this run may be uploaded, and nothing was left to upload (the agent's \
              session itself ended with exit state {})",
             exit.code()
-        )));
+        );
     }
+    if matches!(published, Some(Ok(())))
+        && let Some(evidence) = evidence
+        && evidence.stage(&args.out).is_err()
+    {
+        eprintln!("warning: evidence refused (stage_write)");
+    }
+    ensure!(!internal_error, "the session ended in an internal error");
     Ok(exit)
 }
 

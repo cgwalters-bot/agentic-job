@@ -26,6 +26,7 @@ pub struct Seen {
     pub method: String,
     pub path: String,
     pub body: Value,
+    pub raw: Vec<u8>,
 }
 
 /// A forge on loopback that answers each request with ANSWER's status
@@ -65,10 +66,16 @@ impl Forge {
                 }
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
-                let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let raw = body;
+                let body = serde_json::from_slice(&raw).unwrap_or(Value::Null);
                 let route = path.split('?').next().unwrap();
                 let (status, answer) = answer(&method, route);
-                record.lock().unwrap().push(Seen { method, path, body });
+                record.lock().unwrap().push(Seen {
+                    method,
+                    path,
+                    body,
+                    raw,
+                });
                 let answer = answer.to_string();
                 let _ = write!(
                     stream,

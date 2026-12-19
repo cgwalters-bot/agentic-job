@@ -7,19 +7,16 @@
 //! processes (its process group's, and all of the user's) and their
 //! resident memory, and reads the host's free memory and swap, its OOM
 //! kills, its CPU pressure and the free space where the agent works and
-//! where the run writes. Each snapshot is one line of the job's log,
-//! which GitHub streams to an observer while the step runs, and is kept
+//! where the run writes. Each snapshot is one line of the condensed log and is kept
 //! in memory (`Samples`), which a run that ends packs into its transcript
 //! as `resources.jsonl`. Nothing is written to or read back from a
 //! directory the agent can write, which it could have replaced with a
-//! link or a FIFO. Whether GitHub's archived log keeps the lines of a step whose
-//! runner was lost is not established: an observer of the live log has
-//! them either way. Only counts: no command line, path, address or
+//! link or a FIFO. Only counts: no command line, path, address or
 //! prompt.
 //!
 //! It publishes no artifact itself: where the configuration also asks for
-//! `[session] upload-evidence`, `run::evidence` uploads the samples so far
-//! while the agent runs.
+//! `[session] upload-evidence`, `run::evidence` collects the samples so far
+//! for upload after finalization.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};

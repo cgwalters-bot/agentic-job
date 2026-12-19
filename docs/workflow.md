@@ -143,7 +143,7 @@ fail-closed readiness gate remain open in
 | Where | What it holds |
 | --- | --- |
 | The agent | the agent job's own `GITHUB_TOKEN` as `GH_TOKEN`, with `contents`, `issues`, `pull-requests` and `actions` **read** only, expiring with the job, unless `github-reads: false` ([GitHub reads](#github-reads-from-the-agent)); the inference proxy's token for this one run. Not the identity-token request credential, not a model key, not an MCP server's credential, not `SAFE_OUTPUTS_PAT` |
-| The runner's user in the agent job | the agent itself: so the reusable workflow's agent job passes on no model key or MCP credential, and `run --runner-home` refuses `api-key` and MCP servers ([the agent job](#running-it-on-github)); the same read-only job token; under `github-oidc`, the run token the register job before it got, in the `run` step only (the agent job has no `id-token`: [the run token](#the-run-token)); `ACTIONS_RUNTIME_TOKEN` in JavaScript actions, and in the `run` step with [`upload-evidence`](harness.md#resource-samples); whatever the caller's own steps add, such as a network join. Losing root does not separate a step from these ([what a later step can still do](../secure-host/docs/threat-model.md#one-trust-level-for-the-rest-of-the-job)) |
+| The runner's user in the agent job | the agent itself: so the reusable workflow's agent job passes on no model key or MCP credential, and `run --runner-home` refuses `api-key` and MCP servers ([the agent job](#running-it-on-github)); the same read-only job token; under `github-oidc`, the run token the register job before it got, in the `run` step only (the agent job has no `id-token`: [the run token](#the-run-token)); `ACTIONS_RUNTIME_TOKEN` in JavaScript actions, including the post-publication [`upload-evidence`](harness.md#resource-samples) step; whatever the caller's own steps add, such as a network join. Losing root does not separate a step from these ([what a later step can still do](../secure-host/docs/threat-model.md#one-trust-level-for-the-rest-of-the-job)) |
 | `policy`, `check` | the job token with `contents` and `actions` read; no secret. With `require-safe-outputs-pat`, the policy call's `apply-token` job reads with `SAFE_OUTPUTS_PAT` in one step, in the apply environment |
 | `apply` | `SAFE_OUTPUTS_PAT` when the call passes a nonempty one, else the job token with what the call granted ([the apply job and its token](#the-apply-job-and-its-token)) |
 | `activate`, `notify`, `conclude` | the job token with what the call granted, for labels, reactions and status comments; notify and conclude prefer `SAFE_OUTPUTS_PAT` for status comments whenever supplied, including same-repository items |
@@ -2096,9 +2096,8 @@ and a run that died of a rate limit looked like one whose agent had
 crashed (#1842). Now the run action's result step reads `summary.json`
 and names, in its error or warning annotation, the kind of the failure
 the run ended on and how often the task was sent again after a model
-provider's failure; the failures follow in the step's log, each on a
-line that starts with a fixed word, and `summary.md` is the job's
-summary as before.
+provider's failure. Find the failure messages and `summary.md` in the
+`agent-run` artifact, not in the job log or job summary.
 
 The kind is also the run action's `failure-class` output, which
 `agent.yml` and `agentic-job.yml` pass on, and which the status comment
@@ -2239,8 +2238,8 @@ nothing at all.
 
 Jobs of a called workflow are named `CALLER JOB / JOB`: for the example,
 `run / policy`, `run / agent`, `run / check` and `run / apply`. The
-condensed transcript is the group `agent (condensed)` of the step `Run
-the agent` in `run / agent`, and `summary.md` is that job's summary.
+condensed transcript and `summary.md` are in the `agent-run` artifact, not
+streamed to the job log or printed in the job summary.
 
 Artifacts, each name after `artifact-prefix`: `agent-run` (`summary.json`,
 `summary.md`, `condensed.log`, `outcome.json`; 90 days),

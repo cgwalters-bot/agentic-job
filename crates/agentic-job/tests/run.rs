@@ -15,6 +15,8 @@
 // which here are most of the file.
 #![allow(clippy::unwrap_used)]
 
+#[path = "support/loopback.rs"]
+mod loopback;
 #[path = "support/probe.rs"]
 mod probe;
 mod support;
@@ -1179,7 +1181,7 @@ fn a_run_from_clone_to_the_end_of_its_run() {
         home = home.display()
     ));
     assert_eq!(modes, "700\n700\n700");
-    assert!(got.stdout.contains("Fake run"), "{}", got.all());
+    assert!(got.stdout.is_empty(), "{}", got.all());
     assert!(got.stderr.contains("Cloned local/"), "{}", got.all());
 
     let seen = proxy.seen();
@@ -1233,8 +1235,7 @@ fn a_run_from_clone_to_the_end_of_its_run() {
     assert!(summary["redactions"].as_u64() >= Some(1), "{summary:#}");
     assert!(job.text("out/run/summary.md").starts_with("## Agent run: "));
     assert_eq!(job.json("out/run/outcome.json")["tests"][0]["exit_code"], 0);
-    // The job's log is the condensed transcript, and nothing else.
-    assert_eq!(job.text("out/run/condensed.log"), got.stdout);
+    assert!(job.text("out/run/condensed.log").contains("Fake run"));
     let transcript = job.transcript();
     let names: Vec<&str> = transcript.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
@@ -1282,8 +1283,7 @@ fn a_run_from_clone_to_the_end_of_its_run() {
         "changes dropped: create_pull_request is not an allowed output"
     );
     assert!(
-        got.stderr
-            .contains("warning: no change handed back: changes dropped"),
+        got.stderr.contains("warning: no change handed back"),
         "{}",
         got.all()
     );
@@ -2706,9 +2706,9 @@ fn documented_mcp_config_is_refused_before_runner_launch() {
 /// The reason a change is dropped can quote what the agent wrote, and
 /// the agent can write the run token: a `replacement.json` whose
 /// `commits` is a string is refused by naming the string. The job's log
-/// gets it redacted, as every other line of it is.
+/// gets only the status; the staged summary gets the redacted reason.
 #[test]
-fn the_reason_a_change_was_dropped_is_redacted_in_the_job_log() {
+fn the_reason_a_change_was_dropped_is_only_in_the_redacted_summary() {
     let proxy = Proxy::start();
     proxy.admit_unproven();
     let job = Job::new("dropped");
@@ -2735,18 +2735,18 @@ fn the_reason_a_change_was_dropped_is_redacted_in_the_job_log() {
     ]));
     let got = job.own_run(&own_config(&plain(&proxy)));
     assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
-    let warning = got
-        .stderr
-        .lines()
-        .find(|line| line.starts_with("warning: no change handed back: "))
-        .unwrap_or_else(|| panic!("{}", got.all()));
     let want = "replacement.json: invalid type: string \"[REDACTED]\", expected a sequence";
-    assert!(warning.contains(want), "{warning}");
+    assert!(
+        got.stderr
+            .lines()
+            .any(|line| line == "warning: no change handed back")
+    );
+    assert!(!got.all().contains("invalid type: string"));
     assert!(!got.all().contains(&canary_text()), "{}", got.all());
     // Nor is it in the summary's copy of the reason.
     let summary = job.json("out/run/summary.json");
     let error = summary["patch"]["error"].as_str().unwrap();
-    assert!(error.contains("[REDACTED]"), "{summary:#}");
+    assert!(error.contains(want), "{summary:#}");
     assert!(!error.contains(&canary_text()), "{summary:#}");
 }
 
@@ -4311,7 +4311,8 @@ fn a_planted_link_reads_nothing_of_the_runners() {
         // the run's.
         assert_eq!(got.code, Some(EXIT_FAILURE), "{case}: {}", got.all());
         assert!(
-            got.stdout.contains("even after a reminder"),
+            job.text("out/run/condensed.log")
+                .contains("even after a reminder"),
             "{case}: {}",
             got.all()
         );
@@ -4375,28 +4376,21 @@ fn a_run_that_fails_the_gate_leaves_nothing_to_upload() {
             "secret",
             json!([canary(), leak, {"say": "Done."}]),
             true,
-            "pattern: private key header is in what the agent handed back, \
-             safe-outputs/aw-agent-run-4242.patch",
+            Some("pattern: private key header"),
         ),
         (
             "credential",
             json!([canary(), {"write": {"title": "Write", "path": "{cwd}/FAKE.md",
                 "content": format!("{credential}\n")}}, {"say": "Done."}]),
             true,
-            "known run secret: GH_TOKEN is in what the agent handed back, \
-             safe-outputs/aw-agent-run-4242.patch",
+            Some("known run secret: GH_TOKEN"),
         ),
-        (
-            "unredacted",
-            json!([change, {"say": "Done."}]),
-            true,
-            "the redaction replaced nothing in a run of the fake agent",
-        ),
+        ("unredacted", json!([change, {"say": "Done."}]), true, None),
         (
             "live",
             json!([canary(), change, {"say": "Done."}]),
             false,
-            "the run was not ended at the inference proxy",
+            None,
         ),
     ];
     for (case, steps, ends, want) in cases {
@@ -4419,7 +4413,9 @@ fn a_run_that_fails_the_gate_leaves_nothing_to_upload() {
             "{case}: credential in diagnostics"
         );
         assert_eq!(got.code, Some(EXIT_ERROR), "{case}: {}", got.all());
-        assert!(got.stderr.contains(want), "{case}: {}", got.all());
+        if let Some(want) = want {
+            assert!(job.text("out/secret-at").contains(want), "{case}");
+        }
         assert!(
             got.stderr.contains("nothing of this run may be uploaded"),
             "{case}: {}",
@@ -4482,13 +4478,10 @@ fn a_signal_during_the_hand_back_publishes_nothing() {
     assert!(job.nothing_published(), "{}", got.all());
     let left = processes_in(&job.path(HOME_DIR));
     assert!(left.is_empty(), "{left:?}: {}", got.all());
-    assert!(got.stdout.contains("Done."), "{}", got.all());
+    assert!(!got.all().contains("Done."), "{}", got.all());
 }
 
-/// What the agent chooses to say, to call its tools, to print or to name
-/// its files reaches the job's log, and none of it as a command to the
-/// runner that shows the log (agentic-job#3): no line starts with `::`,
-/// and none holds `##[`.
+/// The staged copy keeps command escaping; neither job stream gets a copy.
 #[test]
 fn agent_text_is_no_command_to_the_job_log() {
     let proxy = Proxy::start();
@@ -4510,16 +4503,264 @@ fn agent_text_is_no_command_to_the_job_log() {
     ]));
     let got = job.own_run(&own_config(&plain(&proxy)));
     assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
-    // The agent's words are shown, so this test has something to find,
-    // with the command syntax broken up wherever it is.
     for want in ["add-mask", "stop-commands", ": :error: :a name"] {
-        assert!(got.stdout.contains(want), "{want}: {}", got.all());
+        assert!(job.text("out/run/condensed.log").contains(want));
+        assert!(!got.all().contains(want), "{want}: {}", got.all());
     }
     for line in got.stdout.lines().chain(got.stderr.lines()) {
         assert!(!line.trim_start().starts_with("::"), "{line:?}");
         assert!(!line.contains("##["), "{line:?}");
         assert!(!line.contains('\r') && !line.contains('\u{1b}'), "{line:?}");
     }
+}
+
+#[test]
+fn agent_streams_stay_private_and_evidence_waits_for_finalization() {
+    use base64::Engine;
+
+    for case in [
+        "success-stall",
+        "upload-refused",
+        "internal-error",
+        "gate-refused",
+    ] {
+        let job = Job::new("private-streams");
+        job.own_repository();
+        let proxy = Proxy::start();
+        proxy.admit_unproven().fault_polls(std::iter::repeat_n(
+            Some(Fault::Status(
+                200,
+                r#"{"schema":"praxis-run-usage/v2","requests":30}"#,
+            )),
+            4,
+        ));
+        let published = job.path("out/transcript.tar.zst");
+        let blob = loopback::Forge::new(|_, _| (200, Value::Null));
+        let target = blob.url.clone();
+        let (arrivals, received) = std::sync::mpsc::channel();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let service = loopback::Forge::new(move |_, path| {
+            arrivals.send(published.exists()).unwrap();
+            if case == "success-stall" && path.ends_with("/CreateArtifact") {
+                stalled.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            if case == "upload-refused" {
+                (403, json!({}))
+            } else if path.ends_with("/CreateArtifact") {
+                (200, json!({"ok":true,"signed_upload_url":target}))
+            } else {
+                (200, json!({"ok":true,"artifact_id":"7"}))
+            }
+        });
+        let stdout = "private ACP message";
+        let stderr = "exiting with status 17, as scripted";
+        let mut steps = vec![
+            json!({"say": stdout}),
+            canary(),
+            json!(
+        {"execute": {"title": "Wait for a snapshot trigger", "command": format!(
+            "until grep -q 'budget [n]otice 60%' '{}'; do sleep 0.1; done", job.path("out/work/staging/run/condensed.log").display())}}),
+        ];
+        if case == "internal-error" {
+            // The session cannot write its result. Finalization must still publish
+            // the transcript, the synthesized error result and the queued evidence.
+            steps.push(json!({"execute": {"title":"Simulate result write failure", "command":format!("ln -s missing/result '{}'", job.path("out/work/harness/harness.json").display())}}));
+        } else if case == "gate-refused" {
+            proxy.keep_runs_active();
+        }
+        steps.push(if case == "success-stall" {
+            json!({"say":"Done."})
+        } else {
+            json!({"exit":17})
+        });
+        job.script(&json!(steps));
+        let config = format!(
+            "{}[session]\nsample-resources = true\nupload-evidence = true\n",
+            own_config(&plain(&proxy))
+        );
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"scp":"Actions.Results:run:job"}"#);
+        let mut cmd = job.own_command(&config);
+        for name in PROXY_VARS {
+            cmd.env_remove(name);
+        }
+        let got = Finished::of(
+            cmd.env("ACTIONS_RESULTS_URL", &service.url)
+                .env("ACTIONS_RUNTIME_TOKEN", format!("test.{claims}.sig"))
+                .output()
+                .unwrap(),
+        );
+        for marker in [stdout, stderr] {
+            assert!(!got.all().contains(marker), "{}", got.all());
+        }
+        assert_eq!(
+            got.code,
+            Some(if case == "success-stall" {
+                EXIT_SUCCESS
+            } else if case == "upload-refused" {
+                EXIT_FAILURE
+            } else {
+                EXIT_ERROR
+            }),
+            "{case}: {}",
+            got.all()
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "run contacted the evidence service"
+        );
+        if case == "gate-refused" {
+            assert!(got.stdout.trim().is_empty());
+            assert!(got.stderr.contains("token_active"));
+            assert!(job.nothing_published());
+            continue;
+        }
+        let mut upload = Command::new(BIN);
+        for name in PROXY_VARS {
+            upload.env_remove(name);
+        }
+        let child = upload
+            .args(["upload-evidence", "--receipt", got.stdout.trim(), "--out"])
+            .arg(job.path("out"))
+            .env("ACTIONS_RESULTS_URL", &service.url)
+            .env("ACTIONS_RUNTIME_TOKEN", format!("test.{claims}.sig"))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(received.recv_timeout(Duration::from_secs(10)).unwrap());
+        if case == "success-stall" {
+            release.send(()).unwrap();
+        }
+        let uploaded = Finished::of(child.wait_with_output().unwrap());
+        assert_eq!(uploaded.code, Some(0));
+        if case == "upload-refused" {
+            assert!(uploaded.stderr.contains("CreateArtifact answered 403"));
+        }
+        let seen = service.seen.lock().unwrap();
+        assert!(!seen.is_empty() && received.try_iter().all(|finalized| finalized));
+        if case == "internal-error" {
+            assert!(got.stderr.contains("internal error"));
+            assert!(
+                seen.iter()
+                    .any(|req| req.path.ends_with("/FinalizeArtifact")
+                        && req.body["name"] == "agent-evidence-1")
+            );
+            let requests = blob.seen.lock().unwrap();
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&requests[0].raw)).unwrap();
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).unwrap();
+                let mut body = String::new();
+                std::io::Read::read_to_string(&mut entry, &mut body).unwrap();
+                assert!(!body.contains(stdout) && !body.contains(stderr));
+                match entry.name() {
+                    "snapshot.json" => assert_eq!(
+                        serde_json::from_str::<Value>(&body).unwrap(),
+                        json!({"n":1,"minute":0,"trigger":"budget notice"})
+                    ),
+                    "resources.jsonl" => (),
+                    other => panic!("unexpected snapshot entry {other}"),
+                }
+            }
+            assert!(archive.by_name("snapshot.json").is_ok());
+        }
+        assert!(job.text("out/run/condensed.log").contains(stdout));
+        let transcript = job.transcript();
+        for (file, marker) in [("acp.jsonl", stdout), ("agent-stderr.log", stderr)] {
+            if case == "success-stall" && file == "agent-stderr.log" {
+                continue;
+            }
+            assert!(
+                transcript
+                    .iter()
+                    .any(|(name, data)| name.ends_with(file) && contains(data, marker))
+            );
+        }
+    }
+}
+
+#[test]
+fn evidence_upload_continues_after_a_snapshot_is_refused() {
+    use base64::Engine;
+    use std::io::{Cursor, Write};
+
+    let out = tempfile::tempdir().unwrap();
+    let receipt = [1, 2].map(|n| {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("snapshot.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        write!(
+            zip,
+            "{}",
+            json!({"n": n, "minute": 0, "trigger": "budget notice"})
+        )
+        .unwrap();
+        let zip = zip.finish().unwrap().into_inner();
+        let digest: String = ring::digest::digest(&ring::digest::SHA256, &zip)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        std::fs::write(out.path().join(&digest), &zip).unwrap();
+        format!("{n}:{}:{digest}", zip.len())
+    });
+
+    let blob = loopback::Forge::new(|_, _| (200, Value::Null));
+    let target = blob.url.clone();
+    let mut refuse_first_create = true;
+    let service = loopback::Forge::new(move |_, path| {
+        if path.ends_with("/CreateArtifact") {
+            if std::mem::take(&mut refuse_first_create) {
+                (503, json!({"message": "private service response"}))
+            } else {
+                (200, json!({"ok":true,"signed_upload_url":target}))
+            }
+        } else {
+            (200, json!({"ok":true,"artifact_id":"7"}))
+        }
+    });
+
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(r#"{"scp":"Actions.Results:run:job"}"#);
+    let mut cmd = Command::new(BIN);
+    for name in PROXY_VARS {
+        cmd.env_remove(name);
+    }
+    let got = Finished::of(
+        cmd.args(["upload-evidence", "--receipt", &receipt.join(","), "--out"])
+            .arg(out.path())
+            .env_remove("AGENTIC_JOB_ARTIFACT_PREFIX")
+            .env("ACTIONS_RESULTS_URL", &service.url)
+            .env("ACTIONS_RUNTIME_TOKEN", format!("test.{claims}.sig"))
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
+    assert!(
+        got.stderr
+            .contains("evidence #1 refused: the artifact service's CreateArtifact answered 503"),
+        "{}",
+        got.all()
+    );
+    assert!(!got.all().contains("private service response"));
+    let seen = service.seen.lock().unwrap();
+    let requests: Vec<_> = seen
+        .iter()
+        .map(|req| {
+            (
+                req.path.rsplit('/').next().unwrap(),
+                req.body["name"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            ("CreateArtifact", "agent-evidence-1"),
+            ("CreateArtifact", "agent-evidence-2"),
+            ("FinalizeArtifact", "agent-evidence-2"),
+        ]
+    );
+    assert_eq!(blob.seen.lock().unwrap().len(), 1);
 }
 
 /// A run that cannot announce itself is exit state 4, and its agent

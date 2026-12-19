@@ -219,16 +219,14 @@ updates. Check `notices` in `summary.json` to see which nudges were sent.
 
 ### Resource samples
 
-Set `sample-resources = true` in `[session]` to diagnose a run whose runner is
-lost late in the agent's step. The job's log then shows the minute each budget
+Set `sample-resources = true` in `[session]` to diagnose resource use late
+in a run. The finalized `condensed.log` then shows the minute each budget
 notice falls due, including for an agent that is not sent notices. From minute
 40, every two minutes and at most 160 times, the log also gets a numbered
 `resources #N` line. Each line gives the agent's process counts and resident
 memory, the host's free memory and swap, OOM kills, CPU pressure, and free disk
 where the agent works and where the run writes. The lines hold only counts.
-Watch the job's live log to read them while the step runs; whether GitHub keeps
-them in the archived log of a lost runner has not been checked. A run that ends
-also has them in `resources.jsonl` in its transcript, packed from memory; a
+A run that ends also has them in `resources.jsonl` in its transcript, packed from memory; a
 run that ends before minute 40 has no such file. This is off by default.
 
 A caller has to set `sample-resources = true` to get a report when SIGTERM
@@ -258,25 +256,20 @@ entries read so far and marks the read incomplete if any were read.
 or `/bin`, not from `PATH`. A fact not read in time is reported as not read,
 and nothing in the report changes how the run ends.
 
-A lost runner leaves no job log to download. To keep evidence from such a
-run, also set `upload-evidence = true` in `[session]`, which is off by default.
-While the agent runs, `run` then uploads a numbered artifact,
-`agent-evidence-N` after the run's artifact prefix, every five minutes and
+To collect resource snapshots, set `upload-evidence = true` in `[session]`
+(off by default). `run` takes a snapshot every five minutes and
 whenever a budget notice falls due, at most 80 times. Each holds
 `snapshot.json` (its number, its minute since the session started and its
 trigger), so the series of snapshots also shows when each notice fell due,
 and, once there are any, the samples so far as `resources.jsonl`. They hold only counts and times, no text from the agent, its logs
-or its session: they are published while the run's token is still live and
-before the end-of-run gate and visibility check, which the transcript still
-goes through.
-Download the highest-numbered one from the run's artifacts, even if the run
-never finished. They are kept for 30 days, or the repository's shorter limit.
-[`run`](../run/action.yml) gives `run` the
-runner's artifact token for that step only, and the agent's environment
-doesn't include it. The agent shares the job's user, though, which can reach
-that token anyway ([which tokens reach what](workflow.md#which-tokens-reach-what)).
-Each upload logs a line `Evidence #N at minute M`, or a warning if it
-fails. Failures don't stop the run.
+or its session. After staging succeeds, `run` saves the ZIPs under `--out` and
+prints a receipt on stdout. It does not contact the artifact service. After
+uploading the primary results, the [action](../run/action.yml) calls
+`upload-evidence --out DIR --receipt RECEIPT` with the runner's artifact token.
+It checks the ZIP bytes against the receipt and uses the existing artifact
+request timeout for the whole batch. A lost or refused run uploads no snapshots.
+The artifacts are named `agent-evidence-N`, after the run's artifact prefix,
+and kept for 30 days or the repository's shorter limit.
 
 ## A second agent
 
@@ -297,7 +290,7 @@ if a limit or provider failure stopped the run.
 
 ### Reading a session in the summary
 
-The run summary includes a redacted session preview by default, with the
+The artifact's `summary.md`, not the Actions job summary, includes a redacted session preview by default, with the
 agent's replies shown and each prompt, reasoning block and tool call folded. Set
 `render-session = false` in `[agent]` to disable both the preview and the
 rendered `session.md` in the `agent-run` artifact. Otherwise, open `session.md`

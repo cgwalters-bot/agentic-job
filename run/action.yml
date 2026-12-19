@@ -212,21 +212,6 @@ runs:
           { echo '::error::run.json is not one line per setting'; exit 1; }
         jq -r 'to_entries[] | "\(.key)=\(.value)"' "$JOB_DIR/run.json" | tee -a "$GITHUB_OUTPUT"
         python3 -c 'import tomllib; c = tomllib.load(open("/etc/agentic-job/config.toml", "rb")); print("upload_evidence=" + str(c.get("session", {}).get("upload-evidence") is True).lower())' | tee -a "$GITHUB_OUTPUT"
-    # `[session] upload-evidence`: the runner gives its artifact service to
-    # JavaScript actions only, so this one hands it, masked, to `run`, which
-    # passes no ACTIONS_* variable to the agent. The agent is this job's
-    # user and could come by the token anyway (docs/workflow.md). Off by
-    # default.
-    - name: The artifact service for evidence while the agent runs
-      id: evidence
-      if: ${{ steps.settings.outputs.upload_evidence == 'true' }}
-      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-      with:
-        script: |
-          core.setSecret(process.env.ACTIONS_RUNTIME_TOKEN);
-          core.setOutput('token', process.env.ACTIONS_RUNTIME_TOKEN);
-          core.setOutput('url', process.env.ACTIONS_RESULTS_URL);
-          core.setOutput('retention-days', process.env.GITHUB_RETENTION_DAYS || '');
     # The session comes from this action's pinned source, not target code.
     # It is installed as the agent's user, this step's, in the agent's home.
     - name: Install the built-in scripted session
@@ -287,14 +272,8 @@ runs:
         AGENTIC_JOB_INFERENCE_RUN_TOKEN: ${{ inputs.inference-run-token }}
         RUNNER_HOME: ${{ inputs.runner-home }}
         RUNNER_GATE: ${{ inputs.runner-gate }}
-        # Empty unless the configuration asks for evidence while the agent
-        # runs (the step above); `run` names each snapshot after the prefix.
-        ACTIONS_RUNTIME_TOKEN: ${{ steps.evidence.outputs.token }}
-        ACTIONS_RESULTS_URL: ${{ steps.evidence.outputs.url }}
-        GITHUB_RETENTION_DAYS: ${{ steps.evidence.outputs.retention-days }}
-        AGENTIC_JOB_ARTIFACT_PREFIX: ${{ steps.settings.outputs.artifact_prefix }}
+        UPLOAD_EVIDENCE: ${{ steps.settings.outputs.upload_evidence }}
       run: |
-        echo '::group::agent (condensed)'
         state=0
         [ -z "$REVIEW_HEAD" ] || set -- --review-head "$REVIEW_HEAD"
         [ -z "$WATCH_ITEM" ] || set -- "$@" --watch-item "$WATCH_ITEM"
@@ -322,8 +301,24 @@ runs:
           registration_codes=true
           set -- "$@" --registration-exit-codes
         fi
-        "$binary" run --runner-home "$RUNNER_HOME" --policy "$JOB_DIR/policy.json" --task "$JOB_DIR/task.md" --meta "$JOB_DIR/meta.json" --out "$JOB_DIR/out" "$@" || state=$?
-        echo '::endgroup::'
+        set -- run --runner-home "$RUNNER_HOME" --policy "$JOB_DIR/policy.json" --task "$JOB_DIR/task.md" --meta "$JOB_DIR/meta.json" --out "$JOB_DIR/out" "$@"
+        # Retained binaries predate private output. Neither their condensed
+        # stdout nor their unstructured stderr is suitable for the job log.
+        evidence_help=$("$binary" upload-evidence --help 2>/dev/null) || evidence_help=
+        if [[ "$evidence_help" != *--receipt* ]]; then
+          if [ "${UPLOAD_EVIDENCE:-}" = true ]; then
+            echo '::warning::Evidence snapshots skipped: this binary does not support deferred evidence upload.'
+          fi
+          "$binary" "$@" > /dev/null 2>&1 || state=$?
+        elif [ "${UPLOAD_EVIDENCE:-}" = true ]; then
+          receipt=$("$binary" "$@") || state=$?
+          entry='[0-9]+:[0-9]+:[a-f0-9]{64}'
+          if [[ "$receipt" =~ ^$entry(,$entry)*$ ]]; then
+            echo "evidence-receipt=$receipt" >> "$GITHUB_OUTPUT"
+          fi
+        else
+          "$binary" "$@" > /dev/null || state=$?
+        fi
         registration=
         if [ "$registration_codes" = true ]; then
           case "$state" in
@@ -361,7 +356,9 @@ runs:
           echo "::error::agentic-job run ended with exit state 4 ($class): the run did not start: $reason"
         fi
         [ -z "$class" ] || echo "failure-class=$class" >> "$GITHUB_OUTPUT"
-        [ ! -e "$JOB_DIR/out/run/summary.md" ] || cat "$JOB_DIR/out/run/summary.md" >> "$GITHUB_STEP_SUMMARY"
+        # summary.md can include agent prose and failed tool output. It stays
+        # in the artifact; only fixed classes and numeric counts go to Actions.
+        [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "Run exit state: $state${class:+ ($class)}" >> "$GITHUB_STEP_SUMMARY"
         # Scalar fields only, never agent text or a missing cost turned into zero.
         # Rounded to 1/10000 dollar and bounded, so jq prints plain decimals
         # (no exponent or 17-digit fraction) that the status grammar accepts.
@@ -390,9 +387,9 @@ runs:
         [ ! -e "$JOB_DIR/out/secret-at" ] || at=$(head -c 512 "$JOB_DIR/out/secret-at" | sed -n 1p)
         rule='(known run secret: [A-Za-z_* -]{1,64}|pattern: private key header)'
         if [[ "$at" =~ ^(run|transcript|safe-outputs)/[A-Za-z0-9_.+@=,-]+,\ line\ [0-9]+(\ \($rule\))?$ ]]; then
-          echo "Nothing of this run was uploaded: a secret or a private key is in $at." >> "$GITHUB_STEP_SUMMARY"
+          echo 'Nothing of this run was uploaded (secret_found).' >> "$GITHUB_STEP_SUMMARY"
           [ ! -d "$JOB_DIR/out/refused-handback/safe-outputs" ] ||
-            echo "Recovery files remain private on the runner at out/refused-handback; ephemeral runner removal deletes them." >> "$GITHUB_STEP_SUMMARY"
+            echo "Recovery files remain private on the ephemeral runner." >> "$GITHUB_STEP_SUMMARY"
           echo "secret-at=$at" >> "$GITHUB_OUTPUT"
         fi
     # Re-check visibility before uploading: a repository can become private
@@ -518,13 +515,19 @@ runs:
         path: ${{ inputs.job-dir }}/out/safe-outputs/
         retention-days: 30
         if-no-files-found: ignore
-    # The exit state alone said nothing of a run that died of a rate
-    # limit (#1842): the annotation names the failure's kind, and how
-    # often the task was sent again, from summary.json; the failures
-    # themselves follow in the log, each on a line that starts with a
-    # fixed word and never with `::`, so nothing the agent wrote can act
-    # as a workflow command. The kind was checked against the fixed list
-    # when it became an output; the counts are numbers or nothing.
+    - name: Upload optional resource snapshots
+      if: ${{ steps.settings.outputs.upload_evidence == 'true' && steps.run.outputs.evidence-receipt != '' }}
+      continue-on-error: true
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        JOB_DIR: ${{ inputs.job-dir }}
+        RECEIPT: ${{ steps.run.outputs.evidence-receipt }}
+        AGENTIC_JOB_ARTIFACT_PREFIX: ${{ steps.settings.outputs.artifact_prefix }}
+      with:
+        script: |
+          const dir = process.env.JOB_DIR;
+          const {status} = require('node:child_process').spawnSync(`${dir}/agentic-job`, ['upload-evidence', '--out', `${dir}/out`, '--receipt', process.env.RECEIPT], {stdio: 'inherit'});
+          if (status !== 0) core.warning('Evidence upload refused (worker_failed)');
     - name: The run's result
       shell: bash
       env:
@@ -546,9 +549,7 @@ runs:
           [[ "$resends" =~ ^[0-9]+$ && "$waited" =~ ^[0-9]+$ ]] && [ "$resends" != 0 ] &&
             why="$why; the task was sent again $resends time(s) after ${waited}s of waiting"
           why="$why)"
-          # Each message is one line of at most 200 characters, cut by the binary.
-          jq -r '.failures[]? | "    failure \(.kind): \(.message)"' "$summary" 2> /dev/null | head -n 40 || true
-          echo "summary.md in the job summary and the agent-run artifact say more."
+          jq -r '.failures | select(type == "array") | "Recorded failures: \(length)"' "$summary" 2> /dev/null || true
         fi
         case "$EXIT/$PARTIAL" in
           0/*) ;;

@@ -3129,7 +3129,7 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
         let dir = tempfile::tempdir().unwrap();
         executable(
             &dir.path().join("agentic-job"),
-            "#!/bin/bash\nif [[ \"$2\" == --help ]]; then printf '%s\\n' --startup-exit-codes; exit 0; fi\nprintf '%s\\n' \"$0\" \"$@\" > \"$RECORD\"\nexit \"$STATE\"\n",
+            "#!/bin/bash\nif [[ \"$2\" == --help ]]; then printf '%s\\n' --startup-exit-codes; exit 0; fi\nprintf '%s\\n' \"$0\" \"$@\" > \"$RECORD\"\necho 'private retained transcript'\necho 'private retained diagnostic' >&2\nexit \"$STATE\"\n",
         );
         // Artifact downloads do not preserve executable permissions.
         use std::os::unix::fs::PermissionsExt;
@@ -3142,6 +3142,7 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
         let output = dir.path().join("output");
         let home = dir.path().join("agent-home");
         let registration = matches!(state, 5 | 6);
+        let upload_evidence = state == 5;
         if let Some(class) = class.filter(|_| registration || exit == 1) {
             let summary_dir = dir.path().join(if registration {
                 "out/work/staging/run"
@@ -3151,9 +3152,10 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
             std::fs::create_dir_all(&summary_dir).unwrap();
             std::fs::write(
                 summary_dir.join("summary.json"),
-                serde_json::json!({"failures": [{"kind": class}]}).to_string(),
+                serde_json::json!({"failures": [{"kind": class,"message":"private stderr"},{"kind":"tool_error","message":"private tool output"}]}).to_string(),
             )
             .unwrap();
+            std::fs::write(summary_dir.join("summary.md"), "private session preview").unwrap();
         }
         let result = run_step(
             "run/action.yml",
@@ -3168,9 +3170,25 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
                 ("RECORD", path(&record)),
                 ("GITHUB_OUTPUT", path(&output)),
                 ("GITHUB_STEP_SUMMARY", path(&dir.path().join("summary"))),
+                (
+                    "UPLOAD_EVIDENCE",
+                    if upload_evidence { "true" } else { "false" },
+                ),
             ],
         );
         assert!(result.status.success(), "{result:?}");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(!stdout.contains("private retained transcript"));
+        assert_eq!(
+            stdout.contains("::warning::Evidence snapshots skipped:"),
+            upload_evidence
+        );
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("private retained diagnostic"));
+        assert!(
+            !std::fs::read_to_string(dir.path().join("summary"))
+                .unwrap()
+                .contains("private")
+        );
         let mut expected = if registration {
             format!("registration-summary=true\nexit={exit}\n")
         } else {
@@ -3268,6 +3286,8 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
                 );
             }
             if exit == 1 {
+                assert!(!String::from_utf8_lossy(&gate.stdout).contains("private"));
+                assert!(!String::from_utf8_lossy(&gate.stderr).contains("private"));
                 let annotation =
                     format!("::error::agentic-job run ended with exit state {exit} ({class})");
                 assert!(
@@ -3472,11 +3492,9 @@ fn run_only_publishes_scalar_budget_and_safe_secret_locations() {
         assert_eq!(
             std::fs::read_to_string(summary).unwrap_or_default(),
             if wanted.is_empty() {
-                String::new()
+                "Run exit state: 1\n"
             } else {
-                format!(
-                    "Nothing of this run was uploaded: a secret or a private key is in {wanted}.\n"
-                )
+                "Run exit state: 1\nNothing of this run was uploaded (secret_found).\n"
             }
         );
     }

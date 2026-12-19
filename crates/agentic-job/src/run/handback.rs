@@ -1540,7 +1540,7 @@ fn format_rust(runner: &dyn Runner, dir: &str) -> bool {
             "warning: the change is taken unformatted: the formatter failed ({})",
             out.status
         ),
-        Err(err) => eprintln!("warning: the change is taken unformatted: {err:#}"),
+        Err(_) => eprintln!("warning: the change is taken unformatted: formatter unavailable"),
     }
     false
 }

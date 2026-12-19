@@ -1,20 +1,17 @@
-//! The opt-in live evidence (`[session] upload-evidence`): while the agent
-//! runs, small numbered artifacts of what a lost runner would otherwise
-//! take with it. A hosted runner lost in the agent's step leaves no job
-//! log and no transcript, which is packed only when the run ends.
+//! Opt-in resource snapshots (`[session] upload-evidence`). Keep them
+//! private until the session has ended and its results passed the staging gate.
 //!
 //! Every `EVERY`, and at each budget notice, a snapshot holds its number,
 //! minute and trigger and the resource samples so far
-//! (`session::sampler`). It is zipped and uploaded as `PREFIX`
-//! `agent-evidence-N` through the runner's artifact service, which an
-//! observer can download from a run that never ends.
+//! (`session::sampler`). Its eventual artifact name is `PREFIX` `agent-evidence-N`.
+//!
+//! `run` stages the ZIPs and prints a receipt. A separate `upload-evidence`
+//! invocation checks each ZIP against that receipt; the action invokes it only
+//! after uploading the primary results. A service failure skips only its snapshot;
+//! the HTTP timeout bounds the whole batch.
 //!
 //! Only counts and times: no text of the agent's, its logs or its
-//! session. Those are published only at the end of the run, after the
-//! gate and the check that the repositories are public
-//! (`run/action.yml`); a snapshot is published while the run's token is
-//! live, and before either, so it holds nothing a redaction or a
-//! visibility check would have to vouch for.
+//! session. Text remains subject to the usual redaction and visibility checks.
 //!
 //! The service's token is not passed to the agent: no `ACTIONS_*`
 //! variable reaches it (`session::process`). The agent is `run`'s user,
@@ -23,21 +20,20 @@
 //! write the agent did not already have.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine;
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::session::Samples;
 
-/// What the runner gives JavaScript actions, and `run/action.yml` passes
-/// on to `run` where the configuration asks for evidence.
+/// What the runner gives the JavaScript action that invokes `upload-evidence`.
 pub const RUNTIME_TOKEN_VAR: &str = "ACTIONS_RUNTIME_TOKEN";
 pub const RESULTS_URL_VAR: &str = "ACTIONS_RESULTS_URL";
 /// The run's artifact prefix (`run.json`'s `artifact_prefix`), put
@@ -133,8 +129,7 @@ impl Service {
             .header("User-Agent", USER_AGENT)
             .send(zip)
             .map_err(|err| failed("the artifact store", &err))?;
-        let hash = ring::digest::digest(&ring::digest::SHA256, zip);
-        let hex: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let hex = sha256(zip);
         // Protobuf's JSON: an int64 is a string.
         let request = json!({
             "workflow_run_backend_id": self.run,
@@ -239,24 +234,119 @@ impl Trigger {
 
 /// The uploads of a run.
 pub struct Evidence {
-    pub service: Service,
-    /// Put before each name; checked by [`prefix`].
-    pub prefix: String,
     /// The session's resource samples; none for a run that samples none.
     pub samples: Option<Samples>,
 }
 
-/// The uploads, while they go on.
+/// The collection task has no path to the artifact service.
 pub struct Running {
-    task: JoinHandle<()>,
-    stopped: Arc<AtomicBool>,
+    task: JoinHandle<Vec<(u32, Vec<u8>)>>,
+    stop: oneshot::Sender<()>,
 }
 
 impl Running {
-    /// Takes no further snapshot. One being uploaded may still finish.
-    pub fn stop(self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        self.task.abort();
+    pub async fn stop(self) -> Option<Pending> {
+        let _ = self.stop.send(());
+        match self.task.await {
+            Ok(snapshots) => Some(Pending { snapshots }),
+            Err(_) => {
+                eprintln!("warning: could not collect evidence");
+                None
+            }
+        }
+    }
+}
+
+pub struct Pending {
+    snapshots: Vec<(u32, Vec<u8>)>,
+}
+
+impl Pending {
+    /// Only this receipt, not filenames discovered in the output tree, authorizes
+    /// a later upload. It covers the exact ZIP bytes collected in memory.
+    pub fn stage(self, out: &Path) -> Result<()> {
+        let mut receipt = Vec::new();
+        for (n, zip) in self.snapshots {
+            let digest = sha256(&zip);
+            let mut file = tempfile::NamedTempFile::new_in(out)?;
+            file.write_all(&zip)?;
+            file.persist_noclobber(out.join(&digest))?;
+            receipt.push(format!("{n}:{}:{digest}", zip.len()));
+        }
+        if !receipt.is_empty() {
+            writeln!(std::io::stdout().lock(), "{}", receipt.join(","))?;
+        }
+        Ok(())
+    }
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[derive(Clone, Debug, clap::Args)]
+pub struct Upload {
+    #[arg(long)]
+    out: PathBuf,
+    /// Receipt printed by `run` after publication.
+    #[arg(long)]
+    receipt: String,
+}
+
+impl Upload {
+    pub fn run(&self) {
+        let batch = self.clone();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(batch.upload());
+        });
+        match result.recv_timeout(HTTP_TIMEOUT) {
+            Ok(Ok(())) => (),
+            Ok(Err(code)) => eprintln!("warning: evidence refused ({code})"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!("warning: evidence refused (batch_timeout)")
+            }
+            Err(_) => eprintln!("warning: evidence refused (worker_failed)"),
+        }
+    }
+
+    fn upload(&self) -> Result<(), &'static str> {
+        let service = Service::from_env().map_err(|_| "service_config")?;
+        let prefix = prefix().map_err(|_| "service_config")?;
+        for item in self.receipt.split(',') {
+            let mut parts = item.split(':');
+            let n = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|n| (1..=MAX_SNAPSHOTS).contains(n))
+                .ok_or("receipt")?;
+            let size = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|s| *s <= super::upload::MAX_FILE_BYTES)
+                .ok_or("receipt")?;
+            let digest = parts
+                .next()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or("receipt")?;
+            if parts.next().is_some() {
+                return Err("receipt");
+            }
+            let zip = crate::files::read_regular(&self.out.join(digest), size)
+                .map_err(|_| "snapshot_read")?;
+            if sha256(&zip) != digest {
+                return Err("snapshot_mismatch");
+            }
+            if let Err(err) = service.upload(&format!("{prefix}{NAME}{n}"), &zip) {
+                // Service errors' outer context names only fixed stages or HTTP status.
+                eprintln!("warning: evidence #{n} refused: {err}");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -271,50 +361,25 @@ pub fn prefix() -> Result<String> {
 }
 
 impl Evidence {
-    /// Takes and uploads snapshots, each `EVERY` and at each NOTICE, until
+    /// Takes snapshots, each `EVERY` and at each NOTICE, until
     /// `MAX_SNAPSHOTS` or until stopped.
     pub fn start(self, notice: Arc<Notify>) -> Running {
-        let stopped = Arc::new(AtomicBool::new(false));
-        let evidence = Arc::new(self);
-        let flag = stopped.clone();
+        let (stop, mut stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
             let mut schedule = Schedule::new();
-            while let Some((n, trigger, minute)) = schedule.next(&notice).await {
-                let (evidence, flag) = (evidence.clone(), flag.clone());
-                let done =
-                    tokio::task::spawn_blocking(move || evidence.upload(n, trigger, minute, &flag))
-                        .await
-                        .map_err(anyhow::Error::from)
-                        .and_then(|result| result);
-                match done {
-                    Ok(Some(name)) => eprintln!("Evidence #{n} at minute {minute}: {name}"),
-                    Ok(None) => {}
-                    Err(err) => eprintln!("warning: evidence #{n}: {err:#}"),
+            let mut snapshots = Vec::new();
+            while let Some((n, trigger, minute)) = tokio::select! {
+                sample = schedule.next(&notice) => sample,
+                _ = &mut stopped => None,
+            } {
+                match Self::snapshot(self.samples.as_ref(), n, trigger, minute) {
+                    Ok(zip) => snapshots.push((n, zip)),
+                    Err(_) => eprintln!("warning: could not capture evidence #{n}"),
                 }
             }
+            snapshots
         });
-        Running { task, stopped }
-    }
-
-    /// Takes snapshot N and uploads it; the artifact's name, or none if
-    /// the run was stopped first.
-    fn upload(
-        &self,
-        n: u32,
-        trigger: Trigger,
-        minute: u64,
-        stopped: &AtomicBool,
-    ) -> Result<Option<String>> {
-        if stopped.load(Ordering::SeqCst) {
-            return Ok(None);
-        }
-        let zip = self.snapshot(n, trigger, minute)?;
-        let name = format!("{}{NAME}{n}", self.prefix);
-        let id = self.service.upload(&name, &zip)?;
-        Ok(Some(format!(
-            "uploaded as {name} ({} bytes, ID {id})",
-            zip.len()
-        )))
+        Running { task, stop }
     }
 }
 
@@ -359,10 +424,15 @@ impl Schedule {
 impl Evidence {
     /// Snapshot N as a zip: `SNAPSHOT_FILE`, and the samples so far, which
     /// are numbers only.
-    fn snapshot(&self, n: u32, trigger: Trigger, minute: u64) -> Result<Vec<u8>> {
+    fn snapshot(
+        samples: Option<&Samples>,
+        n: u32,
+        trigger: Trigger,
+        minute: u64,
+    ) -> Result<Vec<u8>> {
         let snapshot = json!({"n": n, "minute": minute, "trigger": trigger.as_str()});
         let mut files = vec![(SNAPSHOT_FILE, (snapshot.to_string() + "\n").into_bytes())];
-        let resources = self.samples.as_ref().and_then(Samples::jsonl);
+        let resources = samples.and_then(Samples::jsonl);
         files.extend(resources.map(|jsonl| (crate::session::RESOURCES_FILE, jsonl)));
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default()
@@ -523,31 +593,15 @@ mod tests {
             .into()
     }
 
-    /// At a budget notice, while the session still runs, a snapshot is
-    /// uploaded, finalized and downloadable.
+    /// Collected evidence keeps its artifact format when released.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_snapshot_is_downloadable_before_the_run_ends() {
+    async fn a_snapshot_is_downloadable_after_release() {
         let (root, store) = serve();
         let runtime = token("Actions.Results:run-1:job-2");
-        let evidence = Evidence {
-            service: Service::new(&format!("{root}/"), runtime.clone(), http()).unwrap(),
-            prefix: "p-".into(),
-            samples: Some(Samples::default()),
-        };
-        let notice = Arc::new(Notify::new());
-        let running = evidence.start(notice.clone());
-        notice.notify_one();
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        let finalized = loop {
-            if let Some(f) = store.lock().unwrap().finalized.get("p-agent-evidence-1") {
-                break f.clone();
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no snapshot was uploaded"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
+        let service = Service::new(&format!("{root}/"), runtime.clone(), http()).unwrap();
+        let zip = Evidence::snapshot(Some(&Samples::default()), 1, Trigger::Notice, 0).unwrap();
+        service.upload("p-agent-evidence-1", &zip).unwrap();
+        let finalized = store.lock().unwrap().finalized["p-agent-evidence-1"].clone();
         assert_eq!(finalized["workflow_run_backend_id"], "run-1");
         assert_eq!(finalized["workflow_job_run_backend_id"], "job-2");
         assert_eq!(
@@ -589,10 +643,6 @@ mod tests {
         assert_eq!(created[0]["version"], ARTIFACT_VERSION);
         assert!(created[0]["expires_at"].as_str().unwrap().ends_with('Z'));
 
-        // Once stopped, a notice uploads nothing more.
-        running.stop();
-        notice.notify_one();
-        tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(store.lock().unwrap().created.len(), 1);
     }
 }

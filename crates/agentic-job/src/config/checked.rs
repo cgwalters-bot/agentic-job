@@ -65,7 +65,7 @@ pub struct Checked {
     pub goal: bool,
     /// Whether the session samples resources (`[session] sample-resources`).
     pub sample_resources: bool,
-    /// Whether `run` uploads evidence while the agent runs
+    /// Whether `run` collects snapshots for upload after finalization
     /// (`[session] upload-evidence`).
     pub upload_evidence: bool,
 }

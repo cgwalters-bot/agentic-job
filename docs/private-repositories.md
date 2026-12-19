@@ -37,8 +37,8 @@ works.
 ## Why runs are public only
 
 Everything a run leaves is readable by whoever can read the caller's CI:
-the job log with the condensed transcript, the summary, artifacts with the
-fuller transcript, tool output and egress evidence, and the published
+the job log, the summary, artifacts with the condensed and full
+transcripts, tool output and egress evidence, and the published
 outputs ([what a run leaves](workflow.md#what-a-run-leaves)). On a public
 caller that is anyone. Shorter retention does not retract a log, a
 download or a published comment.

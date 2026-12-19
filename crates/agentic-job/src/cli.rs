@@ -38,6 +38,8 @@ pub enum Command {
     SecureHost(secure_host::Command),
     /// Run the agent in the sandbox and take what it hands back
     Run(run::Args),
+    /// Upload staged resource snapshots after the primary artifacts are safe
+    UploadEvidence(run::evidence::Upload),
     /// Talk to a session run's agent over its endpoint
     #[command(subcommand)]
     Session(crate::session::Command),
@@ -125,6 +127,10 @@ impl Command {
             Self::Sandbox(command) => command.run(),
             Self::SecureHost(command) => command.run(),
             Self::Run(args) => run::run(args),
+            Self::UploadEvidence(args) => {
+                args.run();
+                Ok(Exit::Success)
+            }
             Self::Session(command) => command.run(),
             Self::CheckKey(args) => run::key_check::run(args),
             Self::CheckApplyToken(args) => crate::apply_token::run(args),
