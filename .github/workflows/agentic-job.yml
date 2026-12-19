@@ -467,11 +467,13 @@ on:
           dispatcher may requeue the run),
           `inference_quota` or `inference_unauthorized` (it will not: do not),
           `inference_refused` (the provider refused the content; do not requeue on the same
-          pool, but the caller may route the item to another pool), or
+          pool, but the caller may route the item to another pool),
+          `registration_unreachable` or `registration_denied` (the gateway did not answer or did
+          not accept registration), or
           `control_unreachable` (the host check before the run could not reach a host outside the
           runner after its retries, so the agent never started; a dispatcher may requeue the run a
           bounded number of times). Empty for a run that ended well
-        value: ${{ jobs.agent.outputs.failure-class }}
+        value: ${{ jobs.register.outputs.failure-class || jobs.agent.outputs.failure-class }}
       applied-artifact-id:
         description: The artifact holding applied.json, which names what the apply job made
         value: ${{ jobs.apply.outputs.applied-artifact-id }}
@@ -604,6 +606,7 @@ jobs:
     # here as it is set, so `register` then refuses.
     outputs:
       run-token: ${{ steps.register.outputs.run-token }}
+      failure-class: ${{ steps.register.outputs.failure-class }}
     steps:
       # As check.yml's: the binary and configuration of a policy call of
       # another commit would register with that commit's code.
@@ -632,7 +635,18 @@ jobs:
           JOB_DIR: ${{ github.workspace }}/.agentic-job
         run: |
           chmod +x "$JOB_DIR/agentic-job"
-          "$JOB_DIR/agentic-job" register --config "$JOB_DIR/config.toml" --output "$GITHUB_OUTPUT"
+          args=()
+          if "$JOB_DIR/agentic-job" register --help | grep -F -- '--summary' >/dev/null; then
+            args+=(--summary "$RUNNER_TEMP/summary.json")
+          fi
+          "$JOB_DIR/agentic-job" register --config "$JOB_DIR/config.toml" --output "$GITHUB_OUTPUT" "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() && steps.register.outputs.summary-written == 'true' }}
+        with:
+          name: ${{ needs.policy.outputs.artifact-prefix }}registration-failure-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/summary.json
+          retention-days: 90
+          if-no-files-found: error
 
   # The agent, as the runner's user without root on the caller's machine:
   # agent.yml, a call so that the run token is one of its secrets, and the

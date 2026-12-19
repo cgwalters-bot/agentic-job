@@ -153,7 +153,7 @@ fn a_run_an_earlier_job_registered_is_taken_over() {
 
     // A re-run of the agent's job alone gets the ended run's token.
     let err = error(take_over());
-    assert!(err.contains("\"finished\", not active"), "{err}");
+    assert!(err.contains("not active"), "{err}");
     proxy.restart();
     let err = error(take_over());
     assert!(err.contains("does not know the run token"), "{err}");
@@ -276,6 +276,105 @@ fn the_register_command_writes_the_token_to_its_output_alone() {
     }
 }
 
+#[test]
+fn registration_failures_emit_a_class_without_a_run_token() {
+    let proxy = Proxy::start();
+    let private_detail = "private fixture detail from the gateway";
+    proxy.fail_registrations((0..3).map(|_| Fault::Status(403, private_detail)));
+    for (url, class, reason, output_writable, summary_writable) in [
+        (
+            "http://127.0.0.1:1",
+            "registration_unreachable",
+            "connection refused",
+            true,
+            true,
+        ),
+        (&*proxy.url, "registration_denied", "HTTP 403", true, true),
+        (&*proxy.url, "registration_denied", "HTTP 403", false, true),
+        (&*proxy.url, "registration_denied", "HTTP 403", true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let output = dir.path().join("output");
+        let summary = dir.path().join(if summary_writable {
+            "summary.json"
+        } else {
+            "missing/summary.json"
+        });
+        std::fs::write(
+            &config,
+            format!(
+                "[agent]\nname = 'claude'\n[limits]\ntimeout-minutes = 10\nuncapped = true\n\
+                 [inference]\nurl = '{url}'\nregister = 'github-oidc'\naudience = '{AUDIENCE}'\n",
+            ),
+        )
+        .unwrap();
+        if output_writable {
+            std::fs::write(&output, "").unwrap();
+        }
+        let got = std::process::Command::new(env!("CARGO_BIN_EXE_agentic-job"))
+            .arg("register")
+            .arg("--config")
+            .arg(config)
+            .arg("--output")
+            .arg(&output)
+            .arg("--summary")
+            .arg(&summary)
+            .env(OIDC_URL_VAR, proxy.oidc_url())
+            .env(OIDC_TOKEN_VAR, REQUEST_BEARER)
+            .env_remove(DEBUG_VAR)
+            .env_remove(STEP_DEBUG_VAR)
+            .output()
+            .unwrap();
+        assert_eq!(got.status.code(), Some(2), "{got:?}");
+        if output_writable {
+            let marker = if summary_writable {
+                "summary-written=true\n"
+            } else {
+                ""
+            };
+            assert_eq!(
+                std::fs::read_to_string(&output).unwrap(),
+                format!("failure-class={class}\n{marker}"),
+                "{got:?}"
+            );
+        } else {
+            assert!(!output.exists());
+        }
+        let text = if summary_writable {
+            let text = std::fs::read_to_string(&summary).unwrap();
+            let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(report["result"], "failure");
+            assert_eq!(report["failures"][0]["kind"], class);
+            assert!(!text.contains(reason));
+            text
+        } else {
+            assert!(!summary.exists());
+            String::new()
+        };
+        let stderr = String::from_utf8(got.stderr).unwrap();
+        assert!(stderr.contains(reason), "{stderr}");
+        for diagnostic in [&text, &stderr] {
+            for excluded in [url, REQUEST_BEARER, private_detail] {
+                assert!(!diagnostic.contains(excluded), "{diagnostic}");
+            }
+        }
+    }
+    assert_eq!(
+        proxy.seen(),
+        [
+            "GET /oidc",
+            "GET /oidc",
+            "POST /v1/runs",
+            "GET /oidc",
+            "POST /v1/runs",
+            "GET /oidc",
+            "POST /v1/runs"
+        ]
+    );
+    assert!(proxy.live_tokens().is_empty());
+}
+
 /// A proxy that is restarting is tried again, with the same identity
 /// token, which the proxy answers with the same run: a lost reply costs
 /// nothing and leaves no second run.
@@ -361,7 +460,7 @@ fn a_run_that_cannot_announce_itself_does_not_start() {
     let refusal = |status, text| vec![Fault::Status(status, text)];
     // (whether the proxy has the run API, what it answers registrations
     // with, the mode, the error, the registrations tried)
-    let cases: [(bool, Vec<Fault>, Mode, &str, usize); 10] = [
+    let cases: [(bool, Vec<Fault>, Mode, &str, usize); 11] = [
         (false, vec![], oidc_mode(), "has no run API (HTTP 404", 1),
         (false, vec![], Mode::Plain, "does not start", 1),
         // A proxy whose policy does not admit unproven runs.
@@ -376,14 +475,14 @@ fn a_run_that_cannot_announce_itself_does_not_start() {
             true,
             refusal(403, "workflow may not register runs\n"),
             oidc_mode(),
-            "refused to register runs of this workflow (HTTP 403: workflow may not register runs)",
+            "refused to register runs of this workflow (HTTP 403)",
             1,
         ),
         (
             true,
             refusal(401, "invalid OIDC token\n"),
             oidc_mode(),
-            "rejected the job's identity token (HTTP 401: invalid OIDC token): its audience is \"mock-proxy\"",
+            "rejected the job's identity token (HTTP 401)",
             1,
         ),
         // No policy at all is not a restart: it is not tried again.
@@ -398,7 +497,7 @@ fn a_run_that_cannot_announce_itself_does_not_start() {
             true,
             vec![Fault::Status(503, "too many runs\n"); 4],
             oidc_mode(),
-            "HTTP 503: too many runs",
+            "HTTP 503",
             4,
         ),
         (
@@ -406,6 +505,13 @@ fn a_run_that_cannot_announce_itself_does_not_start() {
             vec![Fault::Closed; 4],
             oidc_mode(),
             "cannot reach the inference proxy",
+            4,
+        ),
+        (
+            true,
+            vec![Fault::Truncated(403); 4],
+            oidc_mode(),
+            "registration_denied: cannot read the inference proxy's answer (HTTP 403)",
             4,
         ),
         (
@@ -563,10 +669,7 @@ fn a_run_needs_what_its_mode_sends() {
         TIMEOUT_S,
         NEVER,
     ));
-    assert!(
-        err.contains("cannot reach the inference proxy at http://127.0.0.1:1"),
-        "{err}"
-    );
+    assert!(err.contains("cannot reach the inference proxy"), "{err}");
 }
 
 /// A request that gets no answer says which one it was: the CI system's
@@ -629,10 +732,7 @@ fn an_unanswered_request_says_which_it_was() {
         TIMEOUT_S,
         NEVER,
     ));
-    assert!(
-        err.contains("cannot reach the inference proxy at http://127.0.0.1:1"),
-        "{err}"
-    );
+    assert!(err.contains("cannot reach the inference proxy"), "{err}");
     assert!(!err.contains("ID token endpoint"), "{err}");
     assert_eq!(proxy.seen(), ["GET /oidc"]);
 }

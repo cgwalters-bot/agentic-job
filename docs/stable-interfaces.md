@@ -151,6 +151,8 @@ refusal on the same host will fail again.
 | `inference_quota` | The inference account ran out of quota. | no |
 | `inference_unauthorized` | The inference service refused the credential. | no |
 | `inference_refused` | The inference service refused the request's content. | not on the same pool; the caller may route to another pool |
+| `registration_unreachable` | The inference gateway gave no HTTP reply during registration; the agent never started. | a bounded number of times |
+| `registration_denied` | The inference gateway replied but did not accept registration; the agent never started. | check the HTTP status and any built-in hint in the job log; the response body is not logged |
 | `control_unreachable` | The host check before the run could not reach a host outside the runner, so the agent never started; `exit` is 4. | a bounded number of times |
 
 The word is fixed, but it is read from what the agent says and prints, so an

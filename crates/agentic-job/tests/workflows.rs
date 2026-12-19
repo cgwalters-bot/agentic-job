@@ -2870,14 +2870,95 @@ fn documented_runner_configs_parse_and_obey_admission() {
 }
 
 #[test]
+fn workflow_steps_support_a_retained_cli() {
+    for (file, step, command, flag) in [
+        (
+            "agentic-job.yml",
+            "Register the run at the inference proxy",
+            "register",
+            "--summary",
+        ),
+        (
+            "review.yml",
+            "Register the run at the inference proxy",
+            "register",
+            "--summary",
+        ),
+        (
+            "run/action.yml",
+            "Run the agent",
+            "run",
+            "--registration-exit-codes",
+        ),
+    ] {
+        for supported in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let output = dir.path().join("output");
+            executable(
+                &dir.path().join("agentic-job"),
+                r#"#!/bin/bash
+set -eu
+[[ "$1" == "$COMMAND" ]] || exit 2
+shift
+if [[ "${1-}" == --help ]]; then
+    if [[ "$SUPPORTED" == true ]]; then printf '      %s\n' "$FLAG"; fi
+    exit 0
+fi
+asked=false
+for arg in "$@"; do
+    if [[ "$arg" == "$FLAG" ]]; then asked=true; fi
+done
+[[ "$asked" == "$SUPPORTED" ]] || exit 2
+if [[ "$COMMAND" == register ]]; then printf 'registered=true\n' >> "$GITHUB_OUTPUT"; fi
+"#,
+            );
+            let got = run_step(
+                file,
+                step,
+                dir.path(),
+                &[
+                    ("JOB_DIR", path(dir.path())),
+                    ("RUNNER_TEMP", path(dir.path())),
+                    ("RUNNER_HOME", path(dir.path())),
+                    ("RUNNER_GATE", "false"),
+                    ("GITHUB_OUTPUT", path(&output)),
+                    ("COMMAND", command),
+                    ("FLAG", flag),
+                    ("SUPPORTED", if supported { "true" } else { "false" }),
+                ],
+            );
+            assert!(got.status.success(), "{file}: {got:?}");
+            let expected = if command == "run" {
+                "exit=0\n"
+            } else {
+                "registered=true\n"
+            };
+            assert_eq!(
+                std::fs::read_to_string(output).unwrap(),
+                expected,
+                "{file}, support={supported}"
+            );
+        }
+    }
+}
+
+#[test]
 fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
     let action = definition("run/action.yml");
     let result_env = &named_step(&action, "The run's result")["env"];
-    for exit in [0, 1, 3, 4, 124] {
+    for (state, exit, class) in [
+        (0, 0, None),
+        (1, 1, Some("inference_refused")),
+        (3, 3, None),
+        (4, 4, Some("stall")),
+        (5, 4, Some("registration_unreachable")),
+        (6, 4, Some("registration_denied")),
+        (124, 124, None),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         executable(
             &dir.path().join("agentic-job"),
-            "#!/bin/bash\nprintf '%s\\n' \"$0\" \"$@\" > \"$RECORD\"\nexit \"$STATE\"\n",
+            "#!/bin/bash\nif [[ \"$2\" == --help ]]; then printf '%s\\n' --registration-exit-codes; exit 0; fi\nprintf '%s\\n' \"$0\" \"$@\" > \"$RECORD\"\nexit \"$STATE\"\n",
         );
         // Artifact downloads do not preserve executable permissions.
         use std::os::unix::fs::PermissionsExt;
@@ -2889,12 +2970,17 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
         let record = dir.path().join("record");
         let output = dir.path().join("output");
         let home = dir.path().join("agent-home");
-        if exit == 1 {
-            let summary_dir = dir.path().join("out/run");
+        let registration = matches!(state, 5 | 6);
+        if let Some(class) = class {
+            let summary_dir = dir.path().join(if registration {
+                "out/work/staging/run"
+            } else {
+                "out/run"
+            });
             std::fs::create_dir_all(&summary_dir).unwrap();
             std::fs::write(
                 summary_dir.join("summary.json"),
-                r#"{"failures":[{"kind":"inference_refused"}]}"#,
+                serde_json::json!({"failures": [{"kind": class}]}).to_string(),
             )
             .unwrap();
         }
@@ -2907,15 +2993,18 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
                 ("RUNNER_HOME", path(&home)),
                 ("RUNNER_GATE", "false"),
                 ("REVIEW_HEAD", "review-head"),
-                ("STATE", &exit.to_string()),
+                ("STATE", &state.to_string()),
                 ("RECORD", path(&record)),
                 ("GITHUB_OUTPUT", path(&output)),
                 ("GITHUB_STEP_SUMMARY", path(&dir.path().join("summary"))),
             ],
         );
         assert!(result.status.success(), "{result:?}");
-        let class = (exit == 1).then_some("inference_refused");
-        let mut expected = format!("exit={exit}\n");
+        let mut expected = if registration {
+            format!("registration-summary=true\nexit={exit}\n")
+        } else {
+            format!("exit={exit}\n")
+        };
         if let Some(class) = class {
             expected.push_str(&format!("failure-class={class}\n"));
         }
@@ -2927,6 +3016,7 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
             home.display()
         )));
         assert!(args.contains("--review-head\nreview-head\n"));
+        assert!(args.contains("--registration-exit-codes\n"));
         for (opt_in, artifact_id) in [(false, ""), (false, "123"), (true, ""), (true, "123")] {
             let inputs = [
                 (
@@ -2971,10 +3061,10 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
                     "{gate:?}"
                 );
             }
-            if exit == 1 {
+            if exit == 1 || registration {
                 assert!(
                     String::from_utf8_lossy(&gate.stdout)
-                        .contains("run ended with exit state 1 (inference_refused)"),
+                        .contains(&format!("run ended with exit state {exit} ({class})")),
                     "{gate:?}"
                 );
             }
@@ -3736,7 +3826,7 @@ fn agent_credentials_stay_in_their_deterministic_jobs_and_steps() {
     assert_eq!(
         wrapper
             .lines()
-            .filter(|l| l.contains("needs.register.outputs"))
+            .filter(|l| l.contains("needs.register.outputs.run-token"))
             .collect::<Vec<_>>(),
         ["      INFERENCE_RUN_TOKEN: ${{ needs.register.outputs.run-token }}"]
     );
@@ -3859,9 +3949,11 @@ fn agent_credentials_stay_in_their_deterministic_jobs_and_steps() {
         .collect();
     assert_eq!(
         uses,
-        ["actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"]
+        [
+            "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+            "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+        ]
     );
-    assert!(named_step(&doc, "Register the run at the inference proxy")["run"].as_str().unwrap().trim_end().ends_with(r#""$JOB_DIR/agentic-job" register --config "$JOB_DIR/config.toml" --output "$GITHUB_OUTPUT""#));
     assert_eq!(
         doc["on"]["workflow_call"]["inputs"]["github-reads"]["default"].as_bool(),
         Some(true)
@@ -4289,7 +4381,12 @@ fn caller_network_credentials_are_spent_before_the_agent() {
             .filter_map(|s| s["uses"].as_str())
             .map(|s| s.split('@').next().unwrap())
             .collect::<Vec<_>>(),
-        ["actions/checkout", network, "actions/download-artifact"]
+        [
+            "actions/checkout",
+            network,
+            "actions/download-artifact",
+            "actions/upload-artifact"
+        ]
     );
     let checkout = steps
         .iter()
@@ -4338,7 +4435,6 @@ fn caller_network_credentials_are_spent_before_the_agent() {
             "NETWORK_SECRET: ${{ needs.register.outputs.network-secret }}"
         ]
     );
-    assert!(named_step(&review, "Register the run at the inference proxy")["run"].as_str().unwrap().trim_end().ends_with(r#""$JOB_DIR/agentic-job" register --config "$JOB_DIR/config.toml" --output "$GITHUB_OUTPUT""#));
     assert!(
         !Regex::new(r"secrets\.|github\.token|agentic-job-source")
             .unwrap()
@@ -5414,31 +5510,94 @@ fn refusals_reach_the_conclusion_comment() {
 }
 
 #[test]
-fn inference_refusal_reaches_the_conclusion_comment() {
-    for (class, suffix) in [
-        ("inference_refused", "; failure class: inference_refused"),
-        ("inference_refused\nextra=value", ""),
-    ] {
+fn fixed_failure_classes_reach_the_conclusion_comment() {
+    use agentic_job::run::summary::{CONTROL_UNREACHABLE, FAILURE_KINDS};
+
+    let review = definition("review.yml");
+    let wrapper = definition("agentic-job.yml");
+    let conclude = definition("apply.yml");
+    let env = expression(&named_step(&conclude, "How the run ended")["env"]["FAILURE_CLASS"])
+        .replace(
+            "fromJSON(inputs.agent).outputs.failure-class",
+            "agent.outputs.failure-class",
+        );
+    for (class, valid) in FAILURE_KINDS
+        .into_iter()
+        .chain([CONTROL_UNREACHABLE])
+        .map(|kind| (kind, true))
+        .chain([("registration_denied\nextra=value", false)])
+    {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("step-output");
+        let from_register = class.starts_with("registration_");
+        let (results, exit) = if from_register {
+            ("skipped/skipped/skipped", "")
+        } else {
+            ("failure/skipped/skipped", "1")
+        };
+        let input = if from_register {
+            let jobs = &review["jobs"];
+            let register_class = evaluate(
+                expression(&jobs["register"]["outputs"]["failure-class"]),
+                &[("steps.register.outputs.failure-class", Expr::text(class))],
+            );
+            if valid {
+                let ordinary = evaluate(
+                    expression(
+                        &wrapper["on"]["workflow_call"]["outputs"]["failure-class"]["value"],
+                    ),
+                    &[
+                        (
+                            "jobs.register.outputs.failure-class",
+                            register_class.clone(),
+                        ),
+                        ("jobs.agent.outputs.failure-class", Expr::text("")),
+                    ],
+                );
+                assert_eq!(ordinary.render(), class);
+            }
+            evaluate(
+                expression(&jobs["apply"]["with"]["registration-failure-class"]),
+                &[("needs.register.outputs.failure-class", register_class)],
+            )
+        } else {
+            Expr::text("")
+        };
+        let forwarded = evaluate(
+            &env,
+            &[
+                ("inputs.registration-failure-class", input),
+                (
+                    "agent.outputs.failure-class",
+                    Expr::text(if from_register { "" } else { class }),
+                ),
+            ],
+        )
+        .render();
         let ended = run_step(
             "apply.yml",
             "How the run ended",
             dir.path(),
             &[
-                ("RESULTS", "failure/skipped/skipped"),
-                ("EXIT", "1"),
-                ("FAILURE_CLASS", class),
+                ("RESULTS", results),
+                ("EXIT", exit),
+                ("FAILURE_CLASS", &forwarded),
                 ("WORKFLOW", "test"),
                 ("RUN_URL", "https://example.invalid/run"),
                 ("GITHUB_OUTPUT", path(&output)),
             ],
         );
         assert!(ended.status.success(), "{ended:?}");
+        let suffix = if valid {
+            format!("; failure class: {class}")
+        } else {
+            String::new()
+        };
         assert_eq!(
-            std::fs::read_to_string(output).unwrap(),
+            std::fs::read_to_string(&output).unwrap(),
             format!(
-                "text=❌ [test](https://example.invalid/run) failed (agent, check, apply: failure/skipped/skipped; the agent's exit state: 1{suffix}).\nreaction=confused\n"
+                "text=❌ [test](https://example.invalid/run) failed (agent, check, apply: {results}; the agent's exit state: {}{suffix}).\nreaction=confused\n",
+                if exit.is_empty() { "none" } else { exit },
             )
         );
     }
@@ -6428,7 +6587,7 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         "agentic-job.yml",
         "register",
         &[r"needs: policy\n"],
-        &[r"always\(\)|cancelled\(\)|failure\(\)"],
+        &[r"always\(\)|cancelled\(\)|(?m)^    if: .*failure\(\)"],
     ),
     (
         "agentic-job.yml",

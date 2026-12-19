@@ -2110,7 +2110,26 @@ run requires), or,
 for a model provider's failure the session could not get past
 ([harness.md](harness.md#limits)), `inference_rate_limited`,
 `inference_overloaded`, `inference_unreachable`, `inference_quota`,
-`inference_unauthorized` or `inference_refused`. One more is the action's own and never in
+`inference_unauthorized` or `inference_refused`. Before the agent starts,
+`registration_unreachable` means the inference gateway gave no HTTP
+reply to registration; `registration_denied` means it answered with a status
+that did not accept registration, such as a policy denial. Both stop the run
+without starting the agent. The `registration-failure-<attempt>` artifact
+contains a `summary.json` with the fixed failure kind and message, including
+when the separate `register` job failed. In `agentic-job.yml`, a separate
+`register` job's class is a workflow output; the status comment reports the
+failure without the class. The review workflow's status comment and the
+ordinary workflow's status comment for failures within `run` include the
+class. A local `run` puts this report under
+`--out` at `work/staging/run/summary.json` without publishing completed results,
+so the same output directory can be retried. The report includes no gateway
+URL, headers or raw error text. The job log gives a fixed transport reason
+(such as connection refused, DNS lookup failed, TLS failed or timeout), or
+the HTTP status and any built-in hint. It does not print the gateway endpoint
+or response body for these failures. Workflows using a retained binary only
+request this reporting when its `register` or `run` command supports it.
+
+One more kind is the action's own and never in
 `summary.json`: `control_unreachable`, with `exit` 4, when the host check
 before `run` ([sandbox-check.md](sandbox-check.md#the-egress-policy-and-containers))
 failed only to reach a host outside the runner after its retries, so the

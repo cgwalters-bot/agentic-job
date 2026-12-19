@@ -414,6 +414,7 @@ jobs:
     # job's network step joins with, having no identity token.
     outputs:
       run-token: ${{ steps.register.outputs.run-token }}
+      failure-class: ${{ steps.register.outputs.failure-class }}
       network-secret: ${{ steps.network.outputs.secret }}
     steps:
       # The policy call is by local path, so of this file's commit; unlike
@@ -447,7 +448,18 @@ jobs:
           JOB_DIR: ${{ runner.temp }}/agentic-job
         run: |
           chmod +x "$JOB_DIR/agentic-job"
-          "$JOB_DIR/agentic-job" register --config "$JOB_DIR/config.toml" --output "$GITHUB_OUTPUT"
+          args=()
+          if "$JOB_DIR/agentic-job" register --help | grep -F -- '--summary' >/dev/null; then
+            args+=(--summary "$RUNNER_TEMP/summary.json")
+          fi
+          "$JOB_DIR/agentic-job" register --config "$JOB_DIR/config.toml" --output "$GITHUB_OUTPUT" "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() && steps.register.outputs.summary-written == 'true' }}
+        with:
+          name: ${{ needs.policy.outputs.artifact-prefix }}registration-failure-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/summary.json
+          retention-days: 90
+          if-no-files-found: error
 
   # agentic-job.yml's agent job, agent.yml, with the caller's network
   # step, if any, before secure-host, given what the register job's left
@@ -562,7 +574,7 @@ jobs:
   # before its output was set would post the verdict twice. A carried
   # approval has no comment: the status, or the submitted review, says why.
   apply:
-    needs: [policy, carry, submit-carry, agent, check, submit]
+    needs: [policy, carry, submit-carry, register, agent, check, submit]
     if: >-
       ${{ !cancelled() && needs.policy.result == 'success' &&
           (needs.carry.outputs.from == '' || needs.submit-carry.outputs.fallback == 'true') }}
@@ -578,6 +590,7 @@ jobs:
       policy: ${{ toJSON(needs.policy.outputs) }}
       agent: ${{ toJSON(needs.agent) }}
       check: ${{ toJSON(needs.check) }}
+      registration-failure-class: ${{ needs.register.outputs.failure-class }}
       review-url: ${{ needs.submit.outputs.review-url }}
 
   # The verdict as a commit status on the pull request's head: success only

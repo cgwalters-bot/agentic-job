@@ -1,16 +1,20 @@
 //! Compatibility with the existing Praxis broker: route defaults, run
 //! registration and takeover, usage records, and finalization.
 
+use std::io::ErrorKind;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use crate::session::budget::CountUnavailable;
 
 use super::{
     Answer, Attempt, Ended, HTTP_TIMEOUT, Identity, Method, NEVER, OIDC_TOKEN_VAR, OIDC_URL_VAR,
-    OidcRequest, RUN_TOKEN_VAR, Retry, Stopped, Token, base_url, bearer, http, send,
+    OidcRequest, RUN_TOKEN_VAR, Retry, Stopped, Token, base_url, bearer, http, http_config, send,
+    send_observed,
 };
 
 const RUNS_PATH: &str = "/v1/runs";
@@ -125,6 +129,132 @@ pub(super) enum Registration<'a> {
     Plain,
 }
 
+/// Fixed diagnostics for a registration attempt, never broker-supplied text.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RegistrationFailure {
+    Unreachable,
+    Denied,
+}
+
+impl RegistrationFailure {
+    pub(crate) const fn kind(self) -> &'static str {
+        match self {
+            Self::Unreachable => "registration_unreachable",
+            Self::Denied => "registration_denied",
+        }
+    }
+
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::Unreachable => "No HTTP reply from the inference gateway during registration",
+            Self::Denied => "The inference gateway did not accept registration",
+        }
+    }
+
+    fn attach(failure: Option<Self>, err: anyhow::Error) -> anyhow::Error {
+        match failure {
+            Some(failure) => err.context(failure),
+            None => err,
+        }
+    }
+
+    fn unreadable_reply(
+        status: Option<u16>,
+        expected: u16,
+        error: &ureq::Error,
+    ) -> (Option<Self>, String) {
+        match status {
+            None => (
+                Some(Self::Unreachable),
+                format!(
+                    "cannot reach the inference proxy ({})",
+                    transport_reason(error)
+                ),
+            ),
+            Some(status) => (
+                (status != expected).then_some(Self::Denied),
+                format!("cannot read the inference proxy's answer (HTTP {status})"),
+            ),
+        }
+    }
+}
+
+/// The default resolver can return a generic I/O error. Tag it at the DNS
+/// boundary, where we know which operation failed, without changing lookup
+/// behavior or inspecting the resolver's platform-specific message.
+#[derive(Debug, Default)]
+struct BrokerResolver(DefaultResolver);
+
+impl Resolver for BrokerResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        self.0
+            .resolve(uri, config, timeout)
+            .map_err(|err| match err {
+                ureq::Error::Io(_) => ureq::Error::HostNotFound,
+                err => err,
+            })
+    }
+}
+
+fn transport_reason(error: &ureq::Error) -> &'static str {
+    match error {
+        ureq::Error::Timeout(_) => "timeout",
+        ureq::Error::HostNotFound => "DNS lookup failed",
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::TlsRequired => "TLS failed",
+        ureq::Error::Io(err) => match err.kind() {
+            ErrorKind::ConnectionRefused => "connection refused",
+            ErrorKind::TimedOut => "timeout",
+            // The TLS stream can wrap a handshake error in an I/O error.
+            _ if err
+                .get_ref()
+                .is_some_and(|cause| cause.is::<tokio_rustls::rustls::Error>()) =>
+            {
+                "TLS failed"
+            }
+            _ => "transport error",
+        },
+        _ => "transport error",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn registration_transport_reasons_use_only_fixed_labels() {
+    let detail = "endpoint and raw transport detail";
+    for (error, reason) in [
+        (ureq::Error::HostNotFound, "DNS lookup failed"),
+        (ureq::Error::Timeout(ureq::Timeout::Global), "timeout"),
+        (
+            ureq::Error::Io(std::io::Error::new(ErrorKind::ConnectionRefused, detail)),
+            "connection refused",
+        ),
+        (
+            ureq::Error::Io(std::io::Error::new(
+                ErrorKind::InvalidData,
+                tokio_rustls::rustls::Error::General(detail.into()),
+            )),
+            "TLS failed",
+        ),
+        (ureq::Error::BadUri(detail.into()), "transport error"),
+    ] {
+        let (failure, message) = RegistrationFailure::unreadable_reply(None, 201, &error);
+        assert!(matches!(failure, Some(RegistrationFailure::Unreachable)));
+        assert!(message.ends_with(&format!("({reason})")), "{message}");
+        assert!(!message.contains(detail));
+    }
+}
+
+impl std::fmt::Display for RegistrationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind())
+    }
+}
+
 /// The control API is independent of the resolved provider routes; in
 /// particular, a provider override or a local front never changes this root.
 pub(super) struct Broker {
@@ -135,7 +265,11 @@ pub(super) struct Broker {
 impl Broker {
     pub(super) fn new(root: &str) -> Self {
         Self {
-            http: http(),
+            http: ureq::Agent::with_parts(
+                http_config(),
+                DefaultConnector::default(),
+                BrokerResolver::default(),
+            ),
             root: root.to_owned(),
         }
     }
@@ -154,7 +288,10 @@ impl Broker {
                 identity_proxy,
             } => {
                 if let Some(token) = &identity.run_token {
-                    let record = retry.run(stopped, |_| self.registered_earlier(token))?;
+                    let mut failure = None;
+                    let record = retry
+                        .run(stopped, |_| self.registered_earlier(token, &mut failure))
+                        .map_err(|err| RegistrationFailure::attach(failure, err))?;
                     eprintln!(
                         "Took over run {} that an earlier job registered at the inference proxy",
                         record.name()
@@ -183,7 +320,9 @@ impl Broker {
         let runs = format!("{}{RUNS_PATH}", self.root);
         // After a try that got no answer the proxy may hold the name.
         let mut lost = 0;
-        let (token, record) = retry.run(stopped, |_| {
+        let mut failure = None;
+        let result = retry.run(stopped, |_| {
+            failure = None;
             // The same identity token every time: the proxy answers it
             // with the same run and a new token, so a lost reply costs
             // nothing.
@@ -195,19 +334,25 @@ impl Broker {
                 },
                 (None, None) => return Attempt::Failed("nothing identifies the run".into()),
             };
-            let answer = match send(&self.http, Method::Post, &runs, &[(header.0, &header.1)]) {
+            let mut status = None;
+            let answer = match send_observed(
+                &self.http,
+                Method::Post,
+                &runs,
+                &[(header.0, &header.1)],
+                &mut status,
+            ) {
                 Ok(answer) => answer,
                 Err(err) => {
                     lost += 1;
-                    return Attempt::Again(format!(
-                        "cannot reach the inference proxy at {} ({err}): is this machine on its \
-                         network?",
-                        self.root
-                    ));
+                    let (category, why) = RegistrationFailure::unreadable_reply(status, 201, &err);
+                    failure = category;
+                    return Attempt::Again(why);
                 }
             };
             if answer.status != 201 {
-                let why = self.refusal(&registration, &answer);
+                failure = Some(RegistrationFailure::Denied);
+                let why = refusal(&registration, &answer);
                 return if answer.transient() {
                     Attempt::Again(why)
                 } else {
@@ -220,12 +365,12 @@ impl Broker {
                 Some(Ok(token)) => {
                     Attempt::Done((token, json.get("usage").cloned().and_then(Record::parse)))
                 }
-                _ => Attempt::Failed(format!(
-                    "the inference proxy at {} registered the run and returned no token",
-                    self.root
-                )),
+                _ => Attempt::Failed(
+                    "the inference proxy registered the run and returned no token".into(),
+                ),
             }
-        })?;
+        });
+        let (token, record) = result.map_err(|err| RegistrationFailure::attach(failure, err))?;
         match &record {
             Some(record) => {
                 eprintln!(
@@ -241,19 +386,25 @@ impl Broker {
         Ok((token, record))
     }
 
-    fn own(&self, method: Method, token: &Token) -> Result<Answer, ureq::Error> {
-        send(
+    fn own(
+        &self,
+        method: Method,
+        token: &Token,
+        status: &mut Option<u16>,
+    ) -> Result<Answer, ureq::Error> {
+        send_observed(
             &self.http,
             method,
             &format!("{}{RUN_SELF_PATH}", self.root),
             &[(AUTHORIZATION, &bearer(token.expose()))],
+            status,
         )
     }
 
     /// Poll the run API once. An unavailable or unreadable record is not a
     /// count. A token refusal (HTTP 401) may clear on a later poll.
     pub(super) fn usage(&self, token: &Token) -> Polled {
-        let Ok(answer) = self.own(Method::Get, token) else {
+        let Ok(answer) = self.own(Method::Get, token, &mut None) else {
             return Polled::Unavailable(CountUnavailable::Transport);
         };
         match answer.status {
@@ -270,7 +421,7 @@ impl Broker {
     pub(super) fn end(&self, token: &Token, retry: Retry) -> Result<Ended> {
         const LIVE: &str = "its token may still be live until the run expires";
         retry.run(NEVER, |_| {
-            let answer = match self.own(Method::Delete, token) {
+            let answer = match self.own(Method::Delete, token, &mut None) {
                 Ok(answer) => answer,
                 Err(err) => {
                     return Attempt::Again(format!(
@@ -315,68 +466,76 @@ impl Broker {
     }
 
     /// A token handed over by the registration job must still be active.
-    fn registered_earlier(&self, token: &Token) -> Attempt<Record> {
-        let at = format!("the inference proxy at {}", self.root);
-        let answer = match self.own(Method::Get, token) {
+    fn registered_earlier(
+        &self,
+        token: &Token,
+        failure: &mut Option<RegistrationFailure>,
+    ) -> Attempt<Record> {
+        *failure = None;
+        let mut status = None;
+        let answer = match self.own(Method::Get, token, &mut status) {
             Ok(answer) => answer,
             Err(err) => {
-                return Attempt::Again(format!(
-                    "cannot reach {at} ({err}): is this machine on its network?"
-                ));
+                let (category, why) = RegistrationFailure::unreadable_reply(status, 200, &err);
+                *failure = category;
+                return Attempt::Again(why);
             }
         };
+        if answer.status != 200 {
+            *failure = Some(RegistrationFailure::Denied);
+        }
         match (answer.status, answer.json().and_then(Record::parse)) {
             (200, Some(record)) if record.state() == STATE_ACTIVE => Attempt::Done(record),
-            (200, Some(record)) => Attempt::Failed(format!(
-                "{at} has the run the earlier job registered as {:?}, not active: a re-run of the \
-                 agent's job alone takes the token of a run that has ended; re-run all jobs",
-                record.state()
+            (200, Some(_)) => Attempt::Failed(
+                "the run the earlier job registered is not active; re-run all jobs".into(),
+            ),
+            (200, None) => Attempt::Failed(format!(
+                "the inference proxy answered with no {RECORD_SCHEMA} record"
             )),
-            (200, None) => Attempt::Failed(format!("{at} answered with no {RECORD_SCHEMA} record")),
-            (401, _) => Attempt::Failed(format!(
-                "{at} does not know the run token the earlier job registered (HTTP 401): it has \
-                 ended or expired, or the proxy restarted; re-run all jobs"
-            )),
-            (status, _) if answer.transient() => Attempt::Again(format!("{at}: HTTP {status}")),
+            (401, _) => Attempt::Failed(
+                "the inference proxy does not know the run token the earlier job registered \
+                 (HTTP 401): it has ended or expired, or the proxy restarted; re-run all jobs"
+                    .into(),
+            ),
+            (status, _) if answer.transient() => {
+                Attempt::Again(format!("the inference proxy: HTTP {status}"))
+            }
             (status, _) => Attempt::Failed(format!(
-                "{at} refused the run token the earlier job registered (HTTP {status}: {})",
-                answer.detail()
+                "the inference proxy refused the run token the earlier job registered (HTTP {status})"
             )),
         }
     }
+}
 
-    fn refusal(&self, registration: &Registration<'_>, answer: &Answer) -> String {
-        let at = format!("the inference proxy at {}", self.root);
-        let detail = answer.detail();
-        let status = answer.status;
-        match (status, registration) {
-            (404, _) => format!(
-                "{at} has no run API (HTTP 404 from {RUNS_PATH}), so the run cannot announce itself \
+fn refusal(registration: &Registration<'_>, answer: &Answer) -> String {
+    let at = "the inference proxy";
+    let status = answer.status;
+    match (status, registration) {
+        (404, _) => format!(
+            "{at} has no run API (HTTP 404 from {RUNS_PATH}), so the run cannot announce itself \
                  and does not start: is inference.url the proxy's root? A proxy without the run API \
                  is used with register = \"token-file\""
-            ),
-            (503, _) if detail.starts_with(NOT_CONFIGURED) => {
-                format!("{at} has no policy for registering runs (HTTP 503: {detail})")
-            }
-            (401, Registration::GithubOidc { audience, .. }) => format!(
-                "{at} rejected the job's identity token (HTTP 401: {detail}): its audience is \
-                 {audience:?}, which the proxy's must match, and it must be issued after the proxy \
-                 started"
-            ),
-            (401, Registration::Plain) => format!(
-                "{at} does not register runs without proof (HTTP 401: {detail}): it needs an \
-                 identity token (register = \"github-oidc\"), or its policy must admit unproven runs"
-            ),
-            (403, Registration::GithubOidc { .. }) => format!(
-                "{at} refused to register runs of this workflow (HTTP 403: {detail}): its policy \
-                 must admit it"
-            ),
-            (409, _) => format!(
-                "{at} refused to register this run again (HTTP 409: {detail}): it is registered \
-                 already, or has ended"
-            ),
-            _ => format!("registering the run with {at} failed (HTTP {status}: {detail})"),
+        ),
+        (503, _) if answer.text.trim().starts_with(NOT_CONFIGURED) => {
+            format!("{at} has no policy for registering runs (HTTP 503)")
         }
+        (401, Registration::GithubOidc { .. }) => format!(
+            "{at} rejected the job's identity token (HTTP 401): its audience must match the \
+                 proxy's, and it must be issued after the proxy started"
+        ),
+        (401, Registration::Plain) => format!(
+            "{at} does not register runs without proof (HTTP 401): it needs an \
+                 identity token (register = \"github-oidc\"), or its policy must admit unproven runs"
+        ),
+        (403, Registration::GithubOidc { .. }) => format!(
+            "{at} refused to register runs of this workflow (HTTP 403): its policy \
+                 must admit it"
+        ),
+        (409, _) => format!(
+            "{at} refused to register this run again (HTTP 409): it is registered \
+                 already, or has ended"
+        ),
+        _ => format!("registering the run with {at} failed (HTTP {status})"),
     }
 }
 

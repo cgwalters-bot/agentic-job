@@ -72,7 +72,8 @@ outputs:
       For a run that did not end well, what it ended on, as one of the summary's failure kinds
       (`timeout`, `budget`, `stall`, `agent_exit`, `no_handback` (the agent, reminded once, still
       left none of the output the run requires), `inference_rate_limited`, `inference_overloaded`,
-      `inference_unreachable`, `inference_quota`, `inference_unauthorized`, `inference_refused`), or
+      `inference_unreachable`, `inference_quota`, `inference_unauthorized`, `inference_refused`,
+      `registration_unreachable`, `registration_denied`), or
       `control_unreachable` when the check of the host before the run could not reach a host
       outside the runner after its retries, so the agent never started (exit 4; the action's own
       word, not the summary's): a caller's dispatcher may requeue a run on the first three
@@ -309,8 +310,23 @@ runs:
           false) ;;
           *) echo '::error::runner-gate must be true or false'; exit 1 ;;
         esac
+        registration_codes=false
+        if "$binary" run --help | grep -F -- '--registration-exit-codes' >/dev/null; then
+          registration_codes=true
+          set -- "$@" --registration-exit-codes
+        fi
         "$binary" run --runner-home "$RUNNER_HOME" --policy "$JOB_DIR/policy.json" --task "$JOB_DIR/task.md" --meta "$JOB_DIR/meta.json" --out "$JOB_DIR/out" "$@" || state=$?
         echo '::endgroup::'
+        registration=
+        if [ "$registration_codes" = true ]; then
+          case "$state" in
+            5) state=4; registration=registration_unreachable ;;
+            6) state=4; registration=registration_denied ;;
+          esac
+        fi
+        if [ -n "$registration" ] && [ -f "$JOB_DIR/out/work/staging/run/summary.json" ]; then
+          echo 'registration-summary=true' >> "$GITHUB_OUTPUT"
+        fi
         echo "exit=$state" >> "$GITHUB_OUTPUT"
         [ ! -e "$JOB_DIR/out/run/summary.md" ] || cat "$JOB_DIR/out/run/summary.md" >> "$GITHUB_STEP_SUMMARY"
         # Scalar fields only, never agent text or a missing cost turned into zero.
@@ -340,10 +356,12 @@ runs:
         # that it can be an output and go into a status comment. The
         # message beside it is the agent's and stays in summary.md and
         # the condensed log, never in an output or a workflow command.
-        class=
-        [ ! -e "$JOB_DIR/out/run/summary.json" ] ||
-          class=$(jq -r '[.failures[]? | .kind? | select(. != "tool_error")] | first // ""' "$JOB_DIR/out/run/summary.json") || class=
-        [[ "$class" =~ ^(timeout|budget|stall|agent_exit|no_handback|inference_(rate_limited|overloaded|unreachable|quota|unauthorized|refused))$ ]] || class=
+        class=$registration
+        summary=$JOB_DIR/out/run/summary.json
+        if [ -z "$class" ] && [ -e "$summary" ]; then
+          class=$(jq -r '[.failures[]? | .kind? | select(. != "tool_error")] | first // ""' "$summary") || class=
+          [[ "$class" =~ ^(timeout|budget|stall|agent_exit|no_handback|inference_(rate_limited|overloaded|unreachable|quota|unauthorized|refused))$ ]] || class=
+        fi
         [ -z "$class" ] || echo "failure-class=$class" >> "$GITHUB_OUTPUT"
         # Nothing of such a run is uploaded, its summary included: the
         # place and public rule label, never the match, say what failed.
@@ -456,6 +474,13 @@ runs:
           sleep "$delay"
         done
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: ${{ steps.run.outputs.registration-summary == 'true' }}
+      with:
+        name: ${{ steps.settings.outputs.artifact_prefix }}registration-failure-${{ github.run_attempt }}
+        path: ${{ inputs.job-dir }}/out/work/staging/run/summary.json
+        retention-days: 90
+        if-no-files-found: error
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ steps.settings.outputs.artifact_prefix }}agent-run
         path: ${{ inputs.job-dir }}/out/run/
@@ -492,7 +517,7 @@ runs:
       run: |
         summary=$JOB_DIR/out/run/summary.json
         why=
-        [[ "$CLASS" =~ ^(timeout|budget|stall|agent_exit|no_handback|inference_(rate_limited|overloaded|unreachable|quota|unauthorized|refused))$ ]] || CLASS=
+        [[ "$CLASS" =~ ^(timeout|budget|stall|agent_exit|no_handback|inference_(rate_limited|overloaded|unreachable|quota|unauthorized|refused)|registration_unreachable|registration_denied)$ ]] || CLASS=
         if [ -n "$CLASS" ]; then
           resends=$(jq -r '.resends // 0' "$summary" 2> /dev/null) || resends=
           waited=$(jq -r '.resend_wait_s // 0' "$summary" 2> /dev/null) || waited=
@@ -502,7 +527,9 @@ runs:
           why="$why)"
           # Each message is one line of at most 200 characters, cut by the binary.
           jq -r '.failures[]? | "    failure \(.kind): \(.message)"' "$summary" 2> /dev/null | head -n 40 || true
-          echo "summary.md in the job summary and the agent-run artifact say more."
+          if [[ "$CLASS" != registration_* ]]; then
+            echo "summary.md in the job summary and the agent-run artifact say more."
+          fi
         fi
         case "$EXIT/$PARTIAL" in
           0/*) ;;

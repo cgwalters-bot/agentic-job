@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use super::agent::Kind;
 use super::handback::OMITTED_BINARY_FILES;
-use super::inference::RECORD_SCHEMA;
+use super::inference::{RECORD_SCHEMA, RegistrationFailure};
 use super::prices::{Prices, Tokens};
 use crate::session::budget::AIC_PER_USD;
 use crate::session::digest::{Digest, Dir, EDIT_KINDS, cut};
@@ -83,7 +83,7 @@ pub const META_INFERENCE_ADDRESS: &str = "inference_address";
 /// and still ended without it (`RunResult::no_handback`). The action lets
 /// no other word out of `summary.json`; [`CONTROL_UNREACHABLE`] is its
 /// own.
-pub const FAILURE_KINDS: [&str; 11] = [
+pub const FAILURE_KINDS: [&str; 13] = [
     "timeout",
     "budget",
     "stall",
@@ -95,6 +95,8 @@ pub const FAILURE_KINDS: [&str; 11] = [
     "inference_quota",
     "inference_unauthorized",
     "inference_refused",
+    RegistrationFailure::Unreachable.kind(),
+    RegistrationFailure::Denied.kind(),
 ];
 /// The one `failure-class` that is the run action's own and never in
 /// `summary.json`: `sandbox check` before `run` exited 4, failing only to
@@ -103,6 +105,29 @@ pub const FAILURE_KINDS: [&str; 11] = [
 /// it a bounded number of times, as a host whose own way out is broken
 /// fails the same way.
 pub const CONTROL_UNREACHABLE: &str = "control_unreachable";
+
+/// Before an agent starts there is no session or transcript to summarize.
+pub(super) fn write_registration_failure(path: &Path, failure: RegistrationFailure) -> Result<()> {
+    use std::io::Write;
+
+    let summary = json!({
+        "schema": SCHEMA,
+        "result": "failure",
+        "failures": [{"kind": failure.kind(), "message": failure.message()}],
+    });
+    // Publish only a complete report, without replacing an existing file.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file =
+        tempfile::NamedTempFile::new_in(parent).context("creating registration failure summary")?;
+    writeln!(file, "{}", serde_json::to_string_pretty(&summary)?)
+        .context("writing registration failure summary")?;
+    file.persist_noclobber(path)
+        .context("publishing registration failure summary")?;
+    Ok(())
+}
 
 /// What `run` measured or was configured with.
 #[derive(Debug, Clone)]

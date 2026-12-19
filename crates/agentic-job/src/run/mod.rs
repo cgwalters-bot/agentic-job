@@ -186,6 +186,10 @@ pub struct Args {
     /// passes it when its `runner-gate` input is true
     #[arg(long, requires = "runner_home")]
     pub runner_gate: bool,
+    /// Let the bundled run action distinguish pre-start registration failures
+    /// from other exit-4 outcomes without reading unchecked staging files.
+    #[arg(long)]
+    pub registration_exit_codes: bool,
 }
 
 /// Everything a run is, checked before anything is started or spent.
@@ -1951,7 +1955,7 @@ async fn end_run(run: Arc<Run>, work: &Path) -> Result<Settled> {
 /// Runs PLAN, and leaves no run behind that the proxy still takes a
 /// token for. The agent is this process's own user: what it leaves
 /// behind outside its process group runs until the job ends.
-async fn supervise(plan: Plan) -> Result<Exit> {
+async fn supervise(plan: Plan, registration_exit_codes: bool) -> Result<Exit> {
     let mut signals = Signals::new()?;
     signals.report = plan.sample_resources.is_some().then(|| postmortem::Report {
         work: plan.sandbox.home.join(clone::WORK_DIR),
@@ -2141,11 +2145,24 @@ async fn supervise(plan: Plan) -> Result<Exit> {
     }
     let exit = match stage {
         Stage::NotStarted(err) => {
+            let registration_failure = err.downcast_ref::<inference::RegistrationFailure>();
+            if let Some(&failure) = registration_failure {
+                // Don't publish a completed run's directory: the same --out may be retried.
+                let path = plan.staging.run().join(summary::SUMMARY_FILE);
+                if let Err(why) = summary::write_registration_failure(&path, failure) {
+                    eprintln!("warning: {why}");
+                }
+            }
             eprintln!(
                 "error: the run did not start: {}",
                 enter::one_line(&format!("{err:#}"))
             );
-            Exit::NotStarted
+            match registration_failure.filter(|_| registration_exit_codes) {
+                // The bundled action maps these back to exit 4 for its callers.
+                Some(inference::RegistrationFailure::Unreachable) => Exit::Command(5),
+                Some(inference::RegistrationFailure::Denied) => Exit::Command(6),
+                None => Exit::NotStarted,
+            }
         }
         Stage::Interrupted(name) => {
             eprintln!("error: stopped by {name}");
@@ -2188,7 +2205,7 @@ pub fn run(args: &Args) -> Result<Exit> {
         .enable_all()
         .build()
         .context("starting the async runtime")?;
-    let exit = runtime.block_on(supervise(plan));
+    let exit = runtime.block_on(supervise(plan, args.registration_exit_codes));
     // A step of the preparation that a signal interrupted may still be
     // waiting on a request: it is not waited for.
     runtime.shutdown_background();

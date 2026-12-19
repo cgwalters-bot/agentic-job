@@ -199,7 +199,7 @@ fn stub_detector_gates_and_always_ends_its_run() {
         Case {
             name: "registration refused every time",
             registration: vec![Fault::Status(503, "upstream error\n"); 4],
-            error: "(HTTP 503: upstream error) (after 4 tries over",
+            error: "(HTTP 503) (after 4 tries over",
             ..Case::default()
         },
         // A clean verdict is not enough when the run cannot be ended.

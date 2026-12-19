@@ -72,6 +72,8 @@ impl Request {
 pub enum Fault {
     /// A refusal, with its text.
     Status(u16, &'static str),
+    /// An HTTP status whose body ends before the advertised length.
+    Truncated(u16),
     /// A redirect to this path, which would register the run if it were
     /// followed.
     Redirect(&'static str),
@@ -126,6 +128,16 @@ fn answer(stream: &mut TcpStream, status: u16, body: &str) {
 
 /// As [`answer`], with HEADERS, each line ending in CRLF.
 fn answer_with(stream: &mut TcpStream, status: u16, headers: &str, body: &str) {
+    answer_with_length(stream, status, headers, body, body.len());
+}
+
+fn answer_with_length(
+    stream: &mut TcpStream,
+    status: u16,
+    headers: &str,
+    body: &str,
+    length: usize,
+) {
     let kind = if body.starts_with('{') {
         "application/json"
     } else if body.starts_with("data:") {
@@ -135,8 +147,7 @@ fn answer_with(stream: &mut TcpStream, status: u16, headers: &str, body: &str) {
     };
     let _ = write!(
         stream,
-        "HTTP/1.1 {status} X\r\n{headers}content-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
+        "HTTP/1.1 {status} X\r\n{headers}content-type: {kind}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}",
     );
     // Closing with something of the request unread (the end of an empty
     // chunked body, for one) resets the connection, and the client may
@@ -322,6 +333,7 @@ impl Proxy {
                         };
                         let answer = match &fault {
                             Some(Fault::Status(status, text)) => (*status, (*text).to_owned()),
+                            Some(Fault::Truncated(status)) => (*status, String::new()),
                             Some(Fault::Redirect(_)) => (307, String::new()),
                             Some(Fault::Closed) => (0, String::new()),
                             _ => state.handle(&request),
@@ -330,6 +342,9 @@ impl Proxy {
                     };
                     match fault {
                         Some(Fault::LostReply | Fault::Closed) => {}
+                        Some(Fault::Truncated(_)) => {
+                            answer_with_length(&mut stream, status, "", "", 1);
+                        }
                         Some(Fault::Redirect(path)) => {
                             answer_with(&mut stream, status, &format!("location: {path}\r\n"), "");
                         }

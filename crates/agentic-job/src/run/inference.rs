@@ -38,6 +38,7 @@ use crate::session::budget::{CountLoss, CountUnavailable, RequestCount};
 
 // The public report and the local proxy retain the legacy usage format.
 use praxis::Polled;
+pub(crate) use praxis::RegistrationFailure;
 pub use praxis::{RECORD_SCHEMA, Record};
 
 /// The variables GitHub gives a job with `id-token: write`: all the
@@ -586,10 +587,6 @@ struct Answer {
 }
 
 impl Answer {
-    fn detail(&self) -> String {
-        self.text.trim().chars().take(MAX_DETAIL_CHARS).collect()
-    }
-
     /// The start of its text with SECRET cut out of it, as it is and
     /// JSON-escaped, whole: `check-key` and `run` print this to the job
     /// log before any redaction is set up. The secret is cut out of the
@@ -610,6 +607,10 @@ impl Answer {
 }
 
 fn http() -> ureq::Agent {
+    http_config().into()
+}
+
+fn http_config() -> ureq::config::Config {
     ureq::Agent::config_builder()
         .timeout_global(Some(HTTP_TIMEOUT))
         // A refusal is an answer to read, not an error.
@@ -623,7 +624,6 @@ fn http() -> ureq::Agent {
         // an answer that says it does.
         .max_redirects(0)
         .build()
-        .into()
 }
 
 /// The requests the run API and the identity token take: none has a
@@ -635,12 +635,23 @@ enum Method {
     Delete,
 }
 
-/// Sends a request with no body; `Err` is a failure to get any answer.
+/// Sends a request with no body; `Err` is a failure to get a usable answer.
 fn send(
     agent: &ureq::Agent,
     method: Method,
     url: &str,
     headers: &[(&str, &str)],
+) -> Result<Answer, ureq::Error> {
+    send_observed(agent, method, url, headers, &mut None)
+}
+
+/// Preserve the HTTP status even if reading the answer's body fails.
+fn send_observed(
+    agent: &ureq::Agent,
+    method: Method,
+    url: &str,
+    headers: &[(&str, &str)],
+    status: &mut Option<u16>,
 ) -> Result<Answer, ureq::Error> {
     // The builders differ in type by whether the method takes a body.
     macro_rules! with_headers {
@@ -657,13 +668,14 @@ fn send(
         Method::Post => with_headers!(agent.post(url)).send_empty(),
     };
     let mut response = response?;
-    let status = response.status().as_u16();
+    let code = response.status().as_u16();
+    *status = Some(code);
     let text = response
         .body_mut()
         .with_config()
         .limit(MAX_BODY_BYTES)
         .read_to_string()?;
-    Ok(Answer { status, text })
+    Ok(Answer { status: code, text })
 }
 
 fn bearer(token: &str) -> String {
