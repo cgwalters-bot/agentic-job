@@ -65,7 +65,7 @@ are not stable either.
 | [The reusable workflow](#the-reusable-workflow): inputs, secrets, `exit` and `failure-class` | GitHub | [workflow](workflow.md#a-caller) |
 | [The review workflow's dispatch](#the-review-workflows-dispatch) | GitHub | [review](review.md#dispatched-reviews) |
 | [Configuration files](#configuration-files): bounds, runner and secure-host | GitHub, GitLab, Forgejo | [files read](interface.md#files-read) |
-| [Safe-output requests](#safe-output-requests) and which forge publishes which | GitHub, GitLab, Forgejo | [safe outputs](safe-outputs.md) |
+| [Safe-output requests](#safe-output-requests) and which forge publishes which | GitHub, GitLab, Forgejo | [request fields](bounds-reference.md#request-fields) |
 | [Hand-back files](#hand-back-files) an agent or job leaves | GitHub, GitLab, Forgejo | [what the agent does](safe-outputs.md#what-the-agent-does) |
 | [Publishing from your own CI](#publishing-from-your-own-ci): `apply --forge`, its target and status flags, and its token variables | GitLab, Forgejo | [publishing to GitLab](safe-outputs.md#publishing-to-gitlab), [publishing to Forgejo](safe-outputs.md#publishing-to-forgejo) |
 
@@ -212,10 +212,13 @@ The opt-in `[commit] refuse-build-caches` setting applies only to
 
 The bounds file has these top-level keys: `hosts`, `allow_http`, `repos`,
 `item_sources`, `bases`, `private`, `max_outputs`, `max_patch_bytes`, `max_patch_files`,
-`protected`, `commit_author`, `native_handlers` and `dedupe`, the tables
+`protected`, `commit_author`, `allowed_domains` (accepted but unused),
+`native_handlers` and `dedupe`, the tables
 `[unprotected_files]` and
 [`[provenance]`](safe-outputs.md#provenance-footer), and exactly one forge section: `[github]`, `[gitlab]`
 or `[forgejo]`, each with its `outputs.TYPE` tables.
+See the [bounds reference](bounds-reference.md#top-level-bounds-keys) for their
+options, defaults and limits.
 
 An explicit bounds `commit_author` or runner `[commit] author` sets the
 [agent's Git author](workflow.md#what-the-apply-job-does-before-it-writes).
@@ -252,25 +255,9 @@ A run hands back requests in gh-aw's
 one JSON object per line, with a `type` and that type's fields. The types
 gh-aw defines, and their fields, follow gh-aw at the pinned commit, as
 recorded in [`validation.json`](../safe-outputs/validation.json); `document`
-is agentic-job's own. The bounds decide which
-types a run may use, and each type's page in [safe outputs](safe-outputs.md)
-gives its own target and field checks.
-
-| Type | GitHub | GitLab | Forgejo |
-| --- | --- | --- | --- |
-| `add_comment`, `create_pull_request`, `push_to_pull_request_branch`, `create_pull_request_review_comment`, `create_issue`, `close_issue`, `close_pull_request`, `add_labels`, `remove_labels` | yes | yes | yes |
-| `noop`, `missing_tool`, `missing_data` | no write | no write | no write |
-| `create_discussion`, `update_issue`, `update_pull_request`, `mark_pull_request_as_ready_for_review`, `add_reviewer`, `assign_to_user`, `link_sub_issue`, `hide_comment`, `update_project`, `create_check_run`, `reply_to_pull_request_review_comment`, `resolve_pull_request_review_thread` | yes | refused | refused |
-| `document`, where `native_handlers` lists it ([durable findings documents](safe-outputs.md#durable-findings-documents)) | yes, native only | refused | refused |
-
-On GitLab, `add_labels` and `remove_labels` name their item with exactly one
-of `issue_number` or `pull_request_number`, not `item_number`. See
-[publishing to GitLab](safe-outputs.md#publishing-to-gitlab) and
-[publishing to Forgejo](safe-outputs.md#publishing-to-forgejo).
-
-On GitHub, the bounds' `native_handlers` may list types that agentic-job
-publishes with its own handlers instead of gh-aw's
-([agentic-job's own handlers](safe-outputs.md#agentic-jobs-own-handlers)).
+is agentic-job's own. The [request reference](bounds-reference.md#request-fields)
+lists every type and field, which workflow publishers support them, and where
+check applies narrower rules. The bounds decide which types a run may use.
 
 ## Hand-back files
 

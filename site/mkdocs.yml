@@ -33,8 +33,9 @@ nav:
   - Reference:
       - docs/interface.md
       - docs/safe-outputs.md
-      - docs/gitlab.md
+      - docs/bounds-reference.md
       - docs/stable-interfaces.md
+      - docs/gitlab.md
       - docs/workflow-reference.md
       - docs/limitations.md
   - Design notes:

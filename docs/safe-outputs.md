@@ -39,7 +39,9 @@ comment; a real agent needs a task asking for that comment. Use the calling repo
 
 On GitLab or Forgejo, use its host and `[gitlab.outputs]` or `[forgejo.outputs]`.
 Unlisted types are disabled. Set patch byte and file limits for code changes.
-Organization bounds can only narrow caller bounds.
+Organization bounds can only narrow caller bounds. See the
+[bounds and request reference](bounds-reference.md) for keys, defaults, fields
+and limits.
 
 ## What the agent does
 
@@ -119,20 +121,9 @@ or successful application of the patch.
 
 ## Neutral profile
 
-Workflow publishers on every forge share the request types below; the
-[collector schema](../safe-outputs/validation.json) lists what the collector
-parses, which is more than each publisher accepts. **PR** includes GitLab merge requests. See [safe-output requests](stable-interfaces.md#safe-output-requests).
-
-| Request `type` | Effect |
-| --- | --- |
-| `add_comment` | Post a comment on an admitted issue or PR. |
-| `create_pull_request` | Propose the checked patch. Draft by default (Forgejo uses `WIP:`). |
-| `push_to_pull_request_branch` | Update an admitted open PR's branch only if its checked head still matches. |
-| `create_pull_request_review_comment` | Post a finding on a diff line. |
-| `create_issue` | Open an issue. |
-| `add_labels`, `remove_labels` | Change allowed labels on an issue or PR. |
-| `close_issue`, `close_pull_request` | Close the named item without merging. |
-| `noop`, `missing_tool`, `missing_data` | Report without requesting a forge write. |
+The [request reference](bounds-reference.md#request-fields) marks the types
+common to all workflow publishers as **All** or **Report**. The collector
+parses more than each publisher accepts. **PR** includes GitLab merge requests.
 
 ### Publishing to GitHub
 
@@ -145,17 +136,17 @@ letters, digits, spaces or `- _ . / :`, without surrounding whitespace or a
 leading `-`. Label and close requests name the exact `repo` and a positive item
 number; include the closing reason in `body`.
 
-| Additional GitHub operations | Required bounds or conditions |
-| --- | --- |
-| <a id="updating-issues-and-pull-requests"></a>`update_issue`, `update_pull_request` | Set `fields`: issue `title`, `body`, `status`; PR `title`, `body`, `draft`, `update_branch`. |
-| <a id="closing-pull-requests-and-linking-sub-issues"></a>`link_sub_issue` | Like `close_pull_request`, restricted to the admitted repository. |
-| <a id="updating-project-fields"></a>`update_project` | Bound `projects` and `fields`; use an apply-environment credential with project access. |
-| <a id="posting-a-check-run"></a>`create_check_run` | Pin a name that no branch protection or ruleset requires. Use a GitHub App credential with checks write access. |
-| `create_discussion` | Set `category`. |
-| `add_reviewer`, `assign_to_user` | Set `allowed` logins. |
-| `hide_comment` | Set `allowed_reasons`. |
-| `mark_pull_request_as_ready_for_review`, `reply_to_pull_request_review_comment`, `resolve_pull_request_review_thread` | Enable explicitly for the admitted PR. |
-| <a id="durable-findings-documents"></a>`document` | Native only. Write a gist and link it on the fixed issue; no other writes in the batch. Use a gist-write user credential. Updates require an allowed, owned gist ID. Secret gists are readable by anyone with the URL. [Fields and limits](../crates/safe-outputs/src/document.rs). |
+<a id="updating-issues-and-pull-requests"></a>
+<a id="closing-pull-requests-and-linking-sub-issues"></a>
+<a id="updating-project-fields"></a>
+<a id="posting-a-check-run"></a>
+<a id="durable-findings-documents"></a>
+
+See the [per-type bounds](bounds-reference.md#per-type-options) for GitHub
+operations. `link_sub_issue`, like `close_pull_request`, is restricted to the
+admitted repository. Use an apply-environment credential with project access for
+`update_project`, a GitHub App credential with checks write access for
+`create_check_run`, and a gist-write user credential for `document`.
 
 <a id="agentic-jobs-own-handlers"></a>
 <a id="proposing-follow-up-issues"></a>
