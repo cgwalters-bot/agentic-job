@@ -47,7 +47,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RESPONSE: u64 = 16 << 20;
 // Pages of 100: more open pull requests, comments, reviews or files than
 // this fail the job rather than decide on part of them.
-const PER_PAGE: usize = 100;
+pub(super) const PER_PAGE: usize = 100;
 const MAX_PAGES: usize = 30;
 const DEFAULT_API: &str = "https://api.github.com";
 const DEFAULT_SERVER: &str = "https://github.com";
@@ -76,6 +76,10 @@ pub trait Api {
     fn get(&self, path: &str) -> Result<Value>;
     fn post(&self, path: &str, body: &Value) -> Result<Value>;
 
+    fn artifact(&self, _path: &str, _limit: u64) -> Result<Vec<u8>> {
+        bail!("artifact downloads unavailable")
+    }
+
     /// Every page of the list at PATH.
     fn list(&self, path: &str) -> Result<Vec<Value>> {
         let mut all = Vec::new();
@@ -98,7 +102,7 @@ pub trait Api {
 /// GitHub's answer to a request it refused.
 #[derive(Debug)]
 pub struct Refused {
-    status: u16,
+    pub(super) status: u16,
     /// Its message and errors, where the body is the usual JSON object.
     why: Option<(String, String)>,
 }
@@ -211,6 +215,10 @@ impl Github {
 }
 
 impl Api for Github {
+    fn artifact(&self, path: &str, limit: u64) -> Result<Vec<u8>> {
+        crate::external::github_artifact(&self.api, &self.token, path, limit, TIMEOUT)
+    }
+
     fn get(&self, path: &str) -> Result<Value> {
         self.send("GET", path, None)
     }
@@ -1261,9 +1269,10 @@ mod tests {
                 panic!("expected review command")
             };
             let env = environment(changes);
-            command.run_with_submit(
+            command.run_with_api(
                 &|key| env.get(key).cloned().unwrap_or_default(),
                 Some(fixture),
+                &mut std::io::sink(),
             )
         };
         let expected = format!("{text}{checked_trailer}");

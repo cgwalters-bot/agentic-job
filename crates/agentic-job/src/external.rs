@@ -799,7 +799,43 @@ struct Api {
 const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 const GITHUB_NAME: &str = "Actions";
 
+#[derive(Debug)]
+pub(crate) struct ArtifactStatus(pub u16);
+
+impl std::fmt::Display for ArtifactStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "artifact download failed with HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for ArtifactStatus {}
+
 impl Api {
+    fn download_bounded(&self, path: &str, max: u64) -> Result<Vec<u8>> {
+        // ureq needs one more byte of headroom to distinguish EOF at max.
+        let limit = max.checked_add(1).context("artifact size overflow")?;
+        let (status, location, bytes) =
+            self.request(&format!("{}{path}", self.root), true, limit)?;
+        if status == 200 {
+            return Ok(bytes);
+        }
+        if status != 302 {
+            return Err(ArtifactStatus(status).into());
+        }
+        let url = location.context("artifact API omitted redirect")?;
+        ensure!(
+            url.starts_with(&self.storage),
+            "artifact redirect must go to storage over HTTPS"
+        );
+        // Never send the API credential to blob storage (or follow another redirect).
+        let (status, _, bytes) = self.request(&url, false, limit)?;
+        ensure!(
+            status == 200,
+            "artifact storage download failed with HTTP {status}"
+        );
+        Ok(bytes)
+    }
+
     fn request(
         &self,
         url: &str,
@@ -836,7 +872,12 @@ impl Api {
             .get("location")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let bytes = response.body_mut().with_config().limit(max).read_to_vec()?;
+        // Redirect and error bodies are not artifacts (and may exceed a tiny claim).
+        let bytes = if status == 200 {
+            response.body_mut().with_config().limit(max).read_to_vec()?
+        } else {
+            Vec::new()
+        };
         Ok((status, location, bytes))
     }
 }
@@ -857,24 +898,7 @@ impl Actions for Api {
     }
 
     fn download(&mut self, path: &str) -> Result<Vec<u8>> {
-        let (status, location, bytes) =
-            self.request(&format!("{}{path}", self.root), true, MAX_ARCHIVE)?;
-        if status == 200 {
-            return Ok(bytes);
-        }
-        ensure!(status == 302, "artifact download failed with HTTP {status}");
-        let url = location.context("artifact API omitted redirect")?;
-        ensure!(
-            url.starts_with(&self.storage),
-            "artifact redirect must go to storage over HTTPS"
-        );
-        // Never send the API credential to blob storage (or follow another redirect).
-        let (status, _, bytes) = self.request(&url, false, MAX_ARCHIVE)?;
-        ensure!(
-            status == 200,
-            "artifact storage download failed with HTTP {status}"
-        );
-        Ok(bytes)
+        self.download_bounded(path, MAX_ARCHIVE)
     }
 
     fn wait(&mut self, until: DateTime<Utc>) {
@@ -882,6 +906,26 @@ impl Actions for Api {
             std::thread::sleep(POLL.min(remaining));
         }
     }
+}
+
+/// Fetch a review notifier artifact using the same single-hop storage transport.
+pub(crate) fn github_artifact(
+    root: &str,
+    token: &str,
+    path: &str,
+    size: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    Api {
+        root: root.into(),
+        token: token.into(),
+        deadline: Utc::now() + timeout,
+        storage: STORAGE.into(),
+        accept: GITHUB_ACCEPT,
+        name: GITHUB_NAME,
+        roots: ureq::tls::RootCerts::WebPki,
+    }
+    .download_bounded(&format!("/{path}"), size)
 }
 
 pub fn run(args: &Args) -> Result<Exit> {

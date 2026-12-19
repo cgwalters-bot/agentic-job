@@ -827,6 +827,14 @@ fn storage_redirect_is_followed_once_without_the_credential() {
         name: GITHUB_NAME,
         roots: ureq::tls::RootCerts::WebPki,
     };
+    assert_eq!(
+        api.download_bounded("/zip", bytes.len() as u64).unwrap(),
+        bytes
+    );
+    assert!(
+        api.download_bounded("/zip", bytes.len() as u64 - 1)
+            .is_err()
+    );
     for (name, refused) in [
         ("ok", None),
         ("again", Some("HTTP 302")),
@@ -878,13 +886,13 @@ fn storage_redirect_is_followed_once_without_the_credential() {
             "{path}: credential sent {authenticated}"
         );
     }
-    // One each for ok, again and bad; none for plain.
+    // Two boundary reads, one each for ok, again and bad; none for plain.
     assert_eq!(
         requests
             .iter()
             .filter(|(path, _)| path.starts_with("/storage/"))
             .count(),
-        3
+        5
     );
 }
 

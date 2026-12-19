@@ -5864,10 +5864,16 @@ fn shared_review_tasks_are_bounded_and_published_once_for_both_consumers() {
         caller["jobs"]["policy"]["with"]["review-shared-task"].as_str(),
         Some("${{ inputs.review-shared-task }}")
     );
-    assert_eq!(
-        named_step(&policy, FETCH)["if"].as_str(),
-        Some("${{ inputs.review-shared-task != '' }}")
-    );
+    for (shared, skip, fetch) in [("", "", false), (SOURCE, "", true), (SOURCE, "true", false)] {
+        let context = [
+            ("inputs.review-shared-task", Expr::text(shared)),
+            ("steps.notifier.outputs.skip", Expr::text(skip)),
+        ];
+        assert_eq!(
+            evaluate(expression(&named_step(&policy, FETCH)["if"]), &context),
+            Expr::Bool(fetch)
+        );
+    }
     for step in [FETCH, DECIDE, DISPATCH] {
         assert_eq!(
             named_step(&policy, step)["env"]["SHARED"].as_str(),
@@ -8380,6 +8386,80 @@ fn evaluate(expression: &str, context: &[(&str, Expr)]) -> Expr {
     let value = parser.or();
     assert_eq!(parser.at, parser.tokens.len(), "{expression:?}");
     value
+}
+
+#[test]
+fn skipped_notifier_uploads_nothing_and_starts_no_agent() {
+    let policy = definition("policy.yml");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("bin")).unwrap();
+    executable(
+        &root.join("bin/agentic-job"),
+        "#!/bin/sh\n[ \"$1 $2\" = 'review resolve-workflow-run' ] && exit 1\nexit 2\n",
+    );
+    let output = root.join("outputs");
+    let run = |name, skip: &str| {
+        std::fs::write(&output, "").unwrap();
+        let result = run_step(
+            "policy.yml",
+            name,
+            root,
+            &[
+                ("JOB_DIR", path(root)),
+                ("RUNNER_TEMP", path(root)),
+                ("GITHUB_OUTPUT", path(&output)),
+                ("SKIP", skip),
+                ("REVIEW", "true"),
+            ],
+        );
+        assert!(result.status.success(), "{name}: {result:?}");
+        std::fs::read_to_string(&output).unwrap()
+    };
+    let value = |output: &str, key: &str| {
+        output
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| *k == key)
+            .map_or(Expr::Null, |(_, v)| Expr::text(v))
+    };
+    let resolved = run("Resolve the notifier to one current pull request head", "");
+    let mut skipped = vec![
+        ("steps.notifier.outputs.skip", value(&resolved, "skip")),
+        ("inputs.event", Expr::Bool(true)),
+        ("inputs.review", Expr::Bool(true)),
+        ("inputs.review-carry-policy", Expr::Bool(true)),
+    ];
+    let decision = "Decide whether the event may start a run, and write the task";
+    if evaluate(expression(&named_step(&policy, decision)["if"]), &skipped).truthy() {
+        run(decision, "");
+    }
+    assert!(!root.join("task.md").exists());
+    let event = "Refuse unsupported routing before any item number is consumed";
+    let step = named_step(&policy, event);
+    assert!(evaluate(expression(&step["if"]), &skipped).truthy());
+    let skip = evaluate(expression(&step["env"]["SKIP"]), &skipped).render();
+    let routed = run(event, &skip);
+    skipped.push(("steps.event.outputs.admitted", value(&routed, "admitted")));
+    for step in ["binary", "policy", "carry-policy"] {
+        assert!(
+            !evaluate(expression(&named_step(&policy, step)["if"]), &skipped).truthy(),
+            "{step}"
+        );
+    }
+    let admitted = evaluate(
+        expression(&policy["jobs"]["policy"]["outputs"]["admitted"]),
+        &skipped,
+    );
+    let refused = [("needs.policy.outputs.admitted", admitted)];
+    let wrapper = definition("agentic-job.yml");
+    for job in [
+        &policy["jobs"]["activate"],
+        &wrapper["jobs"]["register"],
+        &wrapper["jobs"]["agent"],
+    ] {
+        assert!(!evaluate(expression(&job["if"]), &refused).truthy());
+    }
 }
 
 #[test]

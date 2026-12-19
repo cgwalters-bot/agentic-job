@@ -236,14 +236,27 @@ pub enum Command {
 
 impl Command {
     pub fn run(&self) -> Result<Exit> {
-        self.run_with_submit(&env, None)
+        self.run_with_api(&env, None, &mut std::io::stdout())
     }
 
-    fn run_with_submit(
+    fn run_with_api(
         &self,
         command_env: &dyn Fn(&str) -> String,
-        submit_api: Option<&dyn submit::Api>,
+        fixture: Option<&dyn submit::Api>,
+        resolved: &mut dyn std::io::Write,
     ) -> Result<Exit> {
+        let github;
+        let api = if let Some(api) = fixture {
+            Some(api)
+        } else if matches!(
+            self,
+            Self::ResolveWorkflowRun { .. } | Self::RequireCurrentHead | Self::Submit { .. }
+        ) {
+            github = submit::Github::from_env(command_env)?;
+            Some(&github as &dyn submit::Api)
+        } else {
+            None
+        };
         match self {
             Self::DispatchTarget => {
                 let request = Dispatch::from_env()?;
@@ -258,14 +271,23 @@ impl Command {
                 println!("{}", request.resolve(&read_pull(pull_request)?)?);
             }
             Self::ResolveWorkflowRun { notifier, base } => {
-                let api = submit::Github::from_env(command_env)?;
-                let review = workflow_run::resolve(command_env, notifier, base, &api)?;
-                println!("{}", serde_json::to_string(&review)?);
+                if let Some(review) = workflow_run::resolve(
+                    command_env,
+                    notifier,
+                    base,
+                    api.context("missing forge")?,
+                )? {
+                    writeln!(resolved, "{}", serde_json::to_string(&review)?)?;
+                } else {
+                    eprintln!(
+                        "::notice::No recorded PR or verifiable notifier claim; use /review."
+                    );
+                    return Ok(Exit::Failure);
+                }
             }
             Self::RequireCurrentHead => {
-                let api = submit::Github::from_env(command_env)?;
                 let run = submit::Run::read(command_env)?;
-                run.require_current(&api, &command_env("BASE"))?;
+                run.require_current(api.context("missing forge")?, &command_env("BASE"))?;
             }
             Self::Admit {
                 decision,
@@ -437,15 +459,12 @@ impl Command {
                             .flatten(),
                     ),
                 };
-                let github;
-                let api = match submit_api {
-                    Some(api) => api,
-                    None => {
-                        github = submit::Github::from_env(command_env)?;
-                        &github
-                    }
-                };
-                let url = submit::submit(command_env, accepted.as_ref(), footer.as_deref(), api)?;
+                let url = submit::submit(
+                    command_env,
+                    accepted.as_ref(),
+                    footer.as_deref(),
+                    api.context("missing forge")?,
+                )?;
                 submit::write_output(output, &url)?;
             }
             Self::Status => submit::report_status(&env, &submit::Github::from_env(&env)?)?,

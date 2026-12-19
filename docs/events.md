@@ -79,7 +79,7 @@ what the caller subscribed to; it does not subscribe to events on its own.
 | `pull_request_review_comment` | `created` on a pull request diff, with a matching command |
 | `schedule` | Scheduled run; no sender role is required. |
 | `workflow_dispatch` | Manual run; the sender is subject to the role or bot check. |
-| `workflow_run` | Successful `completed` delivery of an opted-in [review notifier](review.md#reviews-from-a-notifier), with a validated pull request and its upstream actor. |
+| `workflow_run` | Successful `completed` delivery of an opted-in [review notifier](review.md#reviews-from-a-notifier). The upstream actor and validated PR go through ordinary admission. If GitHub records no PR and no number claim can be verified, the consumer skips; use `/review`. |
 
 Discussion events are not supported. The workflow actor must be the event sender
 (except on a schedule or a verified notifier completion) and, for a comment, also its author. Edits do not start

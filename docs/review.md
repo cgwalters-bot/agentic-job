@@ -233,12 +233,27 @@ the shared task and local additions.
 
 ## Reviews from a notifier
 
-A public repository can use a no-op `pull_request` notifier with `permissions: {}`
+A public repository can use a `pull_request` notifier with `permissions: {}`
 and a separate default-branch workflow subscribed to that notifier's
 `workflow_run: completed` deliveries. The notifier needs no checkout, cache,
-secrets or artifacts. Use `opened`, `synchronize`, `reopened` and
+or secrets. Use `opened`, `synchronize`, `reopened` and
 `ready_for_review`; keep `/review` for pull requests whose notifier cannot run.
 The bundled `review.yml` still uses its existing triggers.
+
+To opt in to fork claims, use these steps in the notifier. The artifact is a
+single raw file (not a zip), containing decimal digits with no newline:
+
+```yaml
+steps:
+  - env:
+      PR: ${{ github.event.pull_request.number }}
+    run: printf '%s' "$PR" > "$RUNNER_TEMP/review-pr-$GITHUB_RUN_ATTEMPT"
+  - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+    with:
+      path: ${{ runner.temp }}/review-pr-${{ github.run_attempt }}
+      archive: false
+      if-no-files-found: error
+```
 
 In the consumer's call to `policy.yml` (or `agentic-job.yml`), set
 `event: true`, `review: true`, `review-notifier: review-signal.yml` (the exact
@@ -252,11 +267,20 @@ a task artifact to policy for this event, or override the comment destination.
 Policy uses the default-branch
 consumer commit for its bounds, local task and setup, not the notifier SHA.
 
-Policy reads the successful notifier attempt from GitHub. It must name exactly
-one PR against the configured base, with the run's head repository ID, branch
-and exact SHA. That PR must still be open, non-draft and match those refs.
-If GitHub omits the association (as it can for forks), use `/review` instead.
-Policy never reads notifier artifacts. The complete workflow posts the checked comment fallback.
+Policy reads the successful notifier attempt from GitHub. A recorded association
+must name exactly one open, non-draft PR matching the configured base and the
+run's head repository ID, branch and SHA. Only an empty association permits a
+claim. Its number must identify an open, non-draft PR against that base, with
+the run's exact head repository and SHA and no other open PR at that SHA. The
+run's actor must also match the claimed PR's author as reported by GitHub. A
+collaborator acting on someone else's fork PR uses `/review` instead. Without
+a verifiable claim policy skips the review; use `/review` instead. This includes
+a full page of open PRs: changes between pages could hide a second match.
+
+See the [threat model](https://github.com/cgwalters-forge/agentic-job/blob/212b4c567675f14f43dcbed17b5c40d50e63ac8b/THREAT_MODEL.md)
+for the accepted risk of notifier claims.
+
+The complete workflow posts the checked comment fallback.
 For real reviews and commit statuses, compose `policy.yml`, check and apply,
 and route submit and status using policy's outputs: `comment-target`,
 `review-head` and `base` supply `PULL`, `HEAD_SHA` and `BASE` for submit and

@@ -1,0 +1,14 @@
+hosts = ["github.com"]
+repos = ["example-org/example"]
+bases = ["stable"]
+max_outputs = 1
+max_patch_bytes = 1024
+max_patch_files = 1
+
+[github.outputs]
+noop = { max = 1 }
+
+[github.trigger]
+events = ["workflow_run"]
+roles = ["write"]
+forks = true

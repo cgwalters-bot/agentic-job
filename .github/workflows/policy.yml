@@ -793,6 +793,7 @@ jobs:
           [ "$BUILD" != true ] || set -- --build
           bash "$SOURCE_DIR/secure-host/binary.sh" get --out "$JOB_DIR/bin" "$@"
       - name: Resolve the notifier to one current pull request head
+        id: notifier
         if: ${{ github.event_name == 'workflow_run' && inputs.review }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -801,9 +802,11 @@ jobs:
           PRIVATE: ${{ steps.visibility.outputs.private }}
         run: |
           [ "$PRIVATE" != true ] || { echo '::error::workflow_run reviews require a public repository'; exit 1; }
-          "$JOB_DIR/bin/agentic-job" review resolve-workflow-run --notifier "$NOTIFIER" --base "$BASE" > "$RUNNER_TEMP/resolved-review.json"
+          state=0
+          "$JOB_DIR/bin/agentic-job" review resolve-workflow-run --notifier "$NOTIFIER" --base "$BASE" > "$RUNNER_TEMP/resolved-review.json" || state=$?
+          case "$state" in 0) ;; 1) echo 'skip=true' >> "$GITHUB_OUTPUT" ;; *) exit "$state" ;; esac
       - name: Fetch the pinned shared code review task
-        if: ${{ inputs.review-shared-task != '' }}
+        if: ${{ inputs.review-shared-task != '' && steps.notifier.outputs.skip != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           SHARED: ${{ inputs.review-shared-task }}
@@ -862,7 +865,7 @@ jobs:
       # not be read, which fails the job.
       - name: Decide whether the event may start a run, and write the task
         id: decision
-        if: ${{ inputs.event || (inputs.review && !inputs.review-item) }}
+        if: ${{ steps.notifier.outputs.skip != 'true' && (inputs.event || (inputs.review && !inputs.review-item)) }}
         env:
           ALLOW: ${{ inputs.allow }}
           SHARED_BOUNDS: ${{ inputs.shared-bounds }}
@@ -912,11 +915,13 @@ jobs:
       # A review is narrowed to an exact pull request head first.
       - name: Refuse unsupported routing before any item number is consumed
         id: event
-        if: ${{ inputs.event }}
+        if: ${{ inputs.event || steps.notifier.outputs.skip == 'true' }}
         env:
+          SKIP: ${{ steps.notifier.outputs.skip }}
           REVIEW: ${{ inputs.review }}
           BASE: ${{ inputs.base }}
         run: |
+          if [ "$SKIP" = true ]; then echo 'admitted=false' >> "$GITHUB_OUTPUT"; exit 0; fi
           [ "$REVIEW" != true ] || set -- --base "$BASE"
           [ "$GITHUB_EVENT_NAME/$REVIEW" != workflow_run/true ] || set -- "$@" --resolved-review "$RUNNER_TEMP/resolved-review.json"
           "$JOB_DIR/bin/agentic-job" review admit --decision "$JOB_DIR/event.json" --output "$GITHUB_OUTPUT" "$@" >> "$GITHUB_STEP_SUMMARY"
@@ -1123,6 +1128,7 @@ jobs:
       # Uploaded for a refused event too: review.yml's refusal job writes
       # its status comment with it.
       - id: binary
+        if: ${{ steps.notifier.outputs.skip != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact-prefix }}agentic-job-binary
@@ -1322,6 +1328,7 @@ jobs:
       # With the event's decision and the task, when there was one; a
       # refused event leaves its decision and nothing else.
       - id: policy
+        if: ${{ steps.notifier.outputs.skip != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact-prefix }}agentic-job-policy
