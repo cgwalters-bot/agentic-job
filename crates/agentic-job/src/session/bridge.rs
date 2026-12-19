@@ -1957,7 +1957,11 @@ mod tests {
         revoked.unwrap();
         let counts = ending.report(SessionEnd::Idle).connections;
         assert_eq!((counts.accepted, counts.dropped), (1, 0));
-        let close = client.next().await.unwrap().unwrap();
+        let close = tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await
+            .expect("the session did not send a close frame")
+            .unwrap()
+            .unwrap();
         assert!(matches!(close, Message::Close(Some(frame)) if frame.code == CloseCode::Normal));
     }
 

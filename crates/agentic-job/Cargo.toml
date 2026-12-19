@@ -45,8 +45,8 @@ zip = { version = "6", default-features = false, features = ["deflate-flate2"] }
 [dev-dependencies]
 # A loopback HTTPS server's certificate, trusted by the test alone.
 rcgen.workspace = true
-# A small standard error pipe for `run`.
-rustix = { workspace = true, features = ["pipe"] }
+# Inspect the listener in `session` and use a small stderr pipe in `run`.
+rustix = { workspace = true, features = ["event", "pipe"] }
 tokio = { workspace = true, features = ["test-util"] }
 safe-outputs = { path = "../safe-outputs", features = ["clap", "test-support"] }
 secure-host = { path = "../secure-host", features = ["test-support"] }

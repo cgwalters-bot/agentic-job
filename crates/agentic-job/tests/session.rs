@@ -9,8 +9,9 @@
 
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use agentic_job::session::bridge::{self, Bridge, Listen};
 use agentic_job::session::digest::Digest;
 use agentic_job::session::steer::Watch;
 use agentic_job::session::{self, Clients, Launch, Limits, Options, Policy, Record};
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -4262,23 +4264,62 @@ const GATEWAY_ADMITTED: Headers = &[("Authorization", "Bearer 0123456789abcdef01
 /// redirecting it for other tests. The child runs the fixture with no capture.
 fn capture_session_test(test: &str) -> Option<(String, String)> {
     const CASE: &str = "AGENTIC_JOB_TEST_SESSION_STDERR";
+    const DEADLINE: Duration = Duration::from_secs(30);
+    const WAIT_POLL: Duration = Duration::from_millis(10);
     if std::env::var(CASE).as_deref() == Ok(test) {
         return None;
     }
-    let output = Command::new(std::env::current_exe().unwrap())
+    // Files won't fill a pipe while we wait, or block on EOF if a descendant
+    // still has stdout or stderr open. A deadlocked session cannot time itself out.
+    let stdout = tempfile::NamedTempFile::new().unwrap();
+    let stderr = tempfile::NamedTempFile::new().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(CASE, test)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(output.status.success(), "{stdout}\n{stderr}");
+        .stdin(Stdio::null())
+        .stdout(stdout.reopen().unwrap())
+        .stderr(stderr.reopen().unwrap())
+        .process_group(0)
+        .spawn()
+        .unwrap_or_else(|err| panic!("{test}: could not spawn fixture: {err}"));
+    let deadline = Instant::now() + DEADLINE;
+    let status = loop {
+        match child
+            .try_wait()
+            .unwrap_or_else(|err| panic!("{test}: could not wait for fixture: {err}"))
+        {
+            None if Instant::now() < deadline => std::thread::sleep(WAIT_POLL),
+            result => break result,
+        }
+    };
+    if status.is_none() {
+        // try_wait has not reaped the group leader, so its PID cannot be reused.
+        let group = Pid::from_child(&child);
+        match kill_process_group(group, Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+            Err(err) => panic!("{test}: could not kill fixture process group: {err}"),
+        }
+        child
+            .wait()
+            .unwrap_or_else(|err| panic!("{test}: could not reap fixture: {err}"));
+    }
+    let stdout = std::fs::read_to_string(stdout.path()).unwrap();
+    let stderr = std::fs::read_to_string(stderr.path()).unwrap();
+    match status {
+        Some(status) => assert!(status.success(), "{test}: {status}\n{stdout}\n{stderr}"),
+        None => panic!("{test}: timed out after {DEADLINE:?}\n{stdout}\n{stderr}"),
+    }
     Some((stdout, stderr))
 }
 
 fn session_lines(stderr: &str) -> impl Iterator<Item = &str> {
     stderr.lines().filter_map(|line| {
-        let (time, message) = line.strip_prefix("session: [")?.split_once("] ").unwrap();
+        let (time, message) = line
+            .strip_prefix("session:")?
+            .strip_prefix(" [")
+            .unwrap()
+            .split_once("] ")
+            .unwrap();
         assert!(time.ends_with('Z'));
         chrono::DateTime::parse_from_rfc3339(time).unwrap();
         Some(message)
@@ -4511,6 +4552,167 @@ fn only_the_operator_attaches() {
          {left} left, {total} refused ({not_admitted} not let in, {handshake} without a handshake, \
          {busy} while another was connected, {closing} while ending)"
     );
+}
+
+/// Dropping the session future, as run does on a signal, can race its reader.
+#[test]
+fn session_shutdown_counts_sockets_taken_by_the_reader() {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    const CASE: &str = "session_shutdown_counts_sockets_taken_by_the_reader";
+    const WAIT: Duration = Duration::from_secs(5);
+    const RACERS: usize = 7;
+    const TRIALS: usize = 4;
+
+    if let Some(first) = capture_session_test(CASE) {
+        // Give the scheduler more than one chance to interleave the tasks.
+        for (stdout, stderr) in
+            std::iter::once(first).chain((1..TRIALS).map(|_| capture_session_test(CASE).unwrap()))
+        {
+            let taken = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("sockets taken: "))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let lines: Vec<_> = session_lines(&stderr).collect();
+            let ends: Vec<_> = lines
+                .iter()
+                .filter(|line| line.starts_with("the session ended:"))
+                .collect();
+            assert_eq!(ends.len(), 1, "{stderr}");
+            assert_eq!(ends.first().copied(), lines.last(), "{stderr}");
+            let expected = format!(
+                "the session ended: signal; connections: 0 accepted, 0 dropped, 0 left, {taken} refused ("
+            );
+            assert!(
+                ends[0].starts_with(&expected),
+                "{taken} sockets taken\n{stderr}"
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with("refused a connection:"))
+                    .count(),
+                taken,
+                "{stderr}"
+            );
+        }
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let backlog = listener.try_clone().unwrap();
+    let options = Options {
+        name: "fake".into(),
+        agent: session::agents::parse(
+            &format!("[fake]\ncommand = {}", json!([FAKE_AGENT, "slow-init"])),
+            "fake",
+        )
+        .unwrap(),
+        model: None,
+        fallback_model: None,
+        config_options: Vec::new(),
+        cwd: dir.path().to_owned(),
+        prompt: String::new(),
+        wait_for_client: true,
+        out: dir.path().join("out"),
+        permissions: Policy::allow_all(),
+        limits: Limits {
+            timeout_s: 60,
+            ..Limits::default()
+        },
+        requests: None,
+        rate_limit: None,
+        launch: Launch::default(),
+        clients: Clients::none(),
+        bridge: Some(Bridge {
+            listener,
+            listen: Listen {
+                bind: Some(address),
+                operators: Vec::new(),
+                origins: Vec::new(),
+                capability: None,
+                idle: Duration::from_secs(60),
+            },
+            secret: Some(bridge::AttachSecret::new(ATTACH_SECRET).unwrap()),
+            redact: Arc::new(str::to_owned),
+        }),
+        log: Box::new(Captured::default()),
+        output: None,
+        goal: false,
+        restate: None,
+        mcp_servers: Vec::new(),
+        watch: None,
+        nudges: false,
+        sample_resources: None,
+        on_notice: None,
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let sockets = runtime.block_on(async {
+        let (mut parked, sockets) = tokio::select! {
+            _ = session::run(options) => panic!("the session ended before cancellation"),
+            clients = tokio::time::timeout(WAIT, async {
+                let parked = TcpStream::connect(address).await.unwrap();
+                let mut upgrading = TcpStream::connect(address).await.unwrap();
+                // A later connection getting a response proves the reader
+                // already took both incomplete upgrades ahead of it.
+                let probe = TcpStream::connect(address).await.unwrap();
+                let error = tokio_tungstenite::client_async(format!("ws://{address}/"), probe).await.unwrap_err();
+                assert!(matches!(error, tungstenite::Error::Http(response) if response.status() == 403));
+
+                // Make another handshake ready while the reader is still
+                // taking sockets.
+                upgrading.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+                // A connect alone doesn't tell us when the reader took the
+                // sockets. Cancel as soon as the listener has no queued
+                // connection, without waiting for the bridge to account for it.
+                // Do this on the test thread so a busy reader cannot delay
+                // completion of the clients' async connects or wakeups.
+                let deadline = Instant::now() + WAIT;
+                let mut sockets = vec![upgrading.into_std().unwrap()];
+                for _ in 0..RACERS {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    sockets.push(std::net::TcpStream::connect_timeout(&address, left).unwrap());
+                }
+                let mut fd = [PollFd::new(&backlog, PollFlags::IN)];
+                let zero = Timespec { tv_sec: 0, tv_nsec: 0 };
+                while poll(&mut fd, Some(&zero)).unwrap() != 0 {
+                    assert!(Instant::now() < deadline, "the reader did not drain the listener");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                (parked, sockets)
+            }) => clients.expect("the clients did not reach the bridge"),
+        };
+        // Let the reader observe shutdown before stopping its runtime.
+        assert_eq!(tokio::time::timeout(WAIT, parked.read(&mut [0])).await.expect("the reader did not close the parked socket").unwrap(), 0);
+        sockets
+    });
+    drop(runtime);
+
+    // A TCP connect can succeed without an accept. Keep the listener alive
+    // to count the queued sockets the bridge never took, without guessing
+    // which worker won the race. Keep the clients alive until after the drain.
+    let mut queued = 0;
+    loop {
+        match backlog.accept() {
+            Ok(_) => queued += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("draining the listener: {e}"),
+        }
+    }
+    assert!(queued <= RACERS, "{queued} sockets were left queued");
+    drop(sockets);
+    println!("sockets taken: {}", RACERS + 3 - queued);
 }
 
 /// `session connect`, as a tagged node the capability lets in with no
