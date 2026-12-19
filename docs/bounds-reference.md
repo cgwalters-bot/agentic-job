@@ -16,7 +16,7 @@ output type in it. A type left out of the bounds is disabled.
 | --- | --- | --- |
 | `hosts` | Required | Nonempty list of exact clone URL authorities, compared without regard to case, including any port. |
 | `allow_http` | `[]` | Subset of `hosts` that may use plain HTTP. Cannot name `github.com` or its subdomains, even with a user or port. |
-| `repos` | Required | Nonempty list of checkout repository patterns or GitHub organization rules. |
+| `repos` | Required (calling repository in shared mode) | Nonempty list of checkout repository patterns or GitHub organization rules. |
 | `item_sources` | `[]` | Exact repository names or GitHub organization rules for source issues outside `repos`. Does not grant checkout or output-target access to those repositories. |
 | `bases` | Required | Nonempty list of base branch patterns. For push destinations, use `branches` under the push output instead. |
 | `max_outputs` | Required, at least 1 | Total request ceiling, including reports and a secondary PR. The reusable workflow's `max-outputs` defaults to `"3"`; use `"max"` to take the bounds' ceiling, or specify a positive count within it. |
@@ -41,6 +41,77 @@ default. Rules require GitHub and `github.com` hosts. They match live,
 non-archived repositories with the specified metadata; fork rules require both
 properties and topics. If `repos` includes an organization rule, any string
 entries in `repos` must be exact names.
+
+### Shared defaults and repository differences
+
+Existing bounds files work unchanged. To opt in, pass `--shared-bounds` to
+`policy` and `event`. In this mode, `--allow` points to shared bounds from the
+caller's pinned wrapper or trusted base commit. Resolve the path in the trusted
+policy job, outside the pull request checkout. Never take the path, revision or
+calling repository from an event payload or agent output. `--allow-read-only`
+guards both paths when configured. `--allow-sha256` only pins `--allow`; protect
+the differences file separately from other jobs that share the runner UID.
+
+Give `policy` the trusted caller identity with `--calling-repo OWNER/REPO`
+(for GitHub, `github.repository`), not the requested target `--repo`. `event`
+uses its existing `--repository` argument. When the shared file omits `repos`,
+it admits the calling repository; an explicit `repos` list replaces that default.
+Use the same files for both commands. `policy --org-allow` remains a separate
+restriction: it must still admit the request.
+
+The optional `--repo-allow FILE` names a repository differences file, not a
+second standalone bounds file. Load it from the trusted base, too. Omit the flag
+if the repository has no differences; a named file that is missing or invalid
+refuses admission. Each file in shared mode must be a regular file; a symlink
+in the last path component is refused.
+
+The repository file accepts only these keys. Omitted keys inherit the shared
+settings; all other keys, including host, forge, and file exemption settings,
+are rejected.
+
+| Repository key | Allowed difference |
+| --- | --- |
+| `max_outputs` | Set a lower count, or use a higher count up to an explicit `repository_options.max_outputs` ceiling. |
+| `max_patch_bytes`, `max_patch_files` | Add a limit where none is set or lower the shared limit. |
+| `trigger_bots` | Replace the shared `[github.trigger]` bot list with a subset. Use `[]` to admit no bots by name if the trigger still admits at least one role. |
+| `extra_repos` | Add only exact repository names listed in shared `repository_options.extra_repos`. |
+| `extra_outputs` | Enable only types defined under shared `[repository_options.extra_outputs]`, using their shared per-type options unchanged. |
+
+For example, a shared review file can cap ordinary runs at 11 outputs and
+offer a twelfth slot and a specific label to callers that opt in:
+
+```toml
+hosts = ["github.com"]
+bases = ["main"]
+max_outputs = 11
+max_patch_bytes = 1024
+
+[github.outputs]
+add_comment = { max = 1 }
+create_pull_request_review_comment = { max = 10 }
+
+[github.trigger]
+events = ["pull_request_target"]
+bots = ["dependabot[bot]"]
+
+[repository_options]
+max_outputs = 12
+extra_repos = ["example-org/extra"]
+
+[repository_options.extra_outputs]
+add_labels = { max = 1, allowed = ["needs-human"] }
+```
+
+A repository differences file could then contain just:
+
+```toml
+max_outputs = 12
+extra_outputs = ["add_labels"]
+trigger_bots = []
+```
+
+The merged bounds go through the usual validation and compile to the same
+policy used by `check`. The agent doesn't supply either file or the policy.
 
 ### File exemptions
 

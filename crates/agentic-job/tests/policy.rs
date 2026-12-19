@@ -20,6 +20,80 @@ use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agentic-job");
 
+#[test]
+fn shared_bounds_compile_only_approved_repos_outputs_and_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared.toml");
+    let differences = dir.path().join("repo.toml");
+    std::fs::write(
+        &shared,
+        "hosts = ['github.com']\nbases = ['main']\nmax_outputs = 1\n\
+         [github.outputs]\nnoop = { max = 1 }\n\
+         [repository_options]\nextra_repos = ['example/extra']\nmax_outputs = 2\n\
+         [repository_options.extra_outputs]\nadd_labels = { max = 1, allowed = ['needs-human'] }\n",
+    )
+    .unwrap();
+    let approved =
+        "extra_repos = ['example/extra']\nextra_outputs = ['add_labels']\nmax_outputs = 2\n";
+    let excessive = "max_outputs = 3\n";
+
+    for (target, overlay, outputs, expected) in [
+        ("example/caller", None, "all", 0),
+        ("example/caller", None, "add_labels", 1),
+        ("example/extra", None, "all", 1),
+        ("example/extra", Some(approved), "all", 0),
+        ("example/other", Some(approved), "all", 1),
+        ("example/caller", Some(excessive), "all", 2),
+    ] {
+        let mut command = Command::new(BIN);
+        command
+            .args(["policy", "--shared-bounds", "--allow"])
+            .arg(&shared)
+            .args([
+                "--calling-repo",
+                "example/caller",
+                "--repo",
+                target,
+                "--clone-url",
+            ])
+            .arg(format!("https://github.com/{target}"))
+            .args([
+                "--base",
+                "main",
+                "--kind",
+                "analysis",
+                "--outputs",
+                outputs,
+                "--max-outputs",
+                "max",
+            ]);
+        if let Some(text) = overlay {
+            std::fs::write(&differences, text).unwrap();
+            command.arg("--repo-allow").arg(&differences);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{target}: {output:?}");
+        if expected == 0 {
+            let policy: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(policy["repo"], target);
+            assert_eq!(policy["safe_outputs"]["noop"]["max"], 1);
+            if overlay.is_some() {
+                assert_eq!(policy["max_outputs"], 2);
+                assert_eq!(policy["safe_outputs"]["add_labels"]["max"], 1);
+                assert_eq!(
+                    policy["safe_outputs"]["add_labels"]["allowed"],
+                    json!(["needs-human"])
+                );
+            } else {
+                assert_eq!(policy["max_outputs"], 1);
+                assert!(policy["safe_outputs"].get("add_labels").is_none());
+            }
+        } else if expected == 2 {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds the shared limit 2"));
+        }
+    }
+}
+
 /// The legacy policy corpus's selectors and numeric limits, exercised without
 /// its old-tree checkout. Assert the serialized grant, not just admission.
 #[test]

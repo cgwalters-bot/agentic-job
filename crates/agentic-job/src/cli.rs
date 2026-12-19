@@ -29,7 +29,7 @@ pub enum Command {
     /// Inspect downloaded run artifacts without executing or applying them
     Audit(audit::Args),
     /// Check one run's request against the caller's bounds and print policy.json
-    Policy(policy::Args),
+    Policy(Box<policy::Args>),
     /// Prepare and probe the host the agent runs on
     #[command(subcommand)]
     Sandbox(sandbox::Command),

@@ -653,6 +653,59 @@ fn run(case: &Case, out: &Path) -> Output {
 }
 
 #[test]
+fn shared_bounds_differences_narrow_event_admission() {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let shared = dir.path().join("shared.toml");
+    let differences = dir.path().join("repo.toml");
+    std::fs::write(
+        &shared,
+        "hosts = ['github.com']\nbases = ['main']\nmax_outputs = 1\n\
+         [github.outputs]\nnoop = { max = 1 }\n\
+         [github.trigger]\nevents = ['issue_comment']\ncommands = ['/agent']\n\
+         bots = ['dependabot[bot]']\n",
+    )
+    .expect("write shared bounds");
+    std::fs::write(&differences, "trigger_bots = []\n").expect("write differences");
+
+    for (overlay, expected) in [(false, 0), (true, 1)] {
+        let mut command = Command::new(BIN);
+        command
+            .args(["event", "--shared-bounds", "--allow"])
+            .arg(&shared)
+            .args(["--event-name", "issue_comment", "--event"])
+            .arg(data("issue_comment-bot.json"))
+            .args([
+                "--actor",
+                "dependabot[bot]",
+                "--repository",
+                "octo/repo",
+                "--out",
+            ])
+            .arg(dir.path());
+        if overlay {
+            command.arg("--repo-allow").arg(&differences);
+        }
+        let output = command.output().expect("run event admission");
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        let decision: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("event.json")).expect("read decision"),
+        )
+        .expect("parse decision");
+        assert_eq!(decision["admitted"], !overlay, "{decision}");
+        assert_eq!(dir.path().join("task.md").is_file(), !overlay);
+        if overlay {
+            assert!(
+                decision["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("is a bot the bounds do not list"),
+                "{decision}"
+            );
+        }
+    }
+}
+
+#[test]
 fn label_caller_bounds_feed_activation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let caller = std::fs::read_to_string(root.join(".github/workflows/example-pull-request.yml"))

@@ -36,7 +36,7 @@ use serde_json::Value;
 
 use crate::exit::Exit;
 use crate::files;
-use crate::policy::{self, Load};
+use crate::policy;
 
 /// `event.json`'s schema.
 pub const SCHEMA: &str = "agentic-job-event/v1";
@@ -121,9 +121,8 @@ static REF_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// The event's values may start with a dash: they are a stranger's text.
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// The caller's bounds file, for its [github.trigger] table
-    #[arg(long, value_name = "FILE")]
-    pub allow: PathBuf,
+    #[command(flatten)]
+    pub bounds: policy::BoundsArgs,
     /// The event's name (GITHUB_EVENT_NAME)
     #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
     pub event_name: String,
@@ -363,16 +362,16 @@ pub struct Input<'a> {
 }
 
 pub fn run(args: &Args) -> Result<Exit> {
-    let bounds = policy::Bounds::load(&args.allow)?;
+    let bounds = args.bounds.load(Some(&args.repository))?;
     let Some(trigger) = bounds.trigger() else {
         bail!(
             "{}: no [github.trigger] table, so no event may start a run",
-            args.allow.display()
+            args.bounds.allow.display()
         );
     };
     trigger
         .validate()
-        .with_context(|| args.allow.display().to_string())?;
+        .with_context(|| args.bounds.allow.display().to_string())?;
     let payload = files::read_regular(&args.event, MAX_EVENT_BYTES)
         .with_context(|| format!("reading the event {}", args.event.display()))?;
     let payload: Value = serde_json::from_slice(&payload)

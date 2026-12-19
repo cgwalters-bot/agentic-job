@@ -9,6 +9,7 @@
 //! thing `run`, `collect` and `check` all read.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -18,6 +19,7 @@ use crate::exit::Exit;
 pub mod attachments;
 mod context;
 mod dispatch;
+mod shared_bounds;
 mod stack_base;
 use dispatch::admission as dispatch_admission;
 
@@ -128,18 +130,11 @@ pub struct Args {
     /// with `GH_TOKEN`; only a public repository is admitted
     #[arg(long, conflicts_with = "context", allow_hyphen_values = true)]
     pub context_request: Option<String>,
-    /// The caller's bounds file
-    #[arg(long, value_name = "FILE")]
-    pub allow: PathBuf,
-    /// The SHA-256 `--allow` must have, in hex as `sha256sum` prints it:
-    /// a runner pins it where jobs read the bounds from their own image
-    #[arg(long, value_name = "HEX")]
-    pub allow_sha256: Option<String>,
-    /// Refuse `--allow` if it is relative, goes through a symbolic link,
-    /// or this uid could change the file or a directory on its path, as on
-    /// a persistent runner where earlier jobs share the job's uid
-    #[arg(long)]
-    pub allow_read_only: bool,
+    #[command(flatten)]
+    pub bounds: BoundsArgs,
+    /// Trusted caller identity (e.g. github.repository), not the requested --repo
+    #[arg(long, value_name = "REPO", requires = "shared_bounds")]
+    pub calling_repo: Option<String>,
     /// Optional organization bounds; both files must admit the request
     #[arg(long, value_name = "FILE")]
     pub org_allow: Option<PathBuf>,
@@ -206,6 +201,44 @@ pub struct Args {
     /// bounds file sets `private = true`
     #[arg(long)]
     pub private: bool,
+}
+
+/// Bounds inputs shared by policy and event admission.
+#[derive(Debug, clap::Args)]
+pub struct BoundsArgs {
+    /// The caller's bounds file
+    #[arg(long, value_name = "FILE")]
+    pub allow: PathBuf,
+    /// Require this SHA-256 digest of --allow (lowercase hex)
+    #[arg(long, value_name = "HEX")]
+    pub allow_sha256: Option<String>,
+    /// Require --allow and --repo-allow to be absolute, symlink-free and outside this uid's write access
+    #[arg(long)]
+    pub allow_read_only: bool,
+    /// Use --allow as shared defaults from a trusted revision, never a PR checkout
+    #[arg(long)]
+    pub shared_bounds: bool,
+    /// Apply differences from this repository bounds file in shared mode
+    #[arg(long, value_name = "FILE", requires = "shared_bounds")]
+    pub repo_allow: Option<PathBuf>,
+}
+
+impl BoundsArgs {
+    pub(crate) fn load(&self, calling_repo: Option<&str>) -> Result<Bounds> {
+        let sha256 = self.allow_sha256.as_deref();
+        if self.shared_bounds {
+            let calling_repo = calling_repo.context("--shared-bounds requires --calling-repo")?;
+            shared_bounds::load(
+                &self.allow,
+                sha256,
+                self.allow_read_only,
+                self.repo_allow.as_deref(),
+                calling_repo,
+            )
+        } else {
+            load_bounds(&self.allow, sha256, self.allow_read_only)
+        }
+    }
 }
 
 /// Reading a policy or bounds file, which the library leaves to its
@@ -367,7 +400,13 @@ fn open_read_only(path: &Path) -> Result<std::fs::File> {
 /// its jobs read the bounds from their image, so a job cannot widen them:
 /// it would have to change the runner's configuration, not just the file.
 /// READ_ONLY also refuses a file the job's uid could change (`open_read_only`).
-fn load_bounds(path: &Path, sha256: Option<&str>, read_only: bool) -> Result<Bounds> {
+/// REGULAR_ONLY refuses special files and final symlinks in shared mode.
+fn read_bounds(
+    path: &Path,
+    sha256: Option<&str>,
+    read_only: bool,
+    regular_only: bool,
+) -> Result<String> {
     if let Some(expected) = sha256 {
         ensure!(
             expected.len() == SHA256_HEX_LEN
@@ -377,12 +416,20 @@ fn load_bounds(path: &Path, sha256: Option<&str>, read_only: bool) -> Result<Bou
             "--allow-sha256 is not {SHA256_HEX_LEN} lowercase hex digits: {expected:?}"
         );
     }
-    let bytes = if read_only {
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut open_read_only(path)?, &mut bytes).map(|_| bytes)
-    } else {
-        std::fs::read(path)
-    }
+    let bytes = (|| -> Result<Vec<u8>> {
+        if read_only || regular_only {
+            let mut file = if read_only {
+                open_read_only(path)?
+            } else {
+                crate::read_only::open_regular(rustix::fs::CWD, path)?
+            };
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        } else {
+            Ok(std::fs::read(path)?)
+        }
+    })()
     .with_context(|| format!("reading the bounds file {}", path.display()))?;
     if let Some(expected) = sha256 {
         let actual = crate::external::sha256(&bytes);
@@ -393,8 +440,11 @@ fn load_bounds(path: &Path, sha256: Option<&str>, read_only: bool) -> Result<Bou
             path.display()
         );
     }
-    let text = String::from_utf8(bytes)
-        .with_context(|| format!("reading the bounds file {}", path.display()))?;
+    String::from_utf8(bytes).with_context(|| format!("reading the bounds file {}", path.display()))
+}
+
+fn load_bounds(path: &Path, sha256: Option<&str>, read_only: bool) -> Result<Bounds> {
+    let text = read_bounds(path, sha256, read_only, false)?;
     let bounds: Bounds = toml::from_str(&text)
         .with_context(|| format!("parsing the bounds file {}", path.display()))?;
     bounds
@@ -1216,11 +1266,7 @@ fn exempt(
 }
 
 pub fn run(args: &Args) -> Result<Exit> {
-    let bounds = load_bounds(
-        &args.allow,
-        args.allow_sha256.as_deref(),
-        args.allow_read_only,
-    )?;
+    let bounds = args.bounds.load(args.calling_repo.as_deref())?;
     let org_bounds = args.org_allow.as_deref().map(Bounds::load).transpose()?;
     dispatch_admission(bounds.dedupe || org_bounds.as_ref().is_some_and(|b| b.dedupe))?;
     let mut fetch = context::forge();
