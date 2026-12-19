@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agentic-job");
 
@@ -83,12 +83,15 @@ fn dispatch(source: &str) -> Yaml {
 }
 
 fn step<'a>(doc: &'a Yaml, job: &str, id: &str) -> &'a Yaml {
-    doc["jobs"][job]["steps"]
-        .as_vec()
-        .unwrap()
+    let steps = doc["jobs"][job]["steps"].as_vec().unwrap();
+    &steps[step_index(steps, id)]
+}
+
+fn step_index(steps: &[Yaml], id: &str) -> usize {
+    steps
         .iter()
-        .find(|step| step["id"].as_str() == Some(id))
-        .unwrap()
+        .position(|step| step["id"].as_str() == Some(id))
+        .unwrap_or_else(|| panic!("missing step {id}"))
 }
 
 /// What step ID of the caller's JOB wrote to `FORGEJO_OUTPUT`, by name.
@@ -823,8 +826,20 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
         assert!(!check.path().join("checked/report.json").exists());
     }
 
-    // Exercise the real-runner fixture's negative input without Docker too.
-    let fixture = dispatch(&retention_dispatch_source());
+    // Exercise the real-runner fixture offline, even after rewording the
+    // comments at job level (including the one above publish).
+    let reworded = dispatch_source()
+        .lines()
+        .map(|line| {
+            if line.starts_with("  #") {
+                "  # Reworded for the fixture test."
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let fixture = dispatch(&retention_dispatch_source(&reworded));
     let limited = temp.path().join("limited.toml");
     let contents = format!(
         "max_patch_bytes = 65536\n{}",
@@ -854,7 +869,7 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
     let run = |id: &str, retain: Option<&Path>| {
         let mut env = env.to_vec();
         env.extend(retain.map(|retain| ("AGENT_RETAIN_DIR", retain.to_str().unwrap().to_owned())));
-        run_step(&doc, "check", id, &check, &env).0
+        run_step(&fixture, "check", id, &check, &env).0
     };
     let retain = temp.path().join("retain");
     let unset = run("retain", None);
@@ -865,15 +880,11 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
         let refused = run("retain", Some(bad));
         assert!(!refused.status.success(), "{bad:?}: {refused:?}");
     }
-    let mut reference_env = env.clone();
-    reference_env.push(("AGENT_RETAIN_DIR", retain.to_str().unwrap().to_owned()));
-    let (reference, _) = run_step(&fixture, "check", "reference", &check, &reference_env);
-    assert_success("save staged reference", &reference);
     assert_success("retain", &run("retain", Some(&retain)));
     let retained = retain.join("run-451");
     assert_retained_trial(
         &retained,
-        &retain.join("staged-451"),
+        &checked,
         451,
         &String::from_utf8_lossy(&logs["verify"]),
     );
@@ -885,7 +896,7 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
         std::fs::read_to_string(retained.join("report.json")).unwrap(),
         "kept"
     );
-    assert_eq!(std::fs::read_dir(&retain).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(&retain).unwrap().count(), 1);
 
     // The check job hands the publisher what it checked, byte for byte.
     for (name, file) in [
@@ -908,7 +919,7 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
         Arc::from(br#"{"value":"inert-marker"}"#.as_slice()),
     )));
     let internal = "http://forge.internal:3000".to_owned();
-    let needed = needs_env(&doc, "publish", "publish", &written);
+    let needed = needs_env(&fixture, "publish", "publish", &written);
     for (server, request, published) in [
         (&internal, &issuer.url, false),
         (&issuer.url, &clone.url, false),
@@ -916,7 +927,7 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
     ] {
         let publish = temp.path().join("publish");
         std::fs::create_dir(&publish).unwrap();
-        install_checkout_binary(&doc, "publish", &publish);
+        install_checkout_binary(&fixture, "publish", &publish);
         let mut env = env.to_vec();
         env.extend(borrowed(&needed));
         env.extend([
@@ -931,7 +942,7 @@ fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
             ("FORGEJO_RUN_NUMBER", "1".to_owned()),
         ]);
         let before = (issuer.connections(), issuer.gets());
-        let (output, _) = run_step(&doc, "publish", "publish", &publish, &env);
+        let (output, _) = run_step(&fixture, "publish", "publish", &publish, &env);
         let stdout = String::from_utf8_lossy(&output.stdout);
         // Past the gate, apply fails on the mock's answers.
         assert!(!output.status.success(), "{server} {request}: {stdout}");
@@ -1981,37 +1992,46 @@ const TRIAL_RETAIN: &str = "/retained";
 
 /// Save a reference before the shipped retain step, and let the host test
 /// read and clean up the files created by the root user in the job image.
-fn retention_dispatch_source() -> String {
-    let source = dispatch_source();
-    let (before, after) = source.split_once("\n        id: retain\n").unwrap();
-    let (check, retain) = before.rsplit_once("\n      - name: ").unwrap();
-    let (retain_body, publish) = after.split_once("\n\n  # Off unless").unwrap();
-    let (verify, rest) = check
-        .split_once("\n          base64 -d <<< \"$HANDBACK_PATCH\" > \"$handback/$patch\"")
-        .unwrap();
-    format!(
-        r#"{verify}
-          base64 -d <<< "$HANDBACK_PATCH" > "$handback/$patch"
-          if [[ "$TRIAL_REFUSE_PATCH" == true ]]; then
-            head -c 65536 /dev/zero >> "$handback/$patch"
-          fi{rest}
-      - name: Save staged reference for the test
-        id: reference
-        shell: bash
-        run: |
-          staged="$AGENT_RETAIN_DIR/staged-$FORGEJO_RUN_ID"
-          mkdir -- "$staged"
-          cp -- "$RUNNER_TEMP/checked/report.json" "$RUNNER_TEMP/checked/aw-agent-run-$FORGEJO_RUN_ID.patch" "$staged/"
-      - name: {retain}
-        id: retain
-{retain_body}
-      - name: Give the test host access to the evidence
-        shell: bash
-        run: |
-          chown -R --reference="$AGENT_RETAIN_DIR" -- "$AGENT_RETAIN_DIR/staged-$FORGEJO_RUN_ID" "$AGENT_RETAIN_DIR/run-$FORGEJO_RUN_ID"
-
-  # Off unless{publish}"#
-    )
+fn retention_dispatch_source(source: &str) -> String {
+    let mut doc = dispatch(source);
+    let steps = doc["jobs"]["check"]["steps"].as_mut_vec().unwrap();
+    let verify = step_index(steps, "verify");
+    let verify = &mut steps[verify]["run"];
+    // Inflate the incoming patch rather than splicing into the shipped script.
+    *verify = Yaml::String(format!(
+        r#"if [[ "$TRIAL_REFUSE_PATCH" == true ]]; then
+  HANDBACK_PATCH=$( {{ base64 -d <<< "$HANDBACK_PATCH" && head -c 65536 /dev/zero; }} | base64 -w0 )
+fi
+{}"#,
+        verify.as_str().unwrap()
+    ));
+    let retain = step_index(steps, "retain");
+    steps.insert(
+        retain,
+        dispatch(
+            r#"name: Save staged reference for the test
+id: reference
+shell: bash
+run: |
+  staged="$AGENT_RETAIN_DIR/staged-$FORGEJO_RUN_ID"
+  mkdir -- "$staged"
+  cp -- "$RUNNER_TEMP/checked/report.json" "$RUNNER_TEMP/checked/aw-agent-run-$FORGEJO_RUN_ID.patch" "$staged/"
+"#,
+        ),
+    );
+    steps.insert(
+        retain + 2,
+        dispatch(
+            r#"name: Give the test host access to the evidence
+shell: bash
+run: |
+  chown -R --reference="$AGENT_RETAIN_DIR" -- "$AGENT_RETAIN_DIR/staged-$FORGEJO_RUN_ID" "$AGENT_RETAIN_DIR/run-$FORGEJO_RUN_ID"
+"#,
+        ),
+    );
+    let mut workflow = String::new();
+    YamlEmitter::new(&mut workflow).dump(&doc).unwrap();
+    workflow
 }
 
 fn assert_retained_trial(kept: &Path, staged: &Path, run: u64, log: &str) {
@@ -2211,7 +2231,7 @@ fn runner_dispatch(forge: &Forge, dir: &Path) {
     forge.post(
         &admin,
         &format!("/repos/{repo}/contents/.forgejo/workflows/dispatch.yml"),
-        &json!({"content": STANDARD.encode(retention_dispatch_source()), "branch": "main"}),
+        &json!({"content": STANDARD.encode(retention_dispatch_source(&dispatch_source())), "branch": "main"}),
     );
     let trial = dir.join("runner");
     let bounds = std::fs::read(dir.join("publishing.toml")).unwrap();
@@ -2258,6 +2278,7 @@ fn runner_dispatch(forge: &Forge, dir: &Path) {
         ("bad-patch", digest.as_str(), true),
     ] {
         // `docker_host: "-"` keeps the Docker socket out of the job.
+        // The runner filters even its own `options` binds through `valid_volumes`.
         let config = trial.join("config.yml");
         std::fs::write(
             &config,
@@ -2321,7 +2342,16 @@ server:
         );
         wait_for_trial_teardown(&socket, &label);
         drop(daemon);
-        let logs = lts_job_logs(forge, run["run_number"].as_u64().unwrap());
+        // Forgejo 15 exposes this JSON listing on the web route, which
+        // takes the repository run number rather than the internal ID.
+        let run_number = run["run_number"].as_u64().unwrap();
+        let path = format!("/{repo}/actions/runs/{run_number}/artifacts");
+        let (http_status, _, text) = fetch_forgejo_text(forge, &path);
+        assert_eq!(http_status, 200, "GET {path}: {text}");
+        let artifacts: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(artifacts["artifacts"], json!([]), "{case}: {artifacts}");
+
+        let logs = lts_job_logs(forge, run_number);
         let produced = &logs["produce"];
         let id = run["id"].as_u64().unwrap();
         let kept = retained.join(format!("run-{id}"));
@@ -2832,7 +2862,7 @@ fn dispatched(
 
 /// The log of job ID in the dispatch repository, or why it has none.
 fn job_log(forge: &Forge, id: u64) -> String {
-    let (status, _, text) = fetch_job_log(
+    let (status, _, text) = fetch_forgejo_text(
         forge,
         &format!("/api/v1/repos/{ADMIN}/{DISPATCH}/actions/jobs/{id}/logs"),
     );
@@ -2848,7 +2878,7 @@ fn lts_job_logs(forge: &Forge, run: u64) -> HashMap<&'static str, String> {
     let mut logs = HashMap::new();
     for index in 0..JOBS.len() {
         let path = format!("/{ADMIN}/{DISPATCH}/actions/runs/{run}/jobs/{index}/attempt/1/logs");
-        let (status, disposition, text) = fetch_job_log(forge, &path);
+        let (status, disposition, text) = fetch_forgejo_text(forge, &path);
         if status == 404 {
             continue; // A skipped job has no log.
         }
@@ -2866,7 +2896,7 @@ fn lts_job_logs(forge: &Forge, run: u64) -> HashMap<&'static str, String> {
     logs
 }
 
-fn fetch_job_log(forge: &Forge, path: &str) -> (u16, Option<String>, String) {
+fn fetch_forgejo_text(forge: &Forge, path: &str) -> (u16, Option<String>, String) {
     let authorization = format!("Basic {}", STANDARD.encode(format!("{ADMIN}:{PASSWORD}")));
     let mut response = forge
         .http

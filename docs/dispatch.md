@@ -412,8 +412,9 @@ files are only as trustworthy as those jobs: use a runner dedicated to the
 trial, keep the directory from other users on the host, and compare a
 retained patch's SHA-256 with the check log before relying on it.
 
-For a Docker runner, pre-create the host directory and allow that specific
-mount in the runner's configuration:
+For a Docker runner, pre-create the host directory and allowlist that exact
+path. The runner filters bind mounts from `container.options` through
+`valid_volumes` too:
 
 ```yaml
 runner:
@@ -424,9 +425,11 @@ container:
   options: "-v /srv/agentic-job/retained:/retained"
 ```
 
-After the run ends, retrieve `run-RUNID/report.json` and
-`run-RUNID/aw-agent-run-RUNID.patch` from the host directory, not from the
-Forgejo run page. The run directory is private to the job user; the operator
+The retain step logs the exact directory it created. Its name comes from
+the job's `FORGEJO_RUN_ID`, not the run number shown in the Forgejo web UI.
+After the run ends, read that path under the host side of the bind mount:
+for example, a logged `/retained/run-123` is `/srv/agentic-job/retained/run-123`
+on the host. The run directory is private to the job user; the operator
 needs permission on the host to read job-owned files (for example, when the
 container runs as root). Run `sha256sum` on the retrieved patch and compare
 it with the digest in the check log. The `forgejo` CI job exercises this
