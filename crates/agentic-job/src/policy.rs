@@ -1136,9 +1136,19 @@ fn set_midstream(
 ) {
     if policy.safe_outputs.create_pull_request.is_some()
         && let Some(dest) = dest
-        && midstream_destination(bounds, dest, &mut |path| metadata.read(path))
     {
-        policy.midstream_repo = Some(dest.to_owned());
+        let mut unknown = false;
+        let matched = midstream_destination(bounds, dest, &mut |path| {
+            metadata.read(path).inspect_err(|_| unknown = true)
+        });
+        if unknown && !matched {
+            eprintln!(
+                "::warning::could not classify publication repository {dest}; retaining ordinary issue references"
+            );
+        }
+        if matched {
+            policy.midstream_repo = Some(dest.to_owned());
+        }
     }
 }
 
@@ -1254,6 +1264,15 @@ fn exempt(
 }
 
 pub fn run(args: &Args) -> Result<Exit> {
+    run_with(args, &mut context::forge(), std::io::stdout().lock())
+}
+
+/// Compile the policy command's JSON using the supplied forge reader.
+pub fn run_with(
+    args: &Args,
+    fetch: &mut dyn FnMut(&str) -> Result<serde_json::Value>,
+    mut output: impl std::io::Write,
+) -> Result<Exit> {
     let bounds = load_bounds(
         &args.allow,
         args.allow_sha256.as_deref(),
@@ -1261,8 +1280,7 @@ pub fn run(args: &Args) -> Result<Exit> {
     )?;
     let org_bounds = args.org_allow.as_deref().map(Bounds::load).transpose()?;
     dispatch_admission(bounds.dedupe || org_bounds.as_ref().is_some_and(|b| b.dedupe))?;
-    let mut fetch = context::forge();
-    let mut metadata = Metadata::new(&mut fetch);
+    let mut metadata = Metadata::new(fetch);
     // A dispatcher must not turn context into a way to read outside the caller's
     // authority. Both bounds files admit every URL and repository, independently.
     let context: Vec<ContextRepo> = match &args.context_request {
@@ -1421,7 +1439,7 @@ pub fn run(args: &Args) -> Result<Exit> {
                 policy.validate()?;
             }
             let json = serde_json::to_string_pretty(&policy).context("writing the policy")?;
-            println!("{json}");
+            writeln!(output, "{json}")?;
             Ok(Exit::Success)
         }
         Err(errors) => {
@@ -1798,15 +1816,6 @@ missing_data = { max = 3 }
         let pull = policy.safe_outputs.create_pull_request.as_ref().unwrap();
         assert!(pull.draft && !pull.ready_when_complete);
         assert_eq!(policy.repo, FORK);
-        assert!(midstream_destination(&sourced, FORK, &mut { read }));
-        assert!(!midstream_destination(&sourced, TRACKER, &mut { read }));
-        let mut ordinary_fork = sourced.clone();
-        if let RepoRule::Organization(rule) = &mut ordinary_fork.repos[0] {
-            rule.topics = vec!["other-topic".into()];
-        }
-        assert!(!midstream_destination(&ordinary_fork, FORK, &mut { read }));
-        ordinary_fork.repos.extend(sourced.repos.clone());
-        assert!(midstream_destination(&ordinary_fork, FORK, &mut { read }));
         assert!(!policy.safe_outputs.others.contains_key("add_comment"));
 
         let unrelated = "example-org/unrelated";

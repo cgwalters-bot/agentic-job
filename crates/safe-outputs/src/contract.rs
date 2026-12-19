@@ -910,7 +910,7 @@ pub struct Policy {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context: Vec<ContextRepo>,
     pub repo: String,
-    /// The receiving repository, if it matched a caller rule for midstream forks.
+    /// The receiving repository confirmed by the caller's midstream rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub midstream_repo: Option<String>,
     /// What `run` clones.

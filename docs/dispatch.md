@@ -108,11 +108,15 @@ repository, start a PR body line with `Part of #N` or `Refs #N` instead.
 To batch issues, put the primary issue in `item` and name the rest in `task`.
 
 If the receiving repository matched the caller's organization rule with
-`forks = true` and the `bot-midstream` topic, apply uses one standalone
-`Part of https://github.com/OWNER/FORK/issues/N` line. It removes closing
-references to that issue outside fenced examples and HTML comments. If the
+`forks = true` and the `bot-midstream` topic, apply uses a standalone
+`Part of https://github.com/OWNER/FORK/issues/N` line. It can change a closing
+keyword before the source issue, but does not delete the author's references.
+The footer alone does not guarantee promotion: the author must review any
+remaining closing directives, bare issue numbers or internal links. If the
 issue is not in the fork, apply warns that the draft has no source association
-instead of linking the tracker. Pull request text does not select this mode.
+instead of linking the tracker. If apply's policy cannot read the metadata
+needed to classify the receiver, it warns and keeps ordinary issue references.
+Pull request text does not select this mode.
 
 For matching `kind`, `repo`, `item-repo` and `item`, a new dispatch replaces
 the waiting run, not the active one.

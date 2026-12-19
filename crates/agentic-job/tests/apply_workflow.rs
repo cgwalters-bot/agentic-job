@@ -895,31 +895,35 @@ fn issue_reference_shell_preserves_bodies_and_links_the_callers_issue() {
     let root = dir.path();
     fs::create_dir(root.join("apply-binary")).unwrap();
     fs::copy(BIN, root.join("apply-binary/agentic-job")).unwrap();
-    let link = |items: Value, item_repo: &str, policy: Value, stack_repo: &str| {
+    let link_with_log = |items: Value, item_repo: &str, policy: Value, stack_repo: &str| {
         json_file(root, "policy.json", &policy);
         json_file(
             root,
             "agent_output.json",
             &json!({"items":items,"errors":[]}),
         );
-        status(
-            &run_step(
-                root,
-                "Say which issue a pull request is for",
-                &[
-                    ("GH_AW_TMP", root.to_str().unwrap()),
-                    ("RUNNER_TEMP", root.to_str().unwrap()),
-                    ("GITHUB_WORKSPACE", root.to_str().unwrap()),
-                    ("OUTPUT_REPO", "owner/repo"),
-                    ("STACK_REPO", stack_repo),
-                    ("ITEM_REPO", item_repo),
-                    ("ISSUE", "64"),
-                    ("GITHUB_SERVER_URL", "https://github.com"),
-                ],
-            ),
-            0,
+        let output = run_step(
+            root,
+            "Say which issue a pull request is for",
+            &[
+                ("GH_AW_TMP", root.to_str().unwrap()),
+                ("RUNNER_TEMP", root.to_str().unwrap()),
+                ("GITHUB_WORKSPACE", root.to_str().unwrap()),
+                ("OUTPUT_REPO", "owner/repo"),
+                ("STACK_REPO", stack_repo),
+                ("ITEM_REPO", item_repo),
+                ("ISSUE", "64"),
+                ("GITHUB_SERVER_URL", "https://github.com"),
+            ],
         );
-        read_json(root, "agent_output.json")["items"].clone()
+        status(&output, 0);
+        (
+            read_json(root, "agent_output.json")["items"].clone(),
+            text(&output),
+        )
+    };
+    let link = |items, item_repo: &str, policy, stack_repo: &str| {
+        link_with_log(items, item_repo, policy, stack_repo).0
     };
     let refs = |items, item_repo| link(items, item_repo, json!({"repo":"owner/repo"}), "");
     let pull = |body: &str| json!({"type":"create_pull_request", "title":"t", "body":body, "branch":"agent-run-7"});
@@ -1014,44 +1018,222 @@ fn issue_reference_shell_preserves_bodies_and_links_the_callers_issue() {
     let source = "Part of https://github.com/owner/repo/issues/64";
     let midstream = format!("change\n\n{source}");
     // The checked-out upstream and receiving fork are not necessarily the same.
-    use agentic_job::policy::{Bounds, Compile, Kind, Request};
-    let bounds: Bounds = toml::from_str(r#"
+    use agentic_job::cli::{Cli, Command as JobCommand};
+    use clap::Parser;
+    let bounds_text = r#"
         hosts = ["github.com"]
         repos = ["upstream/repo", { org = "owner", forks = true, topics = ["bot-midstream"], properties = { origin = "fork" } }]
         bases = ["main"]
         max_outputs = 1
         [github.outputs]
         create_pull_request = { max = 1 }
-    "#).unwrap();
-    bounds.validate().unwrap();
-    let policy = bounds.compile_with(&Request {
-        repo: "upstream/repo", clone_url: "https://github.com/upstream/repo", base: "main",
-        kind: Kind::Branch, outputs: "create_pull_request", max_outputs: "1", job_token: false,
-        pull_request: None, pull_author: None, output_repo: Some("OWNER/REPO"), item_repo: None,
-        private: false,
-    }, &mut |path| Ok(match path {
-        "repos/OWNER/REPO" => json!({"full_name":"owner/repo", "owner":{"login":"owner", "type":"Organization"},
-            "archived":false, "fork":true, "parent":{"full_name":"upstream/repo"}, "topics":["bot-midstream"]}),
-        "repos/OWNER/REPO/properties/values" => json!([{"property_name":"origin", "value":"fork"}]),
-        _ => panic!("unexpected metadata request {path}"),
-    })).unwrap();
-    let policy = serde_json::to_value(policy).unwrap();
+    "#;
+    let bounds = root.join("bounds.toml");
+    fs::write(&bounds, bounds_text).unwrap();
+    // Run the request step with the real executable. Replay its argv for
+    // readable receivers, substituting fixture API responses only.
+    fs::create_dir(root.join("bin")).unwrap();
+    let wrapper = root.join("bin/agentic-job");
+    fs::write(
+        &wrapper,
+        "#!/bin/bash\nprintf '%s\\0' \"$@\" > \"$JOB_DIR/argv\"\nexec \"$REAL_POLICY\" \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let request = step(
+        &definition("policy.yml"),
+        "policy",
+        "Check the request against the caller's bounds",
+    );
+    let unknown = bash(
+        root,
+        request["run"].as_str().unwrap(),
+        &[
+            ("JOB_DIR", root.to_str().unwrap()),
+            ("REAL_POLICY", BIN),
+            ("GH_TOKEN", ""),
+            ("ALLOW", bounds.to_str().unwrap()),
+            ("REPO", "upstream/repo"),
+            ("OUTPUT_REPO", "OWNER/REPO"),
+            ("BASE", "main"),
+            ("KIND", "branch"),
+            ("APPLY_ENVIRONMENT", "apply"),
+            ("OUTPUTS", "create_pull_request"),
+            ("MAX_OUTPUTS", "1"),
+            ("ISSUE", "64"),
+            ("GITHUB_OUTPUT", root.join("outputs").to_str().unwrap()),
+        ],
+    );
+    status(&unknown, 0);
+    assert!(text(&unknown).contains("::warning::could not classify"));
+    let unknown = read_json(root, "policy.json");
+    let argv = fs::read_to_string(root.join("argv")).unwrap();
+    let confirmed = |fork| {
+        let JobCommand::Policy(args) =
+            Cli::try_parse_from(std::iter::once(BIN).chain(argv.split_terminator('\0')))
+                .unwrap()
+                .command
+        else {
+            unreachable!()
+        };
+        let mut output = Vec::new();
+        agentic_job::policy::run_with(&args, &mut |path| Ok(match path {
+            "repos/OWNER/REPO" => json!({"full_name":"owner/repo", "owner":{"login":"owner", "type":"Organization"},
+                "archived":false, "fork":fork, "parent":{"full_name":"upstream/repo"}, "topics":["bot-midstream"]}),
+            "repos/OWNER/REPO/properties/values" if fork => json!([{"property_name":"origin", "value":"fork"}]),
+            _ => panic!("unexpected metadata request {path}"),
+        }), &mut output).unwrap();
+        serde_json::from_slice(&output).unwrap()
+    };
+    let policy: Value = confirmed(true);
+    for ordinary in [confirmed(false), unknown] {
+        assert_eq!(
+            link(json!([pull("change")]), "owner/repo", ordinary, ""),
+            json!([pull("change\n\nCloses #64")])
+        );
+    }
+    for body in [
+        format!("```\n{source}\n```"),
+        format!("<!--\n{source}\n-->"),
+    ] {
+        let items = json!([pull(&body)]);
+        let (out, log) = link_with_log(items.clone(), "owner/repo", policy.clone(), "");
+        assert_eq!(out, items);
+        assert!(log.contains("::warning::"), "{body}: {log}");
+    }
+    let examples = "The reproducer is linked here: [Closes #64].\n\n[Closes #64]: https://example.net/reproducer\n\nEnter <code>Closes #64</code> to reproduce the parser output.\n\nSee https://example.org/docs/fixes #64.\n\n$$\nCloses #64\n$$";
+    for prefix in ["We fix C# tooling.", "<!-- release note -->"] {
+        let body = format!("{prefix}\n\nCloses #64");
+        assert_eq!(
+            link(json!([pull(&body)]), "owner/repo", policy.clone(), ""),
+            json!([pull(&format!("{prefix}\n\nSee #64\n\n{source}"))])
+        );
+    }
+    let linked_examples = format!("{examples}\n\n{source}");
+    let long = format!("{}{}", "x".repeat(57802), " fixes #64".repeat(200));
+    let expected = format!("{long}\n\n{source}");
+    let got = link(json!([pull(&long)]), "owner/repo", policy.clone(), "");
+    let result = got[0]["body"].as_str().unwrap();
+    assert!(result.encode_utf16().count() <= 65536);
+    assert_eq!(result, expected);
     for (body, item_repo, stack_repo, opted_in, expected) in [
+        (examples, "owner/repo", "", true, linked_examples.as_str()),
+        (
+            "<pre><code>Example</pre>\n\nCloses #64",
+            "owner/repo",
+            "",
+            true,
+            &format!("<pre><code>Example</pre>\n\nCloses #64\n\n{source}"),
+        ),
+        (
+            "https://example.org/a&amp;fixes #64",
+            "owner/repo",
+            "",
+            true,
+            &format!("https://example.org/a&amp;fixes #64\n\n{source}"),
+        ),
+        (
+            "<!--https://example.org-->Closes #64",
+            "owner/repo",
+            "",
+            true,
+            &format!("<!--https://example.org-->Closes #64\n\n{source}"),
+        ),
+        (
+            "See admin@example.fixes #64.",
+            "owner/repo",
+            "",
+            true,
+            &format!("See admin@example.fixes #64.\n\n{source}"),
+        ),
+        (
+            "Closes #64\n---",
+            "owner/repo",
+            "",
+            true,
+            &format!("Closes #64\n---\n\n{source}"),
+        ),
+        (
+            "Part of <https://github.com/owner/repo/issues/64>",
+            "owner/repo",
+            "",
+            true,
+            &format!("Part of <https://github.com/owner/repo/issues/64>\n\n{source}"),
+        ),
+        (
+            "Closes **#64** and fixes\n#64 in prose.",
+            "owner/repo",
+            "",
+            true,
+            &format!("Closes **#64** and fixes\n#64 in prose.\n\n{source}"),
+        ),
         ("change", "owner/repo", "", true, midstream.as_str()),
-        ("change\n\nCloses #64", "owner/repo", "", true, &midstream),
+        (
+            "change\n\nCloses #64",
+            "owner/repo",
+            "",
+            true,
+            &format!("change\n\nSee #64\n\n{source}"),
+        ),
+        (
+            "Fixes\nPart of\n#64\nupstream/image#99",
+            "owner/repo",
+            "",
+            true,
+            &format!("Fixes\nPart of\n#64\nupstream/image#99\n\n{source}"),
+        ),
+        (
+            "Fixes\n#64",
+            "owner/repo",
+            "",
+            true,
+            &format!("See\n#64\n\n{source}"),
+        ),
+        (
+            "Resolved:#64",
+            "owner/repo",
+            "",
+            true,
+            &format!("See:#64\n\n{source}"),
+        ),
+        (
+            "Fixes",
+            "owner/repo",
+            "",
+            true,
+            &format!("{source}\n\nFixes"),
+        ),
+        (
+            "<code>\n\nCloses #64\n\n</code>",
+            "owner/repo",
+            "",
+            true,
+            &format!("<code>\n\nCloses #64\n\n</code>\n\n{source}"),
+        ),
+        (
+            "This will fix the build.\n\nCloses #64",
+            "owner/repo",
+            "",
+            true,
+            &format!("This will fix the build.\n\nSee #64\n\n{source}"),
+        ),
         (
             "> ```text\n> Closes #64\n> ```\n\n    Closes #64\r\n\r\nCloses #64",
             "owner/repo",
             "",
             true,
-            &format!("> ```text\n> Closes #64\n> ```\n\n    Closes #64\r\n\r\n{source}"),
+            &format!(
+                "> ```text\n> Closes #64\n> ```\n\n    Closes #64\r\n\r\nCloses #64\n\n{source}"
+            ),
         ),
         (
             "The literal `first line\nwith <!--` is not a comment.\n\nCloses #64",
             "owner/repo",
             "",
             true,
-            &format!("The literal `first line\nwith <!--` is not a comment.\n\n{source}"),
+            &format!(
+                "The literal `first line\nwith <!--` is not a comment.\n\nSee #64\n\n{source}"
+            ),
         ),
         (
             "Fixes https://github.com/owner/repo/issues/64#issuecomment-123, which has the reproducer.",
@@ -1059,7 +1241,7 @@ fn issue_reference_shell_preserves_bodies_and_links_the_callers_issue() {
             "",
             true,
             &format!(
-                "Addresses https://github.com/owner/repo/issues/64#issuecomment-123, which has the reproducer.\n\n{source}"
+                "Fixes https://github.com/owner/repo/issues/64#issuecomment-123, which has the reproducer.\n\n{source}"
             ),
         ),
         (
@@ -1068,7 +1250,7 @@ fn issue_reference_shell_preserves_bodies_and_links_the_callers_issue() {
             "",
             true,
             &format!(
-                "<div title=\"Closes #64\">\n<pre><code>Closes #64</code></pre>\n</div>\n\n{source}"
+                "<div title=\"Closes #64\">\nCloses #64\n<pre><code>Closes #64</code></pre>\n</div>\n\n{source}"
             ),
         ),
         (
@@ -1079,6 +1261,13 @@ fn issue_reference_shell_preserves_bodies_and_links_the_callers_issue() {
             &midstream,
         ),
         (&midstream, "owner/repo", "", true, &midstream),
+        (
+            "Work.\nPart of https://github.com/OWNER/REPO/issues/64.",
+            "owner/repo",
+            "",
+            true,
+            "Work.\nPart of https://github.com/OWNER/REPO/issues/64.",
+        ),
         (
             &midstream,
             "owner/repo",
@@ -1098,7 +1287,7 @@ fn issue_reference_shell_preserves_bodies_and_links_the_callers_issue() {
             "owner/tracker",
             "",
             true,
-            "change\n\n",
+            "change\n\nSee owner/tracker#64",
         ),
     ] {
         assert_eq!(

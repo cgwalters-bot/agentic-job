@@ -7588,20 +7588,27 @@ fn the_request_step_tells_the_policy_command_its_token_and_targets() {
             .iter()
             .map(|arg| arg.as_str().unwrap())
             .collect();
-        let at = given
-            .iter()
-            .position(|arg| *arg == "--max-outputs")
-            .unwrap();
-        let dest = extra
-            .iter()
-            .find_map(|(key, value)| (*key == "OUTPUT_REPO" && !value.is_empty()).then_some(*value))
-            .unwrap_or("o/r");
         assert_eq!(
-            given[at + 2..at + 4],
-            ["--publication-repo", dest],
+            given.contains(&"--job-token"),
+            args.contains(&"--job-token"),
             "{case}"
         );
-        assert_eq!(given[at + 4..], args, "{case}");
+        for flag in [
+            "--pull-request",
+            "--head",
+            "--pull-author",
+            "--output-repo",
+            "--item-repo",
+        ] {
+            fn values<'a>(arguments: &[&'a str], flag: &str) -> Vec<&'a str> {
+                arguments
+                    .windows(2)
+                    .filter(|pair| pair[0] == flag)
+                    .map(|pair| pair[1])
+                    .collect()
+            }
+            assert_eq!(values(&given, flag), values(&args, flag), "{case}: {flag}");
+        }
         if extra.iter().any(|(key, _)| *key == "PUSH_ITEM") {
             assert_eq!(
                 policy["safe_outputs"]["push_to_pull_request_branch"]["replacement_base"],
