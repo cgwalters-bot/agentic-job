@@ -179,6 +179,9 @@ attribution policy needs other text sets the top-level bounds key below;
 `{run_url}` becomes the run's link:
 
 ```toml
+# GitHub example for a caller that publishes comments only
+native_handlers = ["add_comment"]
+
 [provenance]
 footer = "> Written by an LLM operated by Example Org on [this run]({run_url}); not yet reviewed."
 ```
@@ -197,9 +200,12 @@ route every type that carries a body through `native_handlers`; an
 `create_check_run` is refused. The footer must be at most 500 characters,
 without control characters other than newlines, a line starting with `/` or
 apply's applied marker. Two bounds files naming different footers are refused.
-Keep it short: check's size reserve is sized for gh-aw's line, and a draft
-classifier review whose 8,192 bytes cannot hold the expanded footer fails at
-submission.
+With a configured footer, `check` measures the native `close_pull_request`
+comment with its expanded footer and hidden applied marker. A draft classifier
+task is refused before inference if even the shortest valid result for its
+snapshot cannot fit. `review verdict` checks the actual result, and submit
+checks the final review against its 8,192-byte cap. Keep the footer short:
+the ordinary comment reserve is still sized for gh-aw's line.
 
 ### Caller-bound publisher roles
 

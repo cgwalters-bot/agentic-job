@@ -49,12 +49,12 @@ impl Run {
             String::new()
         };
         let native = if forge == "github" {
-            "native_handlers = ['add_comment']\n"
+            "native_handlers = ['add_comment', 'close_pull_request']\n"
         } else {
             ""
         };
         let check_run = if forge == "github" {
-            "create_check_run = { max = 1, name = 'verdict' }\n"
+            "close_pull_request = { max = 1 }\ncreate_check_run = { max = 1, name = 'verdict' }\n"
         } else {
             ""
         };
@@ -117,6 +117,18 @@ impl Run {
             .arg(self.path("collected.json"))
             .arg("--report")
             .arg(&report)
+            .args([
+                "--run-id",
+                "4242",
+                "--comment-repo",
+                REPO,
+                "--comment-target",
+                "7",
+            ])
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .env("GITHUB_REPOSITORY", REPO)
+            .env("GITHUB_WORKFLOW", "agentic-job")
+            .env("GH_AW_WORKFLOW_NAME", "")
             .output()
             .unwrap();
         let report: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
@@ -215,6 +227,70 @@ fn github_comments_end_with_the_footer() {
         }
         assert!(body.contains("<!-- gh-aw-agentic-workflow: "), "{body}");
     }
+}
+
+#[test]
+fn closing_comment_fits_after_rendering_the_applied_marker_and_footer() {
+    let template = format!("界 {}", "{run_url} ".repeat(40).trim_end());
+    let run = Run::new("github", "https://github.com", Some(&template));
+    let handlers = json!({"close_pull_request": {"max":1,"target-repo":REPO,"target":"*"}});
+    let request = |body: &str| json!({"type":"close_pull_request","repo":REPO,"pull_request_number":7,"body":body});
+    let post = |body: &str| {
+        let report = run.check(&[request(body)]);
+        assert_eq!(report["errors"], json!([]), "{report}");
+        let forge = Forge::new(|method, path| match (method, path) {
+            ("GET" | "PATCH", "/repos/example/repo/pulls/7") => (
+                200,
+                json!({"state":"open","number":7,"html_url":"https://github.com/example/repo/pull/7"}),
+            ),
+            _ => github_answer(method, path),
+        });
+        let file = run.path("agent_output.json");
+        std::fs::write(&file, json!({"items":report["items"]}).to_string()).unwrap();
+        let mut guard = Command::new(BIN);
+        for name in PROXY_VARS {
+            guard.env_remove(name);
+        }
+        let output = guard
+            .args(["applied", "--dir"])
+            .arg(run.dir.path())
+            .arg("--report")
+            .arg(run.path("checked/report.json"))
+            .args([
+                "--repo",
+                REPO,
+                "--item-repo",
+                REPO,
+                "--output-repo",
+                REPO,
+                "--token-is-pat",
+                "false",
+            ])
+            .env("GITHUB_RUN_ID", "4242")
+            .env("GITHUB_API_URL", &forge.url)
+            .env("GH_TOKEN", "not-a-token")
+            .env_remove("GITHUB_OUTPUT")
+            .output()
+            .unwrap();
+        assert_success("applied closure", &output);
+        let guarded: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let output = loopback::publish_as(
+            BIN,
+            run.dir.path(),
+            REPO,
+            &forge,
+            guarded["items"].as_array().unwrap(),
+            &handlers,
+            "",
+        );
+        assert_success("publish closure", &output);
+        forge.comments()[0].encode_utf16().count()
+    };
+    let body = format!("界{}", "a".repeat(65536 - post("界")));
+    assert_eq!(post(&body), 65536);
+    let report = run.check(&[request(&format!("{body}x"))]);
+    assert_eq!(report["ok"], false);
+    assert!(report["errors"].to_string().contains("65536"));
 }
 
 /// Forgejo's API as `apply` needs it for a comment on issue 1.

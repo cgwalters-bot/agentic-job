@@ -400,18 +400,21 @@ fn an_opted_in_draft_review_binds_its_result_to_the_policy_snapshot() {
     std::fs::write(dir.path().join("task.md"), "Trusted base task\n").unwrap();
     let policy = dir.path().join("policy.json");
     std::fs::write(&policy, json!({"repo":"o/r","clone_url":"https://github.com/o/r","base":"main","kind":"analysis","max_outputs":1,"max_patch_bytes":1024,"safe_outputs":{"add_comment":{"max":1},"noop":{"max":1}}}).to_string()).unwrap();
-    let task = dispatched(
-        &[
-            "task",
-            "task.md",
-            "--pull-request",
-            file.to_str().unwrap(),
-            "--policy",
-            policy.to_str().unwrap(),
-        ],
-        dir.path(),
-        &POLICY,
-    );
+    let render_task = || {
+        dispatched(
+            &[
+                "task",
+                "task.md",
+                "--pull-request",
+                file.to_str().unwrap(),
+                "--policy",
+                policy.to_str().unwrap(),
+            ],
+            dir.path(),
+            &POLICY,
+        )
+    };
+    let task = render_task();
     assert!(task.status.success(), "{task:?}");
     let task = String::from_utf8(task.stdout).unwrap();
     assert!(task.contains("at or below 7168 bytes"));
@@ -478,6 +481,48 @@ fn an_opted_in_draft_review_binds_its_result_to_the_policy_snapshot() {
                 .contains("exact title")
         );
     }
+
+    // Measure a real accepted result, including both JSON escapes the
+    // classifier protocol requires, at the advertised byte boundary.
+    let mut minimal = fields;
+    for key in [
+        "semantic_diff",
+        "description_assessment",
+        "change_category",
+        "risk",
+        "evidence",
+        "reason",
+    ] {
+        minimal[key] = json!("x");
+    }
+    let result = |fields: &Value| {
+        let json = fields
+            .to_string()
+            .replace("<!--", "\\u003c!--")
+            .replace("agent-board-draft-review", "\\u0061gent-board-draft-review");
+        format!("VERDICT: REJECT\n```agent-board-draft-review\n{json}\n```")
+    };
+    let prefix = "界 <!-- agent-board-draft-review";
+    minimal["description"] = json!(prefix);
+    let description = format!("{prefix}{}", "a".repeat(7168 - result(&minimal).len()));
+    minimal["description"] = json!(description);
+    pull["body"] = minimal["description"].clone();
+    std::fs::write(&file, pull.to_string()).unwrap();
+    std::fs::write(
+        &collected,
+        json!({"items":[{"type":"add_comment","body":result(&minimal)}],"errors":[]}).to_string(),
+    )
+    .unwrap();
+    assert!(render_task().status.success());
+    let got = verdict(Some(&file), &[OPT_IN]);
+    assert!(got.status.success(), "{got:?}");
+    pull["body"] = json!(format!("{description}a"));
+    std::fs::write(&file, pull.to_string()).unwrap();
+    let refused = render_task();
+    assert!(
+        !refused.status.success() && refused.stdout.is_empty(),
+        "{refused:?}"
+    );
 }
 
 #[test]

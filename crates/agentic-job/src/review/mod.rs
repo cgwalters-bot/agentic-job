@@ -295,6 +295,8 @@ impl Command {
                         .then(|| {
                             let bound = classifier::Bound::of_pull(&pull)?;
                             let budget = classifier_budget(&env, &bound, policy.as_deref())?;
+                            let minimum = bound.minimum_comment()?.len();
+                            ensure!(minimum <= budget, "The shortest classifier result for this draft needs {minimum} bytes; its review trailer leaves {budget}");
                             Ok::<_, anyhow::Error>(classifier::task(&bound, budget))
                         })
                         .transpose()?;
