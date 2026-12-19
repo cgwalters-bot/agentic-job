@@ -134,9 +134,13 @@ on:
         type: string
         default: "3"
       allow:
-        description: The caller's bounds file, a path in the calling repository (`agentic-job policy --allow`)
+        description: Bounds path in the trusted caller checkout; required unless shared-bounds is set, when it is an optional tightening file
         type: string
-        required: true
+        default: ""
+      shared-bounds:
+        description: Public GitHub OWNER/REPO@COMMIT:PATH to shared bounds; empty uses only allow
+        type: string
+        default: ""
       config:
         description: >-
           A configuration file in the calling repository (TOML) for what the inputs below do not
@@ -528,6 +532,9 @@ env:
   JOB_DIR: ${{ github.workspace }}/.agentic-job
   # This repository at this file's commit, where a job needs its source.
   SOURCE_DIR: ${{ github.workspace }}/.agentic-job-source
+  # Limit the runner time and memory a stalled or oversized shared file can consume.
+  SHARED_FETCH_SECONDS: '30'
+  SHARED_FETCH_BYTES: '262144'
 
 jobs:
   policy:
@@ -686,6 +693,34 @@ jobs:
           # The separate `ref` output keeps the agent on its trusted base.
           # Dispatch uses the operator's trusted caller commit, not target code.
           ref: ${{ github.event_name == 'workflow_run' && github.sha || github.event_name == 'pull_request_target' && github.workflow_sha || (inputs.review && !inputs.review-item && (github.event.pull_request.base.sha || inputs.base) || github.sha) }}
+      - name: Select the bounds files
+        env:
+          ALLOW: ${{ inputs.allow }}
+          SHARED_BOUNDS: ${{ inputs.shared-bounds }}
+          PUSH_ITEM: ${{ inputs.push-item }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$SHARED_BOUNDS" ]; then
+            [ -n "$ALLOW" ] || { echo '::error::allow is required without shared-bounds'; exit 1; }
+            exit 0
+          fi
+          # Do not read a PR-controlled checkout as the caller's tightening file,
+          # or let push resolve use different bounds than the policy request.
+          [[ "$GITHUB_EVENT_NAME" != pull_request && "$GITHUB_REF" != refs/pull/* && -z "$PUSH_ITEM" ]] ||
+            { echo '::error::shared-bounds requires a trusted caller checkout, not a pull request ref, and cannot be used with push-item'; exit 1; }
+          # Do not follow an overlay path out of the trusted checkout, even through a symlink.
+          if [ -n "$ALLOW" ]; then
+            [[ "$(realpath -e -- "$ALLOW")" == "$(pwd -P)/$ALLOW" && -f "$ALLOW" && ! -L "$ALLOW" ]] ||
+              { echo '::error::allow must name an existing relative file without symlinks in the trusted caller checkout'; exit 1; }
+          fi
+          # A mutable ref or a path outside the pinned tree could substitute different bounds.
+          [[ "$SHARED_BOUNDS" =~ ^([A-Za-z0-9-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*)@([0-9a-f]{40}):(\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.toml$ ]] ||
+            { echo '::error::shared-bounds must be OWNER/REPO@COMMIT:PATH.toml with a full lowercase commit SHA'; exit 1; }
+          repo=${BASH_REMATCH[1]} sha=${BASH_REMATCH[2]} file=${SHARED_BOUNDS#*:}
+          [ "$(gh api --hostname github.com "repos/$repo/git/commits/$sha" --jq .sha)" = "$sha" ] ||
+            { echo '::error::shared-bounds did not resolve to the pinned commit'; exit 1; }
+          status=$(curl -qfsS --max-time "$SHARED_FETCH_SECONDS" --max-filesize "$SHARED_FETCH_BYTES" -o "$RUNNER_TEMP/shared-bounds.toml" -w '%{http_code}' "https://raw.githubusercontent.com/$repo/$sha/$file") &&
+            [ "$status" = 200 ] || { echo '::error::could not fetch public shared-bounds'; exit 1; }
       # Logs, transcripts and patches are published, so nothing is run for
       # a repository that cannot be shown to be public. An answer that is
       # an error counts as not public. The one exception is a target that
@@ -796,7 +831,7 @@ jobs:
           repo=${BASH_REMATCH[1]} sha=${BASH_REMATCH[2]}
           # Require a real commit, not a mutable ref with a SHA-shaped name. Fetch only public bytes.
           [ "$(gh api --hostname github.com "repos/$repo/git/commits/$sha" --jq .sha)" = "$sha" ]
-          status=$(curl -qfsS --max-time 30 --max-filesize 262144 -o "$RUNNER_TEMP/shared-review-task.md" -w '%{http_code}' "https://raw.githubusercontent.com/$repo/$sha/workflow/review.md")
+          status=$(curl -qfsS --max-time "$SHARED_FETCH_SECONDS" --max-filesize "$SHARED_FETCH_BYTES" -o "$RUNNER_TEMP/shared-review-task.md" -w '%{http_code}' "https://raw.githubusercontent.com/$repo/$sha/workflow/review.md")
           [ "$status" = 200 ]
       # An event-triggered run (docs/events.md). What the decision needs
       # of the forge comes from the API with the job's token, which can
@@ -830,6 +865,7 @@ jobs:
         if: ${{ inputs.event || (inputs.review && !inputs.review-item) }}
         env:
           ALLOW: ${{ inputs.allow }}
+          SHARED_BOUNDS: ${{ inputs.shared-bounds }}
           TASK: ${{ inputs.task }}
           TASK_ARTIFACT: ${{ inputs.task-artifact }}
           ACTOR: ${{ github.actor }}
@@ -861,6 +897,11 @@ jobs:
           else
             [ ! -e "$RUNNER_TEMP/permission.json" ] || set -- "$@" --actor-permission "$RUNNER_TEMP/permission.json"
             [ ! -e "$RUNNER_TEMP/pull.json" ] || set -- "$@" --pull-request "$RUNNER_TEMP/pull.json"
+          fi
+          if [ -n "$SHARED_BOUNDS" ]; then
+            [ -z "$ALLOW" ] || set -- "$@" --repo-allow="$ALLOW"
+            ALLOW=$RUNNER_TEMP/shared-bounds.toml
+            set -- "$@" --shared-bounds --tighten-only
           fi
           state=0
           "$JOB_DIR/bin/agentic-job" event --allow "$ALLOW" --event-name "$GITHUB_EVENT_NAME" --event "$GITHUB_EVENT_PATH" \
@@ -914,6 +955,7 @@ jobs:
         if: ${{ steps.event.outputs.admitted != 'false' }}
         env:
           ALLOW: ${{ inputs.allow }}
+          SHARED_BOUNDS: ${{ inputs.shared-bounds }}
           REPO: ${{ inputs.repo }}
           BASE: ${{ inputs.base }}
           KIND: ${{ inputs.kind }}
@@ -1000,6 +1042,11 @@ jobs:
           dest=${OUTPUT_REPO:-$GITHUB_REPOSITORY}
           [ -n "$PUSH_ITEM$EXTERNAL_RECEIPT" ] || [ "$PRIVATE" = true ] || [ "${dest,,}" != "${REPO,,}" ] ||
             set -- "$@" --output-repo "$REPO"
+          if [ -n "$SHARED_BOUNDS" ]; then
+            [ -z "$ALLOW" ] || set -- "$@" --repo-allow="$ALLOW"
+            ALLOW=$RUNNER_TEMP/shared-bounds.toml
+            set -- "$@" --shared-bounds --tighten-only --calling-repo "$GITHUB_REPOSITORY"
+          fi
           "$JOB_DIR/bin/agentic-job" policy --allow "$ALLOW" --repo "$REPO" --clone-url "https://github.com/$REPO" --context-request "$CONTEXT_REPOS" \
             --base "$base" --stack-author "$STACK_AUTHOR" --kind "$KIND" --outputs "$OUTPUTS" --max-outputs "$MAX_OUTPUTS" "$@" > "$JOB_DIR/policy.json" ||
             { echo "::error::The request was refused; this step's log says why"; exit 1; }

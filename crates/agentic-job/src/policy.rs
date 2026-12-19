@@ -221,6 +221,9 @@ pub struct BoundsArgs {
     /// Apply differences from this repository bounds file in shared mode
     #[arg(long, value_name = "FILE", requires = "shared_bounds")]
     pub repo_allow: Option<PathBuf>,
+    /// Do not let repository differences select any optional shared grants
+    #[arg(long, requires = "shared_bounds")]
+    pub tighten_only: bool,
 }
 
 impl BoundsArgs {
@@ -234,6 +237,7 @@ impl BoundsArgs {
                 self.allow_read_only,
                 self.repo_allow.as_deref(),
                 calling_repo,
+                self.tighten_only,
             )
         } else {
             load_bounds(&self.allow, sha256, self.allow_read_only)

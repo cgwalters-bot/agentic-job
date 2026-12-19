@@ -34,14 +34,25 @@ pub(super) fn load(
     read_only: bool,
     repository: Option<&Path>,
     calling_repo: &str,
+    tighten_only: bool,
 ) -> Result<Bounds> {
     let text = read_bounds(shared, sha256, read_only, true)?;
     let (bounds, options) = defaults(&text, calling_repo)
         .with_context(|| format!("in shared bounds {}", shared.display()))?;
     if let Some(path) = repository {
         let text = read_bounds(path, None, read_only, true)?;
-        let differences = toml::from_str(&text)
+        let differences: Differences = toml::from_str(&text)
             .with_context(|| format!("parsing repository differences {}", path.display()))?;
+        let options = if tighten_only {
+            ensure!(
+                differences.extra_repos.is_empty() && differences.extra_outputs.is_empty(),
+                "repository differences {} cannot add extra_repos or extra_outputs with --tighten-only",
+                path.display()
+            );
+            RepositoryOptions::default()
+        } else {
+            options
+        };
         merge(bounds, options, differences)
             .with_context(|| format!("in repository differences {}", path.display()))
     } else {
@@ -275,12 +286,12 @@ mod tests {
         let path = dir.path().join("shared.toml");
         let text = format!("repos = ['example/explicit']\n{SHARED}");
         std::fs::write(&path, &text).unwrap();
-        let bounds = load(&path, None, false, None, CALLER).unwrap();
+        let bounds = load(&path, None, false, None, CALLER, false).unwrap();
         assert_eq!(bounds.repos[0].to_string(), "example/explicit");
         let diff = dir.path().join("repo.toml");
-        assert!(load(&path, None, false, Some(&diff), CALLER).is_err());
+        assert!(load(&path, None, false, Some(&diff), CALLER, false).is_err());
         std::os::unix::fs::symlink(&path, &diff).unwrap();
-        assert!(load(&path, None, false, Some(&diff), CALLER).is_err());
+        assert!(load(&path, None, false, Some(&diff), CALLER, false).is_err());
     }
 
     #[test]
@@ -293,13 +304,13 @@ mod tests {
         std::fs::write(&shared, format!("{comment}{SHARED}")).unwrap();
         std::fs::write(&diff, format!("{comment}max_outputs = 12\n")).unwrap();
         assert_eq!(
-            load(&shared, None, false, None, CALLER)
+            load(&shared, None, false, None, CALLER, false)
                 .unwrap()
                 .max_outputs,
             11
         );
         assert_eq!(
-            load(&shared, None, false, Some(&diff), CALLER)
+            load(&shared, None, false, Some(&diff), CALLER, false)
                 .unwrap()
                 .max_outputs,
             12

@@ -144,6 +144,17 @@ fn render(workflow: &str) -> String {
         )
         .unwrap();
     }
+    page.push_str(
+        "\n## Shared bounds in `policy.yml`\n\n\
+         When composing [the individual workflows](workflow.md#the-pieces-and-an-agent-job-of-your-own),\n\
+         `policy.yml` accepts `shared-bounds: OWNER/REPO@COMMIT:PATH.toml` (empty by\n\
+         default) for a public file at a pinned commit. With it, `allow` is an\n\
+         optional tightening file in the trusted caller checkout, not standalone\n\
+         bounds. Use `max-outputs: max` to take the effective ceiling for code\n\
+         review events; advisory and dispatched reviews keep their existing\n\
+         fixed counts. See the\n\
+         [minimal review wrapper example](bounds-reference.md#use-shared-bounds-in-a-review-wrapper).\n",
+    );
     page
 }
 

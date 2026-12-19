@@ -1024,6 +1024,145 @@ fn bin_dir() -> &'static str {
 }
 
 #[test]
+fn shared_bounds_reach_event_admission_and_policy_compilation() {
+    use serde_json::Value;
+    use std::fs;
+
+    const REPO: &str = "octo/repo";
+    const SHARED: &str = "hosts = ['github.com']\nbases = ['main']\nmax_outputs = 4\n\
+        [github.outputs]\nnoop = { max = 1 }\nadd_comment = { max = 1 }\n\
+        create_pull_request_review_comment = { max = 3 }\n\
+        [github.trigger]\nevents = ['pull_request_target']\nroles = ['all']\n\
+        [repository_options]\nmax_outputs = 6\n";
+
+    let pin = "a".repeat(40);
+    let shared = format!("example-org/templates@{pin}:workflow/review.toml");
+    let payload =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/event/pull_request-same-repo.json");
+    for (source, overlay, expected) in [
+        (shared.as_str(), None, Some(4)),
+        (shared.as_str(), Some("max_outputs = 2"), Some(2)),
+        (shared.as_str(), Some("max_outputs = 6"), None),
+        ("", Some(""), Some(11)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        fs::create_dir(dir.join("bin")).unwrap();
+        std::os::unix::fs::symlink(BIN, dir.join("bin/agentic-job")).unwrap();
+        fs::write(dir.join("source.toml"), SHARED).unwrap();
+        fs::write(dir.join("review.md"), "Review the pull request.\n").unwrap();
+        let allow = if overlay.is_some() { "local.toml" } else { "" };
+        if source.is_empty() {
+            let legacy = SHARED.split("[repository_options]").next().unwrap();
+            fs::write(
+                dir.join(allow),
+                format!(
+                    "repos = ['{REPO}']\n{}",
+                    legacy.replace("max_outputs = 4", "max_outputs = 11")
+                ),
+            )
+            .unwrap();
+        } else if let Some(text) = overlay {
+            fs::write(dir.join(allow), text).unwrap();
+        }
+        executable(
+            &dir.join("gh"),
+            "#!/bin/bash\n[ \"$*\" = \"api --hostname github.com repos/example-org/templates/git/commits/$PIN --jq .sha\" ] && printf '%s' \"$PIN\"\n",
+        );
+        executable(
+            &dir.join("curl"),
+            r#"#!/bin/bash
+[ -z "$FAIL_DOWNLOAD" ] || exit 63
+[ "$2 $3 $4 $5" = "--max-time 30 --max-filesize 262144" ] || exit 1
+[ "${!#}" = "https://raw.githubusercontent.com/example-org/templates/$PIN/workflow/review.toml" ] || exit 1
+while [ "$1" != -o ]; do [ "$#" -gt 1 ] || exit 1; shift; done
+cp "$RUNNER_TEMP/source.toml" "$2" && printf 200
+"#,
+        );
+        let search = format!("{}:/usr/local/bin:/usr/bin:/bin", dir.display());
+        let outputs = dir.join("output");
+        let env = [
+            ("PATH", search.as_str()),
+            ("PIN", pin.as_str()),
+            ("SHARED_FETCH_SECONDS", "30"),
+            ("SHARED_FETCH_BYTES", "262144"),
+            ("SHARED_BOUNDS", source),
+            ("ALLOW", allow),
+            ("RUNNER_TEMP", path(dir)),
+            ("JOB_DIR", path(dir)),
+            ("GITHUB_EVENT_NAME", "pull_request_target"),
+            ("GITHUB_EVENT_PATH", path(&payload)),
+            ("GITHUB_REPOSITORY", REPO),
+            ("GITHUB_OUTPUT", path(&outputs)),
+            ("ACTOR", "bob"),
+            ("REVIEW", "true"),
+            ("REVIEW_TASK", "review.md"),
+            ("APPLY_PARTIAL", "false"),
+            ("AGENT", "fake"),
+            ("NOTIFY", "none"),
+            ("EVENT", "true"),
+            ("REPO", REPO),
+            ("BASE", "main"),
+            ("KIND", "analysis"),
+            (
+                "OUTPUTS",
+                "add_comment,noop,create_pull_request_review_comment",
+            ),
+            ("MAX_OUTPUTS", if source.is_empty() { "11" } else { "max" }),
+            ("CONTEXT_REPOS", "[]"),
+        ];
+        let run = |step| run_step("policy.yml", step, dir, &env);
+        if !source.is_empty() && overlay.is_none() {
+            for (key, value, reason) in [
+                (
+                    "ALLOW",
+                    path(&dir.join("source.toml")).to_owned(),
+                    "existing relative file",
+                ),
+                (
+                    "FAIL_DOWNLOAD",
+                    "1".into(),
+                    "could not fetch public shared-bounds",
+                ),
+            ] {
+                let mut refused_env = env.to_vec();
+                refused_env.push((key, &value));
+                let refusal = run_step("policy.yml", "Select the bounds files", dir, &refused_env);
+                assert!(!refusal.status.success(), "{refusal:?}");
+                assert!(
+                    String::from_utf8_lossy(&refusal.stdout).contains(reason),
+                    "{refusal:?}"
+                );
+                assert!(!dir.join("shared-bounds.toml").exists());
+            }
+        }
+        let selected = run("Select the bounds files");
+        assert!(selected.status.success(), "{selected:?}");
+        assert_eq!(dir.join("shared-bounds.toml").is_file(), !source.is_empty());
+        let event = run("Decide whether the event may start a run, and write the task");
+        let policy = run("Check the request against the caller's bounds");
+        let read = |file: &str| -> Value {
+            serde_json::from_slice(&fs::read(dir.join(file)).unwrap()).unwrap()
+        };
+        if let Some(max) = expected {
+            assert!(event.status.success(), "{event:?}");
+            assert_eq!(read("event.json")["admitted"], true);
+            assert!(policy.status.success(), "{policy:?}");
+            assert_eq!(read("policy.json")["max_outputs"], max);
+        } else {
+            assert_eq!(event.status.code(), Some(2), "{event:?}");
+            assert_eq!(policy.status.code(), Some(1), "{policy:?}");
+            for result in [event, policy] {
+                assert!(
+                    String::from_utf8_lossy(&result.stderr).contains("exceeds the shared limit 4"),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn policy_review_history_reaches_only_the_fix_of_that_pull_request() {
     let policy = definition("policy.yml");
     let default = policy["on"]["workflow_call"]["inputs"]["review-history"]["default"]
@@ -4099,6 +4238,7 @@ fn wrapper_forwards_policy_settings_without_reinterpretation() {
                         | "review-draft-classifier"
                         | "review-carry-policy"
                         | "review-history"
+                        | "shared-bounds" // Opt-in for direct policy.yml calls.
                 )
             })
             .collect::<Vec<_>>()
@@ -5809,6 +5949,8 @@ printf 200
                 ("SOURCE", SOURCE),
                 ("PIN", &pin),
                 ("SHARED", &shared),
+                ("SHARED_FETCH_SECONDS", "30"),
+                ("SHARED_FETCH_BYTES", "262144"),
                 ("JOB_DIR", path(&job)),
                 ("RUNNER_TEMP", path(root)),
                 ("GITHUB_OUTPUT", path(&outputs)),

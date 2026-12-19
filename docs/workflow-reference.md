@@ -122,3 +122,14 @@ refusal, or did not set it.
 | `trigger` | `policy` | For an event-triggered run, what `agentic-job event` decided: `admitted` or `refused`; empty without `event` |
 | `trigger-reason` | `policy` | Why, in the binary's words; empty without `event` |
 | `base` | `policy` | The branch the run started from, as the policy job decided it (the input, or an event's pull request's base) |
+
+## Shared bounds in `policy.yml`
+
+When composing [the individual workflows](workflow.md#the-pieces-and-an-agent-job-of-your-own),
+`policy.yml` accepts `shared-bounds: OWNER/REPO@COMMIT:PATH.toml` (empty by
+default) for a public file at a pinned commit. With it, `allow` is an
+optional tightening file in the trusted caller checkout, not standalone
+bounds. Use `max-outputs: max` to take the effective ceiling for code
+review events; advisory and dispatched reviews keep their existing
+fixed counts. See the
+[minimal review wrapper example](bounds-reference.md#use-shared-bounds-in-a-review-wrapper).

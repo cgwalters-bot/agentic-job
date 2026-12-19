@@ -27,23 +27,25 @@ fn shared_bounds_compile_only_approved_repos_outputs_and_limits() {
     let differences = dir.path().join("repo.toml");
     std::fs::write(
         &shared,
-        "hosts = ['github.com']\nbases = ['main']\nmax_outputs = 1\n\
+        "hosts = ['github.com']\nbases = ['main']\nmax_outputs = 2\n\
          [github.outputs]\nnoop = { max = 1 }\n\
-         [repository_options]\nextra_repos = ['example/extra']\nmax_outputs = 2\n\
+         [repository_options]\nextra_repos = ['example/extra']\nmax_outputs = 3\n\
          [repository_options.extra_outputs]\nadd_labels = { max = 1, allowed = ['needs-human'] }\n",
     )
     .unwrap();
     let approved =
-        "extra_repos = ['example/extra']\nextra_outputs = ['add_labels']\nmax_outputs = 2\n";
-    let excessive = "max_outputs = 3\n";
+        "extra_repos = ['example/extra']\nextra_outputs = ['add_labels']\nmax_outputs = 3\n";
 
-    for (target, overlay, outputs, expected) in [
-        ("example/caller", None, "all", 0),
-        ("example/caller", None, "add_labels", 1),
-        ("example/extra", None, "all", 1),
-        ("example/extra", Some(approved), "all", 0),
-        ("example/other", Some(approved), "all", 1),
-        ("example/caller", Some(excessive), "all", 2),
+    for (target, overlay, outputs, tighten, expected) in [
+        ("example/caller", None, "all", true, 0),
+        ("example/caller", None, "add_labels", false, 1),
+        ("example/extra", None, "all", false, 1),
+        ("example/extra", Some(approved), "all", false, 0),
+        ("example/other", Some(approved), "all", false, 1),
+        ("example/caller", Some("max_outputs = 4"), "all", false, 2),
+        ("example/caller", Some("max_outputs = 1"), "all", true, 0),
+        ("example/caller", Some("max_outputs = 3"), "all", true, 2),
+        ("example/caller", Some(approved), "all", true, 2),
     ] {
         let mut command = Command::new(BIN);
         command
@@ -71,25 +73,35 @@ fn shared_bounds_compile_only_approved_repos_outputs_and_limits() {
             std::fs::write(&differences, text).unwrap();
             command.arg("--repo-allow").arg(&differences);
         }
+        if tighten {
+            command.arg("--tighten-only");
+        }
         let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(expected), "{target}: {output:?}");
         if expected == 0 {
             let policy: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(policy["repo"], target);
             assert_eq!(policy["safe_outputs"]["noop"]["max"], 1);
-            if overlay.is_some() {
-                assert_eq!(policy["max_outputs"], 2);
+            if overlay == Some(approved) {
+                assert_eq!(policy["max_outputs"], 3);
                 assert_eq!(policy["safe_outputs"]["add_labels"]["max"], 1);
                 assert_eq!(
                     policy["safe_outputs"]["add_labels"]["allowed"],
                     json!(["needs-human"])
                 );
             } else {
-                assert_eq!(policy["max_outputs"], 1);
+                assert_eq!(policy["max_outputs"], if overlay.is_some() { 1 } else { 2 });
                 assert!(policy["safe_outputs"].get("add_labels").is_none());
             }
         } else if expected == 2 {
-            assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds the shared limit 2"));
+            let reason = if overlay == Some(approved) {
+                "cannot add extra_repos or extra_outputs"
+            } else if tighten {
+                "exceeds the shared limit 2"
+            } else {
+                "exceeds the shared limit 3"
+            };
+            assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
         }
     }
 }

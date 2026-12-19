@@ -113,6 +113,46 @@ trigger_bots = []
 The merged bounds go through the usual validation and compile to the same
 policy used by `check`. The agent doesn't supply either file or the policy.
 
+#### Use shared bounds in a review wrapper
+
+When calling `policy.yml` directly, set `shared-bounds` to the public
+`OWNER/REPO@COMMIT:PATH.toml` of the defaults. The workflow uses the same pinned
+file for event admission and policy compilation. `allow` is then optional; if
+set, it names a differences file in the trusted caller checkout. The workflow
+passes `--tighten-only` to both commands: even if the shared file declares
+`repository_options`, the caller cannot add repositories or output types or
+raise the shared output ceiling. A missing or invalid named file fails the
+policy job. Without `shared-bounds`, `allow` is the standalone bounds file as before.
+
+This is the policy job of a review wrapper for `pull_request_target`. Replace
+the example pins with full commit SHAs. The repository using the wrapper needs
+no bounds file; `max` takes the ceiling from the effective bounds. The wrapper
+still feeds the policy job's outputs to its agent, check and apply jobs in the
+[usual way](workflow.md#the-pieces-and-an-agent-job-of-your-own).
+
+```yaml
+jobs:
+  policy:
+    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@POLICY_COMMIT
+    permissions:
+      actions: read
+      contents: read
+    with:
+      id: review-${{ github.event.pull_request.number }}
+      repo: ${{ github.repository }}
+      event: true
+      review: true
+      review-shared-task: example-org/templates@TEMPLATES_COMMIT
+      kind: analysis
+      outputs: add_comment,noop,create_pull_request_review_comment
+      max-outputs: max
+      shared-bounds: example-org/templates@TEMPLATES_COMMIT:workflow/review.toml
+```
+
+Select the pin and any differences path in trusted workflow code, never from
+the event or agent. Shared bounds are not accepted with pull request checkouts
+or `push-item`.
+
 ### File exemptions
 
 In `[unprotected_files]`, each list defaults to `[]`:

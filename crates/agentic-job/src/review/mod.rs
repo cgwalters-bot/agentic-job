@@ -86,11 +86,23 @@ fn inline_request() -> String {
     )
 }
 
-fn review_request(request: &str) -> bool {
-    request == VERDICT_ONLY
-        || request == inline_request()
-        || request == "add_comment,noop,add_labels/2"
-        || request == format!("add_comment,noop,{REVIEW_COMMENT},add_labels/12")
+fn review_request(request: &str, shared_max: bool) -> bool {
+    [
+        VERDICT_ONLY.to_owned(),
+        inline_request(),
+        "add_comment,noop,add_labels/2".to_owned(),
+        format!("add_comment,noop,{REVIEW_COMMENT},add_labels/12"),
+    ]
+    .into_iter()
+    .any(|allowed| {
+        request == allowed
+            || (shared_max
+                && request.strip_suffix("/max").is_some_and(|outputs| {
+                    allowed
+                        .rsplit_once('/')
+                        .is_some_and(|(types, _)| outputs == types)
+                }))
+    })
 }
 
 /// Plumbing of the effective safe-output bound from trusted policy to check
@@ -596,10 +608,12 @@ fn admit(mut decision: Value, base: &str, context: Option<&workflow_run::Resolve
 /// base, so it moves to inline comments only once they are on main.
 fn check_request(env: impl Fn(&str) -> String) -> Result<()> {
     let request = format!("{}/{}", env("OUTPUTS"), env("MAX_OUTPUTS"));
+    // Check still enforces one verdict or noop and the inline and label limits.
+    // Only shared bounds can supply the total instead of a fixed review count.
     ensure!(
         env("EVENT") == "true"
             && env("KIND") == "analysis"
-            && review_request(&request)
+            && review_request(&request, !env("SHARED_BOUNDS").is_empty())
             && (env("ADVISORY") != "true" || request == VERDICT_ONLY)
             && env("NOTIFY") == "none"
             && env("TARGET").is_empty()
@@ -778,8 +792,8 @@ impl Dispatch {
         let head = Some(env("REQUESTED_HEAD")).filter(|head| !head.is_empty());
         let request = format!("{}/{}", env("OUTPUTS"), env("MAX_OUTPUTS"));
         // Inline comments only where review.yml asks, which names a head.
-        let outputs =
-            review_request(&request) && (head.is_some() || !request.contains(REVIEW_COMMENT));
+        let outputs = review_request(&request, false)
+            && (head.is_some() || !request.contains(REVIEW_COMMENT));
         ensure!(
             env("REVIEW") == "true"
                 && env("EVENT") == "false"
