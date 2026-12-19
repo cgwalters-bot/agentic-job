@@ -17,6 +17,7 @@ nav:
       - How it works: overview.md
   - Guides:
       - GitHub workflows: docs/workflow.md
+      - Upgrading: docs/stable-interfaces/#upgrading
       - Troubleshooting: docs/troubleshooting.md
       - docs/harness.md
       - docs/inference.md

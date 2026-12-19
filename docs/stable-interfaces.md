@@ -41,6 +41,23 @@ standalone `safe-outputs` CLI's context and receipt and the
 [external correlation interface](dispatch.md#binary-correlation-interface),
 are not stable either.
 
+## Upgrading
+
+1. **Check the release.** Read its
+   [release notes](https://github.com/cgwalters-forge/agentic-job/releases) for
+   breaking changes and required caller edits, and compare your pins with
+   [Versions to pin](workflow.md#versions-to-pin).
+2. **Stage the pins.** On one caller first, make the required edits and move
+   the workflow and binary pins to the reviewed full commits or release tags,
+   together with the matching secure-host image digest.
+3. **Verify.** Do a [dry run](workflow.md#trying-a-caller-without-writes) or
+   watch the first run at the new pins. Confirm it uses the intended versions,
+   completes successfully and produces the expected hand-back before rolling
+   out further.
+4. **Roll back.** Restore the previous pins and revert any edits they do not
+   support. If you use main build artifacts, follow the
+   [retained-artifact rollback instructions](workflow.md#preflight-and-staged-rollout).
+
 ## What is stable
 
 | Interface | Forges | Reference |

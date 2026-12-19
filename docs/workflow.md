@@ -2881,11 +2881,14 @@ or not newer than every `v` tag (`just release-check`), and a run whose
 `v` tags changed while it built. It then tags main's commit `vVERSION`
 and publishes the binaries with notes listing the pull requests merged
 since the previous version, using `gh release create --generate-notes`
-and an explicit `--notes-start-tag` for that version. GitHub lists changes
-without custom categories. [.github/release.yml](../.github/release.yml)
-excludes PRs labelled `dependencies`, not authors. Release notes need no changelog
-entries or fragments. [CHANGELOG.md](../CHANGELOG.md) is only a pointer to
-releases and the history through v0.6.14; nothing updates it on a bump.
+and an explicit `--notes-start-tag` for that version.
+[.github/release.yml](../.github/release.yml) puts PRs labelled `breaking-change`
+first, under **Breaking changes and required caller edits**, followed by
+**Other changes**. A PR that requires a caller edit carries the `breaking-change`
+label and states the edit in its description. The notes exclude PRs labelled
+`dependencies`, not authors, and need no changelog entries or fragments.
+[CHANGELOG.md](../CHANGELOG.md) is only a pointer to releases and the history
+through v0.6.14; nothing updates it on a bump.
 The agent-board release train likewise bumps only the Cargo files and
 dispatches this workflow; it does not compose a separate release body.
 It must bump `secure-host`'s literal manifest with the workspace's, or

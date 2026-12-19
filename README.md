@@ -14,4 +14,6 @@ up. Then follow the [Quickstart](docs/quickstart.md) to have a model-backed
 agent publish a draft pull request, or try the deterministic examples on
 GitLab and Forgejo.
 
+Already running agentic-job? Follow the [upgrade checklist](docs/stable-interfaces.md#upgrading).
+
 Licensed under either [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.

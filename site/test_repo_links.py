@@ -103,7 +103,9 @@ class RepositoryLinksTest(unittest.TestCase):
             if file.startswith(DOCS)
             and file.removeprefix(DOCS).removesuffix(".md") not in LEGACY_QUICKSTART
         ]
-        self.assertCountEqual(routes, ["/", "/overview/", *docs_routes])
+        self.assertCountEqual(
+            routes, ["/", "/overview/", "/docs/stable-interfaces/#upgrading", *docs_routes]
+        )
 
     def test_legacy_quickstart_links(self):
         docs = ROOT / "site/dist/docs"

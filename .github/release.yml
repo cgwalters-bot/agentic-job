@@ -1,5 +1,11 @@
-# Use GitHub's default single list, filtering by label rather than author.
 changelog:
   exclude:
     labels:
       - dependencies
+  categories:
+    - title: Breaking changes and required caller edits
+      labels:
+        - breaking-change
+    - title: Other changes
+      labels:
+        - '*'

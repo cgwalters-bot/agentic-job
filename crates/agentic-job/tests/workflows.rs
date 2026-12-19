@@ -47,10 +47,25 @@ fn definition(file: &str) -> yaml_rust2::Yaml {
 }
 
 #[test]
-fn release_notes_use_github_defaults_without_a_changelog_bump() {
+fn release_notes_lead_with_required_caller_edits_without_a_changelog_bump() {
     let config = definition(".github/release.yml");
     let notes = &config["changelog"];
-    assert!(notes["categories"].is_badvalue());
+    let categories = notes["categories"].as_vec().unwrap();
+    let expected = [
+        (
+            "Breaking changes and required caller edits",
+            "breaking-change",
+        ),
+        ("Other changes", "*"),
+    ];
+    assert_eq!(categories.len(), expected.len());
+    for (category, (title, label)) in categories.iter().zip(expected) {
+        assert_eq!(category["title"].as_str(), Some(title));
+        assert_eq!(
+            category["labels"].as_vec().unwrap(),
+            &[yaml_rust2::Yaml::String(label.into())]
+        );
+    }
     assert_eq!(
         notes["exclude"]["labels"].as_vec().unwrap(),
         &[yaml_rust2::Yaml::String("dependencies".into())]
