@@ -469,7 +469,8 @@ on:
           `inference_refused` (the provider refused the content; do not requeue on the same
           pool, but the caller may route the item to another pool),
           `registration_unreachable` or `registration_denied` (the gateway did not answer or did
-          not accept registration), or
+          not accept registration), `clone_failed` (a repository clone failed), `startup_failed`
+          (an unclassified startup failure), or
           `control_unreachable` (the host check before the run could not reach a host outside the
           runner after its retries, so the agent never started; a dispatcher may requeue the run a
           bounded number of times). Empty for a run that ended well

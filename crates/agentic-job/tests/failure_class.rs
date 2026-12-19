@@ -1,7 +1,7 @@
 //! Check the binary's failure kinds against provider classes and the docs.
 //! The workflow tests exercise the shell allowlists by running the steps.
 
-use agentic_job::run::summary::{CONTROL_UNREACHABLE, FAILURE_KINDS};
+use agentic_job::run::summary::{FAILURE_KINDS, STARTUP_FAILURE_KINDS};
 use agentic_job::session::provider::Class;
 
 fn read(file: &str) -> String {
@@ -14,7 +14,7 @@ fn documented_kinds_include_provider_classes() {
     let all: Vec<&str> = FAILURE_KINDS
         .iter()
         .copied()
-        .chain([CONTROL_UNREACHABLE])
+        .chain(STARTUP_FAILURE_KINDS)
         .collect();
     for class in Class::ALL {
         if let Some(kind) = class.kind() {

@@ -2961,19 +2961,36 @@ if [[ "$COMMAND" == register ]]; then printf 'registered=true\n' >> "$GITHUB_OUT
 fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
     let action = definition("run/action.yml");
     let result_env = &named_step(&action, "The run's result")["env"];
-    for (state, exit, class) in [
-        (0, 0, None),
-        (1, 1, Some("inference_refused")),
-        (3, 3, None),
-        (4, 4, Some("stall")),
-        (5, 4, Some("registration_unreachable")),
-        (6, 4, Some("registration_denied")),
-        (124, 124, None),
+    for (state, exit, class, reason) in [
+        (0, 0, None, ""),
+        (1, 1, Some("inference_refused"), ""),
+        (3, 3, None, ""),
+        (4, 4, Some("startup_failed"), "startup did not complete"),
+        (
+            5,
+            4,
+            Some("registration_unreachable"),
+            "the inference gateway did not reply to registration",
+        ),
+        (
+            6,
+            4,
+            Some("registration_denied"),
+            "the inference gateway did not accept registration",
+        ),
+        (7, 4, Some("clone_failed"), "a repository clone failed"),
+        (
+            8,
+            4,
+            Some("stall"),
+            "the agent made no model request before its startup deadline",
+        ),
+        (124, 124, None, ""),
     ] {
         let dir = tempfile::tempdir().unwrap();
         executable(
             &dir.path().join("agentic-job"),
-            "#!/bin/bash\nif [[ \"$2\" == --help ]]; then printf '%s\\n' --registration-exit-codes; exit 0; fi\nprintf '%s\\n' \"$0\" \"$@\" > \"$RECORD\"\nexit \"$STATE\"\n",
+            "#!/bin/bash\nif [[ \"$2\" == --help ]]; then printf '%s\\n' --startup-exit-codes; exit 0; fi\nprintf '%s\\n' \"$0\" \"$@\" > \"$RECORD\"\nexit \"$STATE\"\n",
         );
         // Artifact downloads do not preserve executable permissions.
         use std::os::unix::fs::PermissionsExt;
@@ -2986,7 +3003,7 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
         let output = dir.path().join("output");
         let home = dir.path().join("agent-home");
         let registration = matches!(state, 5 | 6);
-        if let Some(class) = class {
+        if let Some(class) = class.filter(|_| registration || exit == 1) {
             let summary_dir = dir.path().join(if registration {
                 "out/work/staging/run"
             } else {
@@ -3024,6 +3041,41 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
             expected.push_str(&format!("failure-class={class}\n"));
         }
         assert_eq!(std::fs::read_to_string(output).unwrap(), expected);
+        if exit == 4 {
+            let class = class.unwrap();
+            let annotation = format!(
+                "::error::agentic-job run ended with exit state 4 ({class}): the run did not start: {reason}"
+            );
+            assert!(
+                String::from_utf8_lossy(&result.stdout)
+                    .lines()
+                    .any(|line| line == annotation),
+                "{result:?}"
+            );
+        }
+        if state == 7 {
+            // The annotation above already exists when a network error
+            // fails the visibility check and skips the result step.
+            executable(&dir.path().join("curl"), "#!/bin/bash\nexit 28\n");
+            std::fs::write(dir.path().join("policy.json"), "{}").unwrap();
+            let search = format!("{}:/usr/bin:/bin", dir.path().display());
+            let visibility = run_step(
+                "run/action.yml",
+                "Check again that the repositories are public",
+                dir.path(),
+                &[
+                    ("PATH", &search),
+                    ("JOB_DIR", path(dir.path())),
+                    ("REPO", "example-org/example"),
+                ],
+            );
+            assert!(!visibility.status.success(), "{visibility:?}");
+            assert!(
+                String::from_utf8_lossy(&visibility.stdout)
+                    .contains("cannot be confirmed to be public"),
+                "{visibility:?}"
+            );
+        }
         let args = std::fs::read_to_string(record).unwrap();
         assert!(args.starts_with(&format!(
             "{}/agentic-job\nrun\n--runner-home\n{}\n",
@@ -3031,7 +3083,7 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
             home.display()
         )));
         assert!(args.contains("--review-head\nreview-head\n"));
-        assert!(args.contains("--registration-exit-codes\n"));
+        assert!(args.contains("--startup-exit-codes\n"));
         for (opt_in, artifact_id) in [(false, ""), (false, "123"), (true, ""), (true, "123")] {
             let inputs = [
                 (
@@ -3076,12 +3128,18 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
                     "{gate:?}"
                 );
             }
-            if exit == 1 || registration {
+            if exit == 1 {
+                let annotation =
+                    format!("::error::agentic-job run ended with exit state {exit} ({class})");
                 assert!(
                     String::from_utf8_lossy(&gate.stdout)
-                        .contains(&format!("run ended with exit state {exit} ({class})")),
+                        .lines()
+                        .any(|line| line == annotation),
                     "{gate:?}"
                 );
+            }
+            if exit == 4 {
+                assert!(gate.stdout.is_empty(), "{gate:?}");
             }
         }
     }
@@ -5526,7 +5584,7 @@ fn refusals_reach_the_conclusion_comment() {
 
 #[test]
 fn fixed_failure_classes_reach_the_conclusion_comment() {
-    use agentic_job::run::summary::{CONTROL_UNREACHABLE, FAILURE_KINDS};
+    use agentic_job::run::summary::{FAILURE_KINDS, STARTUP_FAILURE_KINDS};
 
     let review = definition("review.yml");
     let wrapper = definition("agentic-job.yml");
@@ -5538,7 +5596,7 @@ fn fixed_failure_classes_reach_the_conclusion_comment() {
         );
     for (class, valid) in FAILURE_KINDS
         .into_iter()
-        .chain([CONTROL_UNREACHABLE])
+        .chain(STARTUP_FAILURE_KINDS)
         .map(|kind| (kind, true))
         .chain([("registration_denied\nextra=value", false)])
     {
@@ -5548,7 +5606,14 @@ fn fixed_failure_classes_reach_the_conclusion_comment() {
         let (results, exit) = if from_register {
             ("skipped/skipped/skipped", "")
         } else {
-            ("failure/skipped/skipped", "1")
+            (
+                "failure/skipped/skipped",
+                if STARTUP_FAILURE_KINDS.contains(&class) {
+                    "4"
+                } else {
+                    "1"
+                },
+            )
         };
         let input = if from_register {
             let jobs = &review["jobs"];

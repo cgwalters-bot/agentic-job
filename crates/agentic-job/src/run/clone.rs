@@ -302,6 +302,17 @@ fn networked_git<'a>(dir: Option<&'a str>, transports: &[&str]) -> Vec<&'a str> 
     argv
 }
 
+/// Marks clone command failures without interpreting Git's stderr. A network
+/// timeout can be Git's generic exit 128, not the wrapper's exit 124.
+#[derive(Debug)]
+pub(super) struct CloneFailed(String);
+
+impl std::fmt::Display for CloneFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cloning {}", self.0)
+    }
+}
+
 /// Clones URL into DIR as the sandbox user: the branch or tag BRANCH, or
 /// the repository's default.
 pub fn git_clone(
@@ -320,7 +331,7 @@ pub fn git_clone(
             b"",
             MAX_GIT_OUTPUT,
         )
-        .with_context(|| format!("cloning {url}"))?;
+        .with_context(|| CloneFailed(url.to_owned()))?;
     Ok(())
 }
 
@@ -403,7 +414,7 @@ pub fn clone(sandbox: &Sandbox, policy: &Policy) -> Result<Checkout> {
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     sandbox
         .checked(&argv, b"", MAX_GIT_OUTPUT)
-        .with_context(|| format!("cloning {}", base_url(policy)))?;
+        .with_context(|| CloneFailed(base_url(policy).into_owned()))?;
     // Read as the sandbox user, like everything in the checkout: it is
     // the agent's from here on.
     let git = |args: &[&str]| -> Result<String> {

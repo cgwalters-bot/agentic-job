@@ -2129,14 +2129,19 @@ the HTTP status and any built-in hint. It does not print the gateway endpoint
 or response body for these failures. Workflows using a retained binary only
 request this reporting when its `register` or `run` command supports it.
 
-One more kind is the action's own and never in
+The action has startup kinds that are never in
 `summary.json`: `control_unreachable`, with `exit` 4, when the host check
 before `run` ([sandbox-check.md](sandbox-check.md#the-egress-policy-and-containers))
 failed only to reach a host outside the runner after its retries, so the
 probes behind that control proved nothing and the agent never started
-(#3225). The action checks the summary's word against the summary's
+(#3225); `clone_failed`, when a repository clone fails (including a timeout);
+and `startup_failed`, when startup does not complete and the binary does not
+provide a more specific class. With exit 4, `stall` means the agent sent no
+model request before the startup deadline. The action requests startup exit
+codes only from binaries that support them and maps them back to exit 4.
+The action checks the summary's word against the summary's
 list, and no other word, before it becomes an output, and `apply.yml`'s
-`conclude` checks it again, with the action's own word beside the list,
+`conclude` checks it again, with the action's own words beside the list,
 before it goes into the comment, as it does `secret-at` and `over-budget`:
 where and what kind, never the agent's words, which stay in the summary
 and the log. A test (`tests/failure_class.rs`) holds the lists to the
@@ -2153,9 +2158,9 @@ fields contain no raw broker diagnostics and are absent when a request budget
 is exhausted. Token refusals classified as `inference_unreachable` keep that
 classification and do not carry these fields.
 
-The host-only failure also emits an error annotation beginning
-`agentic-job run ended with exit state 4 (control_unreachable):`, followed
-by the failed control's context and the fact that the agent did not start.
+Each exit 4 failure emits an error annotation beginning
+`agentic-job run ended with exit state 4 (<class>):`, followed by a fixed
+one-line reason. Git's detailed diagnostic stays in the log.
 This preserves the scheduler's existing not-started contract when the outer
 `Run ./.agentic-job-source/run` composite step fails. Source checked:
 [agent-board starts.rs at ca122be554c61d374da91260b29daab5bf8a65e8](https://github.com/cgwalters-forge/agent-board/blob/ca122be554c61d374da91260b29daab5bf8a65e8/crates/board-forge/src/pass/starts.rs).

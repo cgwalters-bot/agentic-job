@@ -171,6 +171,8 @@ refusal on the same host will fail again.
 | `registration_unreachable` | The inference gateway gave no HTTP reply during registration; the agent never started. | a bounded number of times |
 | `registration_denied` | The inference gateway replied but did not accept registration; the agent never started. | check the HTTP status and any built-in hint in the job log; the response body is not logged |
 | `control_unreachable` | The host check before the run could not reach a host outside the runner, so the agent never started; `exit` is 4. | a bounded number of times |
+| `clone_failed` | A repository could not be cloned before the agent started; includes clone timeouts. `exit` is 4. | a bounded number of times; the class alone does not distinguish temporary and permanent failures |
+| `startup_failed` | Startup did not complete and no more specific class is available. `exit` is 4. | check the job log before retrying |
 
 The word is fixed, but it is read from what the agent says and prints, so an
 agent can make a run end `inference_rate_limited`. Bound how often you
@@ -183,9 +185,13 @@ loss of the count from exhaustion of the budget. See
 [why a run failed](workflow.md#why-a-run-failed) for the fixed categories and
 the optional `last_request_count_at` timestamp.
 
-For `control_unreachable`, the run step also fails with an error annotation
-that begins `agentic-job run ended with exit state 4 (control_unreachable):`.
-A scheduler can match that prefix to tell a run that never started.
+For exit state 4, the run step also fails with an error annotation beginning
+`agentic-job run ended with exit state 4 (<class>):`, followed by a fixed
+one-line reason. A scheduler can match the exit-state prefix to tell a run
+that never started. With exit state 4, `stall` means no model request was made
+before the startup deadline.
+Retained binaries without `--startup-exit-codes` report clone failures as
+`startup_failed` rather than `clone_failed`.
 
 ## The review workflow's dispatch
 

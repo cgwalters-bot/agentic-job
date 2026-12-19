@@ -4555,13 +4555,25 @@ fn a_run_that_cannot_register_never_starts() {
         "policy.json",
         &job.policy("file:///nonexistent/agentic-job-test"),
     );
-    let got = job.own_run(&own_config(&plain(&proxy)));
-    assert_eq!(got.code, Some(EXIT_NOT_STARTED), "{}", got.all());
-    assert!(
-        got.stderr.contains("cloning file:///nonexistent"),
-        "{}",
-        got.all()
-    );
+    for (flags, exit) in [
+        (&[][..], EXIT_NOT_STARTED),
+        (&["--registration-exit-codes"][..], EXIT_NOT_STARTED),
+        (&["--startup-exit-codes"][..], 7),
+    ] {
+        let got = Finished::of(
+            job.own_command(&own_config(&plain(&proxy)))
+                .args(flags)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(got.code, Some(exit), "{}", got.all());
+        assert!(
+            got.stderr.contains("cloning file:///nonexistent"),
+            "{}",
+            got.all()
+        );
+        assert!(!job.path("out/run/summary.json").exists());
+    }
     assert!(proxy.seen().is_empty(), "{:?}", proxy.seen());
 }
 

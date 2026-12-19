@@ -98,13 +98,13 @@ pub const FAILURE_KINDS: [&str; 13] = [
     RegistrationFailure::Unreachable.kind(),
     RegistrationFailure::Denied.kind(),
 ];
-/// The one `failure-class` that is the run action's own and never in
-/// `summary.json`: `sandbox check` before `run` exited 4, failing only to
-/// reach a host outside the runner (#3225), so the agent never started.
-/// `conclude` takes it beside [`FAILURE_KINDS`]; a caller may requeue on
-/// it a bounded number of times, as a host whose own way out is broken
-/// fails the same way.
+/// The host check could not reach a host outside the runner.
 pub const CONTROL_UNREACHABLE: &str = "control_unreachable";
+
+/// The run action's startup classes that do not come from `summary.json`.
+/// `conclude` accepts these beside [`FAILURE_KINDS`].
+pub const STARTUP_FAILURE_KINDS: [&str; 3] =
+    [CONTROL_UNREACHABLE, "clone_failed", "startup_failed"];
 
 /// Before an agent starts there is no session or transcript to summarize.
 pub(super) fn write_registration_failure(path: &Path, failure: RegistrationFailure) -> Result<()> {
