@@ -1,0 +1,38 @@
+# agentic-job threat model
+
+> This text is LLM generated.
+
+## Trust boundaries
+
+agentic-job trusts the operator, collaborators with push access, the forge,
+and workflows on the default branch. Pull request code and agent outputs are
+untrusted. A malicious collaborator with push access, a compromised maintainer,
+and a compromised GitHub are out of scope.
+
+For runner isolation, see the secure-host threat models for the
+[crate](crates/secure-host/THREAT-MODEL.md) and the
+[action](secure-host/docs/threat-model.md).
+
+## Accepted residuals
+
+The operator must approve adding a risk to this list or declaring it out of
+scope instead of pursuing another fix.
+
+### Notifier review attribution
+
+With the [fork notifier fallback](https://github.com/cgwalters-forge/agentic-job/pull/5966),
+the `workflow_run` consumer uses GitHub's recorded PR association when there is
+one. If the association list is empty, a fork notifier can claim a PR number
+in an artifact. The consumer accepts the claim only if the API confirms that
+the PR is open, isn't a draft, and targets the configured base; its head
+repository and SHA match the run's; no other open PR shares that SHA; and its
+author is the run's actor.
+
+A notifier event for one PR can still attach a review to a different PR by the
+same author with the same head repository and SHA. For example, the event may
+come from a sibling PR against another base that closed before resolution. A
+consumer that merges on the review result can merge the other PR. Review and
+publication stay bound to that exact commit, and consumers must bind any merge
+to it too. The claim can't supply code or receive a token. We accept this risk
+because GitHub supplies no trusted PR association for fork runs, and the only
+alternative is `/review`.
