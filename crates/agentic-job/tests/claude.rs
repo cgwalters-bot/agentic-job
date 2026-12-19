@@ -39,6 +39,9 @@ const FILE_TOOLS: &[&str] = &["Read", "Edit", "Write"];
 const MODEL: &str = "claude-haiku-4-5-20251001";
 const WAIT: Duration = Duration::from_secs(25);
 const GATE_OBSERVATION: Duration = Duration::from_millis(750);
+// Allow escalation, but fail well before the gate's failsafe can stop the script.
+const TIMEOUT_CLEANUP_GRACE: Duration = Duration::from_secs(3);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const BASH_TASK: &str = "Run the scripted Bash check for transcript marker bash-gate-fixture.";
 const STARTED: &str = "check-started";
 const RELEASE: &str = "release-check";
@@ -525,18 +528,78 @@ fn bash(answer: SyncSender<Option<ToolUse>>, id: &'static str, input: Value) {
 
 /// A failsafe keeps the fixture bounded even if the test never opens the gate.
 fn gated_check(prefix: &str) -> String {
+    let started = if prefix.is_empty() {
+        format!(": > {STARTED}")
+    } else {
+        // Exercise escalation: the model can get a timeout result before
+        // the SIGKILL that follows an ignored SIGTERM. Read the group from
+        // /proc/self/stat (after the command name: state, ppid, pgid).
+        format!(
+            "trap '' TERM; stat=$(< /proc/self/stat); read -r _ _ pgid _ <<< \"${{stat##*) }}\"; \
+             printf '%s\\n' \"$pgid\" > {prefix}{STARTED}"
+        )
+    };
     format!(
-        ": > {prefix}{STARTED}; for i in $(seq 300); do \
+        "{started}; for i in $(seq 300); do \
          if test -f {prefix}{RELEASE}; then : > {prefix}{FINISHED}; exit {EXIT_CODE}; fi; \
          sleep 0.1; done; exit 99"
     )
+}
+
+async fn group_has_live_members(pgid: &str, until: tokio::time::Instant) -> bool {
+    // The fixture runs as this host user. Let ps skip other users' processes
+    // when procfs restricts access, rather than requiring every stat file.
+    let mut command = tokio::process::Command::new("ps");
+    command
+        .env_clear()
+        .args(["-e", "-o", "pgid=,state="])
+        .kill_on_drop(true);
+    let processes = tokio::time::timeout_at(until, command.output())
+        .await
+        .expect("process group probe exceeded timeout cleanup grace")
+        .expect("could not run ps");
+    assert!(
+        processes.status.success(),
+        "{command:?}: {}",
+        String::from_utf8_lossy(&processes.stderr)
+    );
+    std::str::from_utf8(&processes.stdout)
+        .unwrap()
+        .lines()
+        .any(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let group = fields.next().unwrap();
+            let state = fields.next().unwrap();
+            // An unreaped zombie still belongs to its group but cannot run.
+            group == pgid && !matches!(state, "Z" | "X")
+        })
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn wait_for_group_exit(pgid: i32) {
+    let pgid = pgid.to_string();
+    let until = tokio::time::Instant::now() + TIMEOUT_CLEANUP_GRACE;
+    loop {
+        // An empty walk may have missed a final `sleep` forked just before
+        // the shell died. Once the shell is gone, its children cannot fork.
+        let stopped = !group_has_live_members(&pgid, until).await
+            && !group_has_live_members(&pgid, until).await;
+        assert!(
+            tokio::time::Instant::now() < until,
+            "timed-out check kept running (process group {pgid})"
+        );
+        if stopped {
+            return;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
 }
 
 fn wait_for(path: &Path) {
     let until = Instant::now() + WAIT;
     while !path.exists() {
         assert!(Instant::now() < until, "{} never appeared", path.display());
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(POLL_INTERVAL);
     }
 }
 
@@ -677,7 +740,12 @@ fn bash_transcript(listen: bool) {
             );
             let (next, answer, _) = next_request(&requests);
             let output = result(&next, TIMED);
-            assert!(work.join(format!("{prefix}{STARTED}")).exists());
+            let pgid: i32 = std::fs::read_to_string(work.join(format!("{prefix}{STARTED}")))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(pgid > 0, "invalid process group {pgid}");
             assert_eq!(output["is_error"], true, "{output}");
             assert!(
                 output["content"]
@@ -686,10 +754,9 @@ fn bash_transcript(listen: bool) {
                     .contains("timed out"),
                 "{output}"
             );
-            // Keep the model turn open: run teardown must not be what stops
-            // a command that the adapter claimed had timed out.
-            std::fs::write(work.join(format!("{prefix}{RELEASE}")), "").unwrap();
-            std::thread::sleep(GATE_OBSERVATION);
+            // Keep the gate closed until timeout cleanup stops the group, and
+            // keep the turn open so run teardown cannot do that cleanup for it.
+            wait_for_group_exit(pgid);
             assert!(
                 !work.join(format!("{prefix}{FINISHED}")).exists(),
                 "timed-out check kept running"
