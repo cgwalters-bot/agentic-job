@@ -1674,7 +1674,7 @@ fn run_case(paths: Option<&Paths>, case: &Value, native: bool) -> Value {
     }
     let case: &Value = &serde_json::from_str(&text).unwrap();
     let before = branches(&scratch);
-    // apply-source, the sparse checkout of this repository's workflow/.
+    // The workflow/ scripts that apply reads from its apply-source checkout.
     let source = scratch.path("workspace/apply-source");
     std::fs::create_dir_all(&source).unwrap();
     std::os::unix::fs::symlink(root().join("workflow"), source.join("workflow")).unwrap();

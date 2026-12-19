@@ -242,7 +242,9 @@ jobs:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: apply-source
-          sparse-checkout: workflow
+          # Fetch the pinned tree's blobs in checkout's retried fetch. Sparse
+          # checkout uses blob:none, then lazy-fetches them without a retry.
+          fetch-depth: 1
           persist-credentials: false
       # `git am` keeps the patch's author and needs a committer, and is to
       # keep a carriage return at a line's end, as the trial below does. Without
