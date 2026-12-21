@@ -42,7 +42,7 @@ jobs:
           persist-credentials: false
       # Includes actions#190: :z relabels the config volume on SELinux hosts.
       - uses: cgwalters-forge/actions/secure-host@b5c7747cf89f6b2030090380cc672277366d07a2 # main, with secure-host:v0.6.17
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@1.58.0
       # Builds the site, which site-check below then checks.
