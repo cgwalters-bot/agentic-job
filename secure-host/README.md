@@ -104,8 +104,8 @@ process's environment through `/proc/PID/environ`.
 each other, or from that job's own tokens. GitHub's step model gives
 those to every step.
 
-The following CI and recipes are in cgwalters-forge/actions, where the
-action lived before it moved here.
+The following historical CI evidence and recipes are from
+cgwalters-forge/actions, where the action lived before it moved here.
 [Its secure-host workflow](https://github.com/cgwalters-forge/actions/blob/main/.github/workflows/secure-host.yml)
 tests host hardening,
 the inputs, and the world-write policy against the pinned image on
@@ -216,8 +216,16 @@ attestation with `gh attestation verify`, against the signer in
 branch, on a GitHub-hosted runner. Every host fix takes a release, then
 a pin update here, so the action can lag main.
 
-The pin is **v0.6.17**, the image agentic-job's callers had through the
-forwarder that this action replaced. The
+The pin is [v0.6.26](https://github.com/cgwalters-forge/agentic-job/releases/tag/v0.6.26),
+digest `sha256:da3c401c11c195b4170fc62a74729f729e95aa263b17718f9c8bcb7b07adeb10`.
+Its attestation names source commit `43d80b3d609d82764445b43b021fa03c58cc300e`,
+the commit tagged `v0.6.26`. Both installed names, `secure-host` and
+`agentic-job`, report `secure-host 0.6.26` with `--version`.
+The [release source](https://github.com/cgwalters-forge/agentic-job/blob/v0.6.26/crates/secure-host/src/setup.rs#L397-L407)
+gives Ubuntu package downloads a shared 10-minute deadline, then up to
+5 seconds to stop apt.
+
+For historical evidence, the
 [adoption checkpoint](docs/evidence.md#adoption-checkpoint-2026-11-15)
 records the attestation and hosted Ubuntu results of v0.6.14, which
 cgwalters-forge/actions pinned. From v0.6.14 on, under

@@ -855,15 +855,23 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - id: host
         uses: cgwalters-forge/agentic-job/secure-host@main # zizmor: ignore[unpinned-uses] Deliberately test the public main-branch action in this fresh-runner integration job.
-      # Prevent a green old-image job from masquerading as split acceptance.
-      # workflows.rs binds VERSION to secure-host/Containerfile.pin's tag.
+      # Compare with the pushed commit's pin, not the remote action's moving ref.
       - name: Published executable and action compatibility
         env:
-          VERSION: 0.6.17
           BIN_DIR: /usr/local/bin
         run: |
+          pin=$(< secure-host/Containerfile.pin)
+          tag='^FROM [^[:space:]]+:v([0-9]+\.[0-9]+\.[0-9]+)@sha256:[0-9a-f]+$'
+          if ! [[ "$pin" =~ $tag ]]; then
+            echo '::error::secure-host/Containerfile.pin must name a vMAJOR.MINOR.PATCH image'; exit 1
+          fi
+          VERSION=${BASH_REMATCH[1]}
           for name in secure-host agentic-job; do
             test "$("$BIN_DIR/$name" --version)" = "secure-host $VERSION"
           done

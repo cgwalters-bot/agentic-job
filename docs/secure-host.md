@@ -109,9 +109,8 @@ applies, where the old action's `off` overrode it. These are separate
 switches: to keep the old behavior, pass a `config` with `[egress]`
 `proxy = false` to turn the proxy off, and `egress: off` to turn the write
 policy off; `egress: off` alone leaves the proxy on.
-The image is the one this repository's callers had, v0.6.17
-([below](#the-pinned-image)); the old action at its main pinned a later
-release.
+At the time of the move, this repository's callers used v0.6.17; the old
+action at its main pinned a later release. See [the current pin](#the-pinned-image).
 
 ## Supported hosts
 
@@ -124,12 +123,11 @@ evidence; RHEL admission is not proof that every control works there.
 ### The pinned image
 
 [`Containerfile.pin`](../secure-host/Containerfile.pin) names the
-[v0.6.17](https://github.com/cgwalters-forge/agentic-job/releases/tag/v0.6.17)
+[v0.6.26](https://github.com/cgwalters-forge/agentic-job/releases/tag/v0.6.26)
 image, digest
-`sha256:6436465a81a7140c7c0d0b8334cbe04b9dfa87d9e9dac3450b16a9ebdc6d64c3`,
-the one actions commit `b5c7747cf89f6b2030090380cc672277366d07a2` pinned
-before the move. Its provenance names source `00a246d79f3ef01cc3be1f22b7b330801965c50f`,
-the `v0.6.17` tag, built by this repository's `release.yml` on
+`sha256:da3c401c11c195b4170fc62a74729f729e95aa263b17718f9c8bcb7b07adeb10`.
+Its provenance names source `43d80b3d609d82764445b43b021fa03c58cc300e`,
+the `v0.6.26` tag's commit, built by this repository's `release.yml` on
 `refs/heads/main`, which the action verifies before pulling it. The image
 is standalone: it makes no second user and installs no agent code
 ([the agent job](#the-agent-job)). Under `host.deny-runner-reads` it
@@ -137,15 +135,17 @@ discards every core dump on the host
 ([#1618](https://github.com/cgwalters-forge/agentic-job/issues/1618));
 set `host.deny-runner-reads = false` if you need them.
 
-Current source gives Ubuntu package downloads a shared 10-minute
-deadline, then up to 5 seconds to stop apt. A stalled connection can
+The [v0.6.26 source](https://github.com/cgwalters-forge/agentic-job/blob/v0.6.26/crates/secure-host/src/setup.rs#L397-L407)
+gives Ubuntu package downloads a shared 10-minute deadline, then up to
+5 seconds to stop apt. A stalled connection can
 still fail sooner on apt's own timeout, and the failure names the stage
-that timed out. The pinned v0.6.17 image still uses the 45-second deadline.
+that timed out.
 
-CI's push-only `secure-host-published` job requires the image to report
-`secure-host 0.6.17` under both installed executable names, with identical
-bytes, and to pass the action's compatibility calls; a pull request
-cannot run it, so its evidence comes from main after the pin lands.
+CI's push-only `secure-host-published` job reads the pushed commit's pin
+and requires the image to report the matching version (`secure-host 0.6.26`
+for this pin) under both installed executable names, with identical bytes.
+It also checks compatibility and that later steps have no root. A pull
+request cannot run it, so its evidence comes from main after the pin lands.
 
 ## On a host without a GitHub Actions runner
 

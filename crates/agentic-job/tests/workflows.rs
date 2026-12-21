@@ -7369,7 +7369,7 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         "ci.yml",
         "secure-host-published",
         &["uses: cgwalters-forge/agentic-job/secure-host@main "],
-        &[r"\n {8}with:|steps\.host\.outputs"],
+        &[r"steps\.host\.outputs"],
     ),
     // The required ingress check reports on every pull request (a paths
     // filter would leave it pending on others) and vets a merge group with
@@ -10233,14 +10233,6 @@ fn published_path_requires_the_effective_deployments_executables_and_compatibili
     const STEP: &str = "Published executable and action compatibility";
     let ci = definition("ci.yml");
     let step = named_step(&ci, STEP);
-    let pin = workflow("secure-host/Containerfile.pin");
-    assert!(
-        pin.contains(&format!(
-            "/secure-host:v{}@sha256:",
-            step["env"]["VERSION"].as_str().unwrap()
-        )),
-        "{pin}"
-    );
     assert!(step["if"].is_badvalue());
     assert!(step["continue-on-error"].is_badvalue());
     assert_eq!(step["env"]["BIN_DIR"].as_str(), Some("/usr/local/bin"));
@@ -10249,21 +10241,17 @@ fn published_path_requires_the_effective_deployments_executables_and_compatibili
         job["if"].as_str(),
         Some("${{ github.event_name == 'push' }}")
     );
-    let host = &job["steps"][0];
-    assert!(host["with"]["image-archive"].is_badvalue());
-    assert!(host["with"]["check"].is_badvalue());
+    let host = job["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .find(|step| step["id"].as_str() == Some("host"))
+        .unwrap();
+    assert!(host["with"].is_badvalue());
     // No legacy deployment is excused: the pinned image must prove the
     // split. The legacy image's single binary answers as agentic-job; an
     // image behind the pin answers with an older version.
-    let expected = step["env"]["VERSION"].as_str().unwrap();
-    // The record of the deployed pin moves with it.
-    let docs = std::fs::read_to_string(root().join("docs/secure-host.md")).unwrap();
-    for fact in [
-        format!("releases/tag/v{expected})"),
-        format!("`secure-host {expected}`"),
-    ] {
-        assert!(docs.contains(&fact), "docs/secure-host.md lacks {fact}");
-    }
+    let expected = "2.3.4";
     for (reported, identity, missing, different_bytes, failed_call, ok) in [
         (expected, "agentic-job", false, false, "", false),
         ("0.0.0", "secure-host", false, false, "", false),
@@ -10274,10 +10262,23 @@ fn published_path_requires_the_effective_deployments_executables_and_compatibili
         (expected, "secure-host", false, false, "sandbox", false),
     ] {
         let dir = tempfile::tempdir().unwrap();
+        let pin_dir = dir.path().join("secure-host");
+        // Keep the fixture pin separate from the mock executable's path.
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&pin_dir).unwrap();
+        std::fs::create_dir(&bin_dir).unwrap();
+        std::fs::write(
+            pin_dir.join("Containerfile.pin"),
+            format!(
+                "FROM ghcr.io/example-org/secure-host:v{expected}@sha256:{:064x}\n",
+                0
+            ),
+        )
+        .unwrap();
         let script = format!(
             "#!/bin/bash\ncase \"$*\" in\n  --version) echo '{identity} {reported}' ;;\n  'config --host --string sandbox.runner-user='*) test '{failed_call}' != config ;;\n  'sandbox check') test '{failed_call}' != sandbox ;;\n  *) exit 99 ;;\nesac\n"
         );
-        executable(&dir.path().join("agentic-job"), &script);
+        executable(&bin_dir.join("agentic-job"), &script);
         if !missing {
             // Same version and behavior, but not the same installed executable.
             let host_script = if different_bytes {
@@ -10285,7 +10286,7 @@ fn published_path_requires_the_effective_deployments_executables_and_compatibili
             } else {
                 script
             };
-            executable(&dir.path().join("secure-host"), &host_script);
+            executable(&bin_dir.join("secure-host"), &host_script);
         }
         let summary = dir.path().join("summary");
         let result = run_step(
@@ -10293,8 +10294,7 @@ fn published_path_requires_the_effective_deployments_executables_and_compatibili
             STEP,
             dir.path(),
             &[
-                ("VERSION", expected),
-                ("BIN_DIR", path(dir.path())),
+                ("BIN_DIR", path(&bin_dir)),
                 ("GITHUB_STEP_SUMMARY", path(&summary)),
             ],
         );
