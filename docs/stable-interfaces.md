@@ -229,7 +229,7 @@ See the [bounds reference](bounds-reference.md#top-level-bounds-keys) for their
 options, defaults and limits.
 
 The CLI also supports opt-in [shared bounds](bounds-reference.md#shared-defaults-and-repository-differences)
-with an optional repository differences file. Standalone bounds and workflow
+with an optional slim overlay or exactly matching full bounds file. Standalone bounds and workflow
 inputs are unchanged.
 
 An explicit bounds `commit_author` or runner `[commit] author` sets the

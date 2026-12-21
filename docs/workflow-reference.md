@@ -128,8 +128,8 @@ refusal, or did not set it.
 When composing [the individual workflows](workflow.md#the-pieces-and-an-agent-job-of-your-own),
 `policy.yml` accepts `shared-bounds: OWNER/REPO@COMMIT:PATH.toml` (empty by
 default) for a public file at a pinned commit. With it, `allow` is an
-optional tightening file in the trusted caller checkout, not standalone
-bounds. Use `max-outputs: max` to take the effective ceiling for code
+optional slim overlay or matching full file in the trusted caller checkout.
+Use `max-outputs: max` to take the effective ceiling for code
 review events; advisory and dispatched reviews keep their existing
 fixed counts. See the
 [minimal review wrapper example](bounds-reference.md#use-shared-bounds-in-a-review-wrapper).

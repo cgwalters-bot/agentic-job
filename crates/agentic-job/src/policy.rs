@@ -218,7 +218,7 @@ pub struct BoundsArgs {
     /// Use --allow as shared defaults from a trusted revision, never a PR checkout
     #[arg(long)]
     pub shared_bounds: bool,
-    /// Apply differences from this repository bounds file in shared mode
+    /// In shared mode, apply a slim overlay or require a full file to match shared bounds field for field, including omissions
     #[arg(long, value_name = "FILE", requires = "shared_bounds")]
     pub repo_allow: Option<PathBuf>,
     /// Do not let repository differences select any optional shared grants

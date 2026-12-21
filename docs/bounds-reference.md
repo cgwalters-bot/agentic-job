@@ -59,13 +59,19 @@ it admits the calling repository; an explicit `repos` list replaces that default
 Use the same files for both commands. `policy --org-allow` remains a separate
 restriction: it must still admit the request.
 
-The optional `--repo-allow FILE` names a repository differences file, not a
-second standalone bounds file. Load it from the trusted base, too. Omit the flag
+The optional `--repo-allow FILE` names a slim overlay or a full standalone
+bounds file. Any of `hosts`, `repos` or `bases` selects the full format. A full
+file must match the shared policy field for field, including list order. An
+omitted key differs from an explicit empty list or default value. The shared
+file's `repository_options` table configures slim overlays, not the policy a
+full file confirms; leave it out of the caller file. Both commands then use
+the shared bounds. If the policies differ, the error lists the differing keys; use a slim overlay
+for intentional differences. Load the repository file from the trusted base, too. Omit the flag
 if the repository has no differences; a named file that is missing or invalid
 refuses admission. Each file in shared mode must be a regular file; a symlink
 in the last path component is refused.
 
-The repository file accepts only these keys. Omitted keys inherit the shared
+A slim overlay accepts only these keys. Omitted keys inherit the shared
 settings; all other keys, including host, forge, and file exemption settings,
 are rejected.
 
@@ -118,7 +124,7 @@ policy used by `check`. The agent doesn't supply either file or the policy.
 When calling `policy.yml` directly, set `shared-bounds` to the public
 `OWNER/REPO@COMMIT:PATH.toml` of the defaults. The workflow uses the same pinned
 file for event admission and policy compilation. `allow` is then optional; if
-set, it names a differences file in the trusted caller checkout. The workflow
+set, it names a slim overlay or matching full file in the trusted caller checkout. The workflow
 passes `--tighten-only` to both commands: even if the shared file declares
 `repository_options`, the caller cannot add repositories or output types or
 raise the shared output ceiling. A missing or invalid named file fails the

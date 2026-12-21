@@ -1,7 +1,7 @@
 //! Repository differences can select shared permissions but cannot create
 //! them. An explicit delta schema keeps new `Bounds` fields shared-only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -36,12 +36,23 @@ pub(super) fn load(
     calling_repo: &str,
     tighten_only: bool,
 ) -> Result<Bounds> {
-    let text = read_bounds(shared, sha256, read_only, true)?;
-    let (bounds, options) = defaults(&text, calling_repo)
+    let shared_text = read_bounds(shared, sha256, read_only, true)?;
+    let (bounds, options) = defaults(&shared_text, calling_repo)
         .with_context(|| format!("in shared bounds {}", shared.display()))?;
     if let Some(path) = repository {
         let text = read_bounds(path, None, read_only, true)?;
-        let differences: Differences = toml::from_str(&text)
+        let table: toml::Table = toml::from_str(&text)
+            .with_context(|| format!("parsing repository bounds {}", path.display()))?;
+        if ["hosts", "repos", "bases"]
+            .iter()
+            .any(|key| table.contains_key(*key))
+        {
+            check_full(&shared_text, table)
+                .with_context(|| format!("in full repository bounds {}", path.display()))?;
+            return Ok(bounds);
+        }
+        let differences: Differences = toml::Value::Table(table)
+            .try_into()
             .with_context(|| format!("parsing repository differences {}", path.display()))?;
         let options = if tighten_only {
             ensure!(
@@ -62,6 +73,41 @@ pub(super) fn load(
 
 fn exact_repo(forge: Forge, repo: &str) -> bool {
     forge.is_repo(repo) && !dotted(repo)
+}
+
+fn check_full(shared_text: &str, caller: toml::Table) -> Result<()> {
+    // Compare typed TOML values before deserialization can fill in defaults.
+    // Shared-only overlay options are not part of the standalone policy.
+    let mut shared: toml::Table = toml::from_str(shared_text)?;
+    shared.remove("repository_options");
+    let mut keys = Vec::new();
+    differing_keys("", &shared, &caller, &mut keys);
+    ensure!(
+        keys.is_empty(),
+        "full file differs from shared bounds on {}; move to a slim overlay",
+        keys.join(", ")
+    );
+    // The shared file was validated, but the caller must also be standalone
+    // (in particular it cannot rely on shared mode to supply `repos`).
+    let _: Bounds = toml::Value::Table(caller).try_into()?;
+    Ok(())
+}
+
+fn differing_keys(path: &str, a: &toml::Table, b: &toml::Table, keys: &mut Vec<String>) {
+    for key in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
+        let next = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        match (a.get(key), b.get(key)) {
+            (Some(toml::Value::Table(a)), Some(toml::Value::Table(b))) => {
+                differing_keys(&next, a, b, keys)
+            }
+            (a, b) if a != b => keys.push(next),
+            _ => {}
+        }
+    }
 }
 
 fn defaults(text: &str, calling_repo: &str) -> Result<(Bounds, RepositoryOptions)> {

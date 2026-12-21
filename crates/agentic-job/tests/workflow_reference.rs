@@ -144,17 +144,6 @@ fn render(workflow: &str) -> String {
         )
         .unwrap();
     }
-    page.push_str(
-        "\n## Shared bounds in `policy.yml`\n\n\
-         When composing [the individual workflows](workflow.md#the-pieces-and-an-agent-job-of-your-own),\n\
-         `policy.yml` accepts `shared-bounds: OWNER/REPO@COMMIT:PATH.toml` (empty by\n\
-         default) for a public file at a pinned commit. With it, `allow` is an\n\
-         optional tightening file in the trusted caller checkout, not standalone\n\
-         bounds. Use `max-outputs: max` to take the effective ceiling for code\n\
-         review events; advisory and dispatched reviews keep their existing\n\
-         fixed counts. See the\n\
-         [minimal review wrapper example](bounds-reference.md#use-shared-bounds-in-a-review-wrapper).\n",
-    );
     page
 }
 
@@ -163,13 +152,14 @@ fn the_reference_matches_the_workflow() {
     let root = root();
     let generated = render(&std::fs::read_to_string(root.join(WORKFLOW)).unwrap());
     let path = root.join(REFERENCE);
+    let written = std::fs::read_to_string(&path).unwrap();
+    let (declarations, prose) = written.split_once("\n## Shared bounds").unwrap();
     if std::env::var_os(BLESS_VAR).is_some() {
-        std::fs::write(&path, &generated).unwrap();
+        std::fs::write(&path, format!("{generated}\n## Shared bounds{prose}")).unwrap();
         return;
     }
-    let written = std::fs::read_to_string(&path).unwrap_or_default();
     assert!(
-        written == generated,
+        declarations == generated,
         "{REFERENCE} differs from {WORKFLOW}'s declarations: run `just workflow-reference`"
     );
 }
