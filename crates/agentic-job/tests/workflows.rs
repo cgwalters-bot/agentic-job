@@ -7001,8 +7001,7 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         ],
     ),
     // A dispatch: its inputs reach only the policy call's validated
-    // routing and the run's name; the pool picks agent and model from the
-    // repository's REVIEW_POOLS alone.
+    // routing and the run's name; the pool name goes to the shared resolver.
     (
         "review.yml",
         "",
@@ -7019,7 +7018,6 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         &[
             r"if: \$\{\{ github.event_name == 'workflow_dispatch' \}\}\n",
             r"permissions: \{\}\n",
-            r"POOLS: \$\{\{ vars.REVIEW_POOLS \}\}\n",
         ],
         &[r"secrets|GH_TOKEN|uses:"],
     ),
@@ -7034,7 +7032,6 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
             r"needs: pool\n",
             r"agent: \$\{\{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.agent \|\| github.event_name != 'workflow_dispatch' && vars.AGENT \|\| '' \}\}\n",
             r"model: \$\{\{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.model \|\| github.event_name != 'workflow_dispatch' && vars.AGENT_MODEL \|\| '' \}\}\n",
-            r"config: \$\{\{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.config \|\| vars.AGENT_CONFIG \|\| ",
             r"inference-url: \$\{\{ vars.INFERENCE_URL \}\}\n",
         ],
         &[],
@@ -7538,11 +7535,6 @@ const TEXTS: &[(&str, &str, &[&str])] = &[
             "\n          repository: ${{ job.workflow_repository }}\n          ref: ${{ job.workflow_sha }}\n          path: .agentic-job-source\n",
             "- name: Write the configuration",
         ],
-    ),
-    (
-        "review.yml",
-        "",
-        &["config: ${{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.config || vars.AGENT_CONFIG || '.agentic-job-source/.github/agentic-job/hosted.toml' }}"],
     ),
     (
         "dispatch.yml",
@@ -11104,15 +11096,19 @@ fn agent_configuration_variables_respect_claude_opt_in() {
             // A dispatched review takes what its pool job decided for the
             // pool's agent, whatever AGENT is.
             if file == "review.yml" {
-                let pool = format!("needs.pool.outputs.{}", &input["agent-".len()..]);
-                for decided in ["", "pool-config"] {
+                for name in ["claude", "opencode", "vibe"] {
                     let context = [
                         ("github.event_name", Expr::text("workflow_dispatch")),
                         (agent, Expr::text("opencode")),
                         (variable, Expr::text("operator-config")),
-                        (pool.as_str(), Expr::text(decided)),
+                        ("needs.pool.outputs.agent", Expr::text(name)),
                     ];
-                    assert_eq!(evaluate(expression, &context).render(), decided, "{input}");
+                    let wanted = if name == "claude" {
+                        ""
+                    } else {
+                        "operator-config"
+                    };
+                    assert_eq!(evaluate(expression, &context).render(), wanted, "{input}");
                 }
             }
         }
@@ -11130,89 +11126,188 @@ fn the_review_caller_reads_only_whether_the_head_is_a_fork() {
     assert!(!text.replace(FORK, "").contains("pull_request.head"));
 }
 
-/// A dispatched review's pool: the repository's REVIEW_POOLS alone picks
-/// the agent, the model and the configuration repository, and anything
-/// else, an unknown pool included, stops the run with no outputs.
+/// Exercise the actual workflow step and policy routing. The resolver can
+/// be the pinned release binary when testing locally, with no network in
+/// the default suite.
 #[test]
 fn a_dispatched_review_maps_only_a_known_pool() {
     let review = definition("review.yml");
-    let script = named_step(&review, "Map the pool to its agent and model")["run"]
-        .as_str()
-        .unwrap();
-    let pools = serde_json::json!({
-        "openai": {"agent": "opencode", "model": "praxis/gpt-6.1-sol"},
-        "claude": {"agent": "claude", "model": "claude-opus-5-5", "config": "c.toml"},
-        "spaced": {"agent": "opencode", "model": "m\nconfig=evil"},
-        "newline": {"agent": "opencode", "model": "m\n"},
-        "empty": {"agent": "opencode", "model": ""},
-        "modelless": {"agent": "claude"},
-        "null-model": {"agent": "claude", "model": null},
-        "number": {"agent": 1, "model": "m"},
-    })
-    .to_string();
     let dir = tempfile::tempdir().unwrap();
-    let output = dir.path().join("output");
-    let run = |pools: &str, pool: &str, repo: &str| {
-        std::fs::write(&output, "").unwrap();
-        let status = Command::new("bash")
-            .args(["-e", "-c", script])
-            .env_clear()
-            .env("PATH", std::env::var("PATH").unwrap())
-            .env("POOLS", pools)
-            .env("POOL", pool)
-            .env("CONFIG_REPO", repo)
-            .env("CONFIG_PATH", "opencode.json")
-            .env("GITHUB_OUTPUT", &output)
-            .output()
-            .unwrap();
-        (
-            status.status.success(),
-            std::fs::read_to_string(&output).unwrap(),
-        )
-    };
-    assert_eq!(
-        run(&pools, "openai", "o/config"),
-        (
-            true,
-            "agent=opencode\nmodel=praxis/gpt-6.1-sol\nconfig=\nconfig-repo=o/config\nconfig-path=opencode.json\n".into()
-        )
-    );
-    assert_eq!(
-        run(&pools, "claude", "o/config"),
-        (
-            true,
-            "agent=claude\nmodel=claude-opus-5-5\nconfig=c.toml\nconfig-repo=\nconfig-path=\n"
-                .into()
-        )
-    );
-    for (pool, agent) in [("modelless", "claude"), ("empty", "opencode")] {
-        assert_eq!(
-            run(&pools, pool, "o/config"),
-            (
-                true,
-                format!(
-                    "agent={agent}\nmodel=\nconfig=\nconfig-repo=o/config\nconfig-path=opencode.json\n"
-                )
-            )
+    let root = dir.path();
+    let output = root.join("output");
+    std::fs::write(
+        root.join("pools.json"),
+        r#"{
+            "example":{"agent":"opencode","model":"example/model","budget":"500","config":"pool.toml"},
+            "generic":{"agent":"vibe","model":"example/other","budget":"500"},
+            "invalid":{"agent":"opencode","model":"example/model","budget":"500","config":"pool.toml\nagent=vibe"}
+        }"#,
+    )
+    .unwrap();
+    let binary = root.join("agent-board");
+    if let Some(real) = std::env::var_os("AGENTIC_JOB_TEST_POOL_RESOLVER") {
+        std::fs::copy(real, binary).unwrap();
+    } else {
+        executable(
+            &binary,
+            r#"#!/bin/sh
+set -eu
+for arg do
+    case "$arg" in
+        --pool=example) printf 'agent=opencode\nmodel=example/model\n'; exit ;;
+        --pool=generic) printf 'agent=vibe\nmodel=example/other\n'; exit ;;
+        --pool=unknown) printf "unknown pool 'unknown'\n" >&2; exit 1 ;;
+    esac
+done
+exit 2
+"#,
         );
-        assert_eq!(run(&pools, pool, ""), (false, String::new()));
     }
-    for (pools, pool) in [
-        (pools.as_str(), "unknown"),
-        (pools.as_str(), ""),
-        (pools.as_str(), "spaced"),
-        (pools.as_str(), "newline"),
-        (pools.as_str(), "null-model"),
-        (pools.as_str(), "number"),
-        ("", "openai"),
-        ("[]", "openai"),
-        ("not json", "openai"),
+
+    let jobs = &review["jobs"];
+    let policy = &jobs["policy"];
+    let admitted = policy["if"].as_str().unwrap()
+        .replace("cancelled()", "false")
+        .replace(
+            r#"contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)"#,
+            "trusted-author",
+        )
+        .replace("startsWith(vars.REVIEW_BOT_IDS, '[')", "false")
+        .replace(
+            "contains(fromJSON(vars.REVIEW_BOT_IDS || '[]'), github.event.pull_request.user.id)",
+            "false",
+        )
+        .replace("startsWith(github.event.comment.body, '/review')", "review-command");
+    let input = |key: &str, context: &[(&str, Expr)]| {
+        evaluate(expression(&policy["with"][key]), context).render()
+    };
+    let pool_step = named_step(&review, "Resolve the pool");
+    let legacy = r#"{
+        "example":{"config":"overridden.toml"},
+        "generic":{"agent":"claude","model":"ignored","config":"legacy.toml"},
+        "unknown":{"config":"ignored.toml"}
+    }"#;
+    for (pool, legacy, config, error) in [
+        ("example", legacy, "pool.toml", ""),
+        ("generic", legacy, "legacy.toml", ""),
+        ("generic", "", "", ""),
+        (
+            "invalid",
+            legacy,
+            "",
+            "pool config must be a nonempty path without whitespace",
+        ),
+        ("unknown", legacy, "", "unknown pool 'unknown'"),
+        ("", legacy, "", "Dispatched review requires a pool"),
     ] {
-        assert_eq!(
-            run(pools, pool, "o/config"),
-            (false, String::new()),
-            "{pools} {pool}"
+        std::fs::write(&output, "").unwrap();
+        let name = evaluate(
+            expression(&pool_step["env"]["POOL"]),
+            &[("inputs.pool", Expr::text(pool))],
+        )
+        .render();
+        let run = run_step(
+            "review.yml",
+            "Resolve the pool",
+            root,
+            &[
+                ("RUNNER_TEMP", path(root)),
+                ("GITHUB_OUTPUT", path(&output)),
+                ("POOL", &name),
+                ("LEGACY_POOLS", legacy),
+            ],
         );
+        let ok = run.status.success();
+        assert_eq!(ok, error.is_empty(), "{run:?}");
+        let text = std::fs::read_to_string(&output).unwrap();
+        let mut context = vec![
+            ("github.event_name", Expr::text("workflow_dispatch")),
+            (
+                "needs.pool.result",
+                Expr::text(if ok { "success" } else { "failure" }),
+            ),
+            ("vars.AGENT", Expr::text("claude")),
+            ("vars.AGENT_MODEL", Expr::text("event-model")),
+        ];
+        assert!(evaluate(expression(&jobs["pool"]["if"]), &context).truthy());
+        assert_eq!(evaluate(&admitted, &context).truthy(), ok);
+        if ok {
+            let outputs: Vec<_> = text
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .collect();
+            for (key, step_key, job_key) in [
+                (
+                    "agent",
+                    "steps.pool.outputs.agent",
+                    "needs.pool.outputs.agent",
+                ),
+                (
+                    "model",
+                    "steps.pool.outputs.model",
+                    "needs.pool.outputs.model",
+                ),
+                (
+                    "config",
+                    "steps.pool.outputs.config",
+                    "needs.pool.outputs.config",
+                ),
+            ] {
+                let value = outputs.iter().find(|(name, _)| *name == key).unwrap().1;
+                context.push((
+                    job_key,
+                    evaluate(
+                        expression(&jobs["pool"]["outputs"][key]),
+                        &[(step_key, Expr::text(value))],
+                    ),
+                ));
+            }
+            let (agent, model) = if pool == "example" {
+                ("opencode", "example/model")
+            } else {
+                ("vibe", "example/other")
+            };
+            assert_eq!(input("agent", &context), agent);
+            assert_eq!(input("model", &context), model);
+            if !config.is_empty() {
+                assert_eq!(input("config", &context), config);
+                assert_eq!(input("config-if-present", &context), "");
+            } else {
+                assert_eq!(
+                    input("config", &context),
+                    ".agentic-job-source/.github/agentic-job/hosted.toml"
+                );
+                assert_eq!(
+                    input("config-if-present", &context),
+                    ".github/agentic-job/hosted-rust.toml"
+                );
+            }
+        } else {
+            assert!(text.is_empty());
+            let message = [run.stdout, run.stderr].concat();
+            assert!(
+                String::from_utf8_lossy(&message).contains(error),
+                "{message:?}"
+            );
+        }
+    }
+    for (event, automatic) in [("pull_request_target", true), ("issue_comment", false)] {
+        let context = [
+            ("github.event_name", Expr::text(event)),
+            ("github.event.issue.pull_request", Expr::Bool(!automatic)),
+            ("trusted-author", Expr::Bool(automatic)),
+            ("review-command", Expr::Bool(!automatic)),
+            ("needs.pool.result", Expr::text("skipped")),
+            ("vars.AGENT", Expr::text("vibe")),
+            ("vars.AGENT_MODEL", Expr::text("event-model")),
+            ("vars.AGENT_CONFIG_REPO", Expr::text("example-org/config")),
+        ];
+        assert!(!evaluate(expression(&jobs["pool"]["if"]), &context).truthy());
+        assert!(evaluate(&admitted, &context).truthy());
+        assert_eq!(input("event", &context), "true");
+        assert_eq!(input("agent", &context), "vibe");
+        assert_eq!(input("model", &context), "event-model");
+        assert_eq!(input("agent-config-repo", &context), "example-org/config");
     }
 }
 

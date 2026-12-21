@@ -834,7 +834,7 @@ impl Dispatch {
             ensure!(
                 REVIEW_AGENTS.contains(&env("AGENT").as_str())
                     && (!env("MODEL").trim().is_empty() || !env("CONFIG_REPO").trim().is_empty()),
-                "Dispatched review pool is unknown: the caller's pool configuration (review.yml's REVIEW_POOLS) must map it to a supported agent with a model or a configuration repository"
+                "Dispatched review requires a supported agent with a model or a configuration repository"
             );
         }
         let classifier = classifier::enabled(&env)?;
@@ -1301,10 +1301,16 @@ mod tests {
                 json!({"REQUESTED_HEAD":format!("{}\n", "a".repeat(40))}),
                 "40-hex",
             ),
-            // An unknown pool resolves to nothing; a model alone is no pool.
-            (json!({"AGENT":"", "MODEL":""}), "pool is unknown"),
-            (json!({"AGENT":"opencode", "MODEL":""}), "pool is unknown"),
-            (json!({"AGENT":"unknown"}), "pool is unknown"),
+            // Dispatch policy still requires a usable resolution from its caller.
+            (
+                json!({"AGENT":"", "MODEL":""}),
+                "requires a supported agent",
+            ),
+            (
+                json!({"AGENT":"opencode", "MODEL":""}),
+                "requires a supported agent",
+            ),
+            (json!({"AGENT":"unknown"}), "requires a supported agent"),
             (json!({"ITEM":"0", "TARGET":"0"}), "positive PR number"),
             (json!({"ITEM":"", "TARGET":""}), "positive PR number"),
             (json!({"ITEM":"-1", "TARGET":"-1"}), "positive PR number"),

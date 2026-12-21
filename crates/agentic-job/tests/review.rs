@@ -286,7 +286,10 @@ fn a_dispatched_review_is_held_to_its_requested_head_and_known_pool() {
     // Malformed or unknown inputs are refused before the API is read.
     for (changes, want) in [
         (&[("REQUESTED_HEAD", "abc123")][..], "40-hex"),
-        (&[("AGENT", ""), ("MODEL", "")][..], "pool is unknown"),
+        (
+            &[("AGENT", ""), ("MODEL", "")][..],
+            "requires a supported agent",
+        ),
         (&[("ITEM", "0"), ("TARGET", "0")][..], "positive PR number"),
         (&[("ITEM", "x"), ("TARGET", "x")][..], "positive PR number"),
     ] {

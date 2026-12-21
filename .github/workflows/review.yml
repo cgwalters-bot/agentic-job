@@ -25,8 +25,8 @@
 #
 # A scheduler that paces reviews (agent-board's pass) dispatches one with
 # `pr`, `head` and `pool` instead (docs/review.md#dispatched-reviews): the
-# pool picks the agent and model from the repository variable REVIEW_POOLS
-# alone, the policy job reviews the pull request only while `head` is its
+# pool picks the agent and model from the pinned tracker pools file,
+# and the policy job reviews the pull request only while `head` is its
 # head, and the run is named for the pass to find it. Dispatching takes
 # `actions: write`, a token trusted to spend a review on any open pull
 # request.
@@ -48,7 +48,7 @@ on:
         type: string
         required: true
       pool:
-        description: The inference pool, a name REVIEW_POOLS maps to an agent and optional model
+        description: The inference pool, a name in the pinned tracker pools.json
         type: string
         required: true
   workflow_call:
@@ -78,14 +78,9 @@ on:
         required: false
 permissions: {}
 jobs:
-  # A dispatch's pool, mapped to its agent, model and runner configuration
-  # by the repository variable REVIEW_POOLS alone, a JSON object the
-  # repository owns, `{"POOL": {"agent": "...", "model": "...", "config":
-  # "optional path"}}`. A real agent can omit `model` with AGENT_CONFIG_REPO.
-  # The dispatcher names a pool and nothing else: no
-  # model or endpoint of theirs reaches the run, and a pool the variable
-  # does not map stops it here rather than fall back to AGENT_MODEL, which
-  # would spend a pool the scheduler did not pace.
+  # Use the same pools file and resolver as tracker dispatches. Pin the
+  # config revision so neither a PR nor a moving ref can change which model
+  # a paced review uses. Dispatchers name a pool, not a model or endpoint.
   pool:
     if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-26.04
@@ -95,27 +90,40 @@ jobs:
       agent: ${{ steps.pool.outputs.agent }}
       model: ${{ steps.pool.outputs.model }}
       config: ${{ steps.pool.outputs.config }}
-      config-repo: ${{ steps.pool.outputs.config-repo }}
-      config-path: ${{ steps.pool.outputs.config-path }}
     steps:
-      - name: Map the pool to its agent and model
+      - name: Fetch the trusted pool file and resolver
+        env:
+          TRACKER_REV: 2f03b609a4a73d48b796870f95346710b86b3c0a
+          AGENT_BOARD_VERSION: v0.2.6
+          # Verify the executable before running it, even if the release asset is replaced.
+          AGENT_BOARD_SHA256: 5fd9e60c58839959b360dc8c51304e8de8be428c8a9cf9176849ce48a70602f4
+        run: |
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/pools.json" \
+            "https://raw.githubusercontent.com/cgwalters-forge/tracker/$TRACKER_REV/.github/agentic-job/pools.json"
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/agent-board" \
+            "https://github.com/cgwalters-forge/agent-board/releases/download/$AGENT_BOARD_VERSION/agent-board-x86_64-unknown-linux-musl"
+          printf '%s  %s\n' "$AGENT_BOARD_SHA256" "$RUNNER_TEMP/agent-board" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/agent-board"
+      - name: Resolve the pool
         id: pool
         env:
-          POOLS: ${{ vars.REVIEW_POOLS }}
           POOL: ${{ inputs.pool }}
-          CONFIG_REPO: ${{ vars.AGENT_CONFIG_REPO }}
-          CONFIG_PATH: ${{ vars.AGENT_CONFIG_PATH }}
-        # Pool fields are single words (or empty for an omitted model),
-        # so none can add an output. Claude opts in by dropping the override.
+          LEGACY_POOLS: ${{ vars.REVIEW_POOLS }}
+        # The shared CLI leaves outputs empty for an omitted pool on other
+        # callers. A review must name one, or it could spend unpaced inference.
         run: |
-          jq -er --arg pool "$POOL" --arg repo "$CONFIG_REPO" --arg path "$CONFIG_PATH" '.[$pool] | objects
-            | select([.agent, (.config // "-")] | all(type == "string" and length > 0 and (test("\\s") | not)))
-            | (if has("model") then .model else "" end) as $m
-            | (if .agent == "opencode" or .agent == "vibe" or (.agent == "claude" and $m == "") then [$repo, $path] else ["", ""] end) as [$r, $p]
-            | select($m | type == "string" and (test("\\s") | not) and (length > 0 or ($r | test("\\S"))))
-            | "agent=\(.agent)\nmodel=\($m)\nconfig=\(.config // "")\nconfig-repo=\($r)\nconfig-path=\($p)"' \
-            <<< "${POOLS:-null}" >> "$GITHUB_OUTPUT" ||
-            { echo '::error::The requested pool must map to an agent and a model or use AGENT_CONFIG_REPO'; exit 1; }
+          [[ -n "$POOL" ]] || { echo '::error::Dispatched review requires a pool'; exit 1; }
+          # The resolver does not emit runner config. Prefer the pinned
+          # entry; keep the caller's existing profile until it migrates.
+          config=$(jq -er --arg pool "$POOL" '.[$pool].config
+            | if . == null then (env.LEGACY_POOLS // "" | if . == "" then null else fromjson | .[$pool].config end) else . end
+            | if . == null then ""
+              elif type == "string" and length > 0 and (test("\\s") | not) then .
+              else error("pool config must be a nonempty path without whitespace") end' \
+            "$RUNNER_TEMP/pools.json")
+          "$RUNNER_TEMP/agent-board" pools resolve --pools "$RUNNER_TEMP/pools.json" \
+            --pool="$POOL" --kind review >> "$GITHUB_OUTPUT"
+          printf 'config=%s\n' "$config" >> "$GITHUB_OUTPUT"
 
   policy:
     needs: pool
@@ -186,7 +194,7 @@ jobs:
       # narrows them to owner, members, collaborators and listed bots); `/review` from
       # someone who can write.
       allow: ${{ github.event_name == 'issue_comment' && 'workflow/review-command.toml' || 'workflow/review.toml' }}
-      # A dispatched pool's config or AGENT_CONFIG must exist if selected.
+      # A pool config or AGENT_CONFIG must exist if selected.
       # Standalone reviews opt into Rust in the trusted caller checkout;
       # reusable calls default to the pinned generic config instead.
       config: ${{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.config || vars.AGENT_CONFIG || '.agentic-job-source/.github/agentic-job/hosted.toml' }}
@@ -196,9 +204,8 @@ jobs:
       # its pool's agent and model, never the fallback AGENT or AGENT_MODEL.
       agent: ${{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.agent || github.event_name != 'workflow_dispatch' && vars.AGENT || '' }}
       model: ${{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.model || github.event_name != 'workflow_dispatch' && vars.AGENT_MODEL || '' }}
-      # The pool job decides whether to forward these for its adapter.
-      agent-config-repo: ${{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.config-repo || github.event_name != 'workflow_dispatch' && (vars.AGENT == 'opencode' || vars.AGENT == 'vibe') && vars.AGENT_CONFIG_REPO || '' }}
-      agent-config-path: ${{ github.event_name == 'workflow_dispatch' && needs.pool.outputs.config-path || github.event_name != 'workflow_dispatch' && (vars.AGENT == 'opencode' || vars.AGENT == 'vibe') && vars.AGENT_CONFIG_PATH || '' }}
+      agent-config-repo: ${{ (github.event_name == 'workflow_dispatch' && (needs.pool.outputs.agent == 'opencode' || needs.pool.outputs.agent == 'vibe') || github.event_name != 'workflow_dispatch' && (vars.AGENT == 'opencode' || vars.AGENT == 'vibe')) && vars.AGENT_CONFIG_REPO || '' }}
+      agent-config-path: ${{ (github.event_name == 'workflow_dispatch' && (needs.pool.outputs.agent == 'opencode' || needs.pool.outputs.agent == 'vibe') || github.event_name != 'workflow_dispatch' && (vars.AGENT == 'opencode' || vars.AGENT == 'vibe')) && vars.AGENT_CONFIG_PATH || '' }}
       inference-url: ${{ vars.INFERENCE_URL }}
       # A broker's `github-oidc` unless the repository says otherwise
       # (`api-key` is refused by the agent job for now). Repository

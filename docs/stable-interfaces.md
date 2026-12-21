@@ -198,8 +198,10 @@ Retained binaries without `--startup-exit-codes` report clone failures as
 [`.github/workflows/review.yml`](../.github/workflows/review.yml) takes the
 `workflow_dispatch` and `workflow_call` string inputs `pr`, `head` and `pool`.
 A dispatched run is named `review OWNER/REPO#PR HEAD (POOL)`, which a
-scheduler can read back. The repository variables `REVIEW_POOLS` and
-`REVIEW_RECORD_ONLY` configure it ([dispatched reviews](review.md#dispatched-reviews)).
+scheduler can read back. A dispatch's `pool` must name an entry in tracker’s
+`.github/agentic-job/pools.json` at the revision pinned by the workflow. The
+`REVIEW_RECORD_ONLY` repository variable can leave selected event reviews for
+the scheduler to dispatch ([dispatched reviews](review.md#dispatched-reviews)).
 
 ## Configuration files
 

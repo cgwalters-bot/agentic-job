@@ -295,16 +295,35 @@ for the remaining attribution risk.
 
 A scheduler can start reviews itself, to pace them with its other runs, by
 dispatching `review.yml` on the default branch with `pr`, `head` (the full
-SHA) and `pool`. `REVIEW_POOLS` maps each pool to an `agent`, a `model` override
-and an optional `config` (runner TOML), for example
-`{"pool-a": {"agent": "opencode", "model": "MODEL"}}`; an unmapped pool
-fails the run. The pull request must be open, not a draft, and still at
-`head`. The run is named `review OWNER/REPO#PR HEAD (POOL)`.
-Omit a pool's deprecated `model` override to select its model from
-`AGENT_CONFIG_REPO` and `AGENT_CONFIG_PATH`. Remove `agent.model` from the
-runner TOML when using native selection; there is no fallback to `AGENT_MODEL`
-or an adapter default. Claude pools with an explicit model and
-event-triggered Claude reviews do not use these repository variables.
+SHA) and `pool`. The workflow uses `agent-board pools resolve` to select the
+agent and explicit model from tracker’s `.github/agentic-job/pools.json`, the
+same file used for implement, fix and research dispatches. It reads that file
+at the tracker commit pinned in `review.yml`, never from the pull request.
+An empty or unknown pool fails before inference; there is no fallback to
+`AGENT` or `AGENT_MODEL`. A pool may specify `config`, a runner TOML path in
+the trusted caller checkout. If the pinned entry has no `config`, the workflow
+still reads that pool's `config` from the caller's existing `REVIEW_POOLS`.
+The selected path must exist and takes precedence over `AGENT_CONFIG` and
+`hosted-config`. `REVIEW_POOLS` cannot supply the agent or model here. The pool
+does not override the review budget. The pull request must be open, not a
+draft, and still at
+`head`. The run is named `review OWNER/REPO#PR HEAD (POOL)`. Event reviews
+(`pull_request_target` and `/review`) do not use the pool file.
+
+Before upgrading a caller's workflow pin:
+
+1. Switch repo-local pool names to keys in the pinned map, or add the needed
+   keys in tracker. Set an explicit model for each review pool, including any
+   pools that used to rely on native agent model selection.
+2. If a pool uses the same runner path across callers, set `config` on its
+   tracker entry. Keep the TOML in the caller repository; the tracker map
+   stores only its path. If callers use different paths for the same pool,
+   leave `config` unset in tracker and keep their existing per-pool paths in
+   `REVIEW_POOLS`, under the new key if it changed.
+   Update `TRACKER_REV` in `review.yml` when the tracker mapping changes, and
+   roll out the new workflow pin before dispatching against that mapping.
+3. Keep `REVIEW_POOLS` until the separate tracker and actions wrapper routes
+   have migrated and `review.yml` no longer needs it for caller-specific paths.
 
 ### Record-only pushes
 
@@ -363,15 +382,14 @@ the live pull request again before using the result.
 
 | Variable | |
 | --- | --- |
-| `AGENT` | `claude`, `opencode` or `vibe`; required |
+| `AGENT` | `claude`, `opencode` or `vibe`; required for event reviews |
 | `AGENT_MODEL` | deprecated model override for event reviews; omit to use native selection with OpenCode or Vibe. This workflow does not forward Claude configuration repositories for event reviews. |
 | `INFERENCE_URL`, `INFERENCE_AUDIENCE` | the proxy, and its identity token audience |
 | `INFERENCE_REGISTER`, `INFERENCE_PROVIDER` | optional; `api-key` is refused |
 | `AGENT_RUNNER` | optional runner label as JSON; default `ubuntu-26.04` |
-| `AGENT_CONFIG` | optional caller TOML path; without it or a pool `config`, use the [caller's hosted choice or the pinned fallback](dispatch.md#giving-runs-a-toolchain) |
+| `AGENT_CONFIG` | optional caller TOML path; otherwise use the [caller's hosted choice or the pinned fallback](dispatch.md#giving-runs-a-toolchain) |
 | `AGENT_CONFIG_REPO`, `AGENT_CONFIG_PATH` | [native agent configuration](workflow.md#agent-configuration-repositories-and-model-names) |
 | `REVIEW_BOT_IDS` | optional, [bots reviewed automatically](#when-a-review-runs) |
-| `REVIEW_POOLS` | for [dispatched reviews](#dispatched-reviews) |
 
 [Optional features](#optional-features) add their own variables. The secret
 `SAFE_OUTPUTS_PAT` optionally lets apply post as a user. The broker must

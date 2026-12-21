@@ -1312,12 +1312,9 @@ and Vibe still need an override; for OpenCode, use a bare model name or
 The shipped dispatch and review workflows use the default branch of
 `AGENT_CONFIG_REPO`. They forward that repository and `AGENT_CONFIG_PATH` as
 before for OpenCode and Vibe. For Claude, dispatch forwards them only when
-`AGENT_MODEL` is empty and opts into native routing, and review forwards
-them only for a dispatched pool
-without `model` in `REVIEW_POOLS`. Event-triggered Claude reviews keep their
-existing setup; reusable workflow callers may explicitly select a repository.
-Dispatched reviews fail if neither an override nor native configuration
-selects a model. Keep overrides for pools that still need a different model.
+`AGENT_MODEL` is empty and opts into native routing. The review workflow
+does not forward those settings for Claude. Dispatched reviews use the
+explicit model from the [pinned pool file](review.md#dispatched-reviews).
 
 `agent-skills: true` installs the built-in [skills](skills.md) for
 `claude`, `opencode` or `vibe`; dispatch turns it on for `implement`.
