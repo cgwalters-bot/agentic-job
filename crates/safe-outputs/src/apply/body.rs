@@ -105,6 +105,18 @@ impl Block {
 /// a complete-line prefix that ends outside an open block and say where the
 /// full text is.
 pub fn fit(prefix: &str, prose: &str, suffix: &str) -> Result<String> {
+    fit_with_fallback(prefix, prose, suffix, "")
+}
+
+/// `fit`, with a publisher-owned replacement for the first line if the cut
+/// leaves no prose. Resume the explanation at the first safe Markdown line
+/// boundary, which can be after the first line if it opens a span or block.
+pub(super) fn fit_with_fallback(
+    prefix: &str,
+    prose: &str,
+    suffix: &str,
+    first_line: &str,
+) -> Result<String> {
     let fixed = utf16_len(prefix) + utf16_len(suffix);
     if fixed + utf16_len(prose) <= MAX_BODY_UNITS {
         return Ok(format!("{prefix}{prose}{suffix}"));
@@ -113,6 +125,9 @@ pub fn fit(prefix: &str, prose: &str, suffix: &str) -> Result<String> {
     let mut details = 0usize;
     let (mut offset, mut units) = (0, 0);
     let mut cut = 0;
+    let mut first_safe_end = None;
+    let mut tail = "";
+    let fallback_units = utf16_len(first_line);
     let marker = utf16_len(TRUNCATED);
     let regions = protected_regions(prose);
     let mut code = regions.code.into_iter().peekable();
@@ -139,25 +154,39 @@ pub fn fit(prefix: &str, prose: &str, suffix: &str) -> Result<String> {
             }
         }
         let line_units = utf16_len(content);
-        if end > boundary
-            && !content.trim().is_empty()
+        if !content.trim().is_empty()
             && details == 0
             && matches!(block, Block::Text)
             && code.peek().is_none_or(|range| range.start >= boundary)
             && tags.peek().is_none_or(|(range, _)| range.start >= boundary)
-            && fixed + units + line_units + marker <= MAX_BODY_UNITS
         {
-            cut = boundary;
+            if end > boundary && fixed + units + line_units + marker <= MAX_BODY_UNITS {
+                cut = boundary;
+            }
+            if !first_line.is_empty() && first_safe_end.is_none() && end > boundary {
+                // Leave the original line ending in the tail, along with
+                // any blank lines or indentation before the explanation.
+                first_safe_end = Some((boundary, units + line_units));
+            } else if let Some((start, discarded)) = first_safe_end
+                && fixed + fallback_units + (units + line_units - discarded) + marker
+                    <= MAX_BODY_UNITS
+            {
+                tail = &prose[start..boundary];
+            }
         }
         units += line_units + end - boundary;
         offset = end;
     }
-    let mut body = prefix.to_owned();
+    let (retained, tail) = if cut == 0 {
+        (first_line, tail)
+    } else {
+        (&prose[..cut], "")
+    };
     ensure!(
-        fixed + marker <= MAX_BODY_UNITS,
+        fixed + utf16_len(retained) + utf16_len(tail) + marker <= MAX_BODY_UNITS,
         "publisher text leaves no room for the truncation marker in GitHub's body limit of {MAX_BODY_UNITS}"
     );
-    body.push_str(&prose[..cut]);
+    let mut body = format!("{prefix}{retained}{tail}");
     body.push_str(if body.is_empty() {
         TRUNCATED.trim_start()
     } else {

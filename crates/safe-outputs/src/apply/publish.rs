@@ -427,6 +427,8 @@ pub struct Run {
     /// The policy's `[provenance] footer`, which [`apply`] sets: the
     /// line [`footer`] writes in place of gh-aw's.
     provenance_footer: Option<String>,
+    /// Publisher-owned fallback if a cut drops the review's first line.
+    review_verdict: String,
 }
 
 /// The links gh-aw's sanitizer keeps, as a step's `GH_AW_SAFE_OUTPUTS_URLS`
@@ -530,7 +532,18 @@ impl Run {
             event,
             actor: var("GITHUB_ACTOR"),
             provenance_footer: None,
+            review_verdict: String::new(),
         })
+    }
+
+    /// Preserve a checked fallback review's decision even if no prose fits.
+    pub fn set_review_verdict(&mut self, approved: bool) {
+        self.review_verdict = if approved {
+            "VERDICT: APPROVE"
+        } else {
+            "VERDICT: CHANGES"
+        }
+        .to_owned();
     }
 
     /// The run's page.
@@ -3627,7 +3640,7 @@ fn comment(
     if let Some(error) = comment_limits(&format!("{prefix}{prose}{suffix}")) {
         return Outcome::failed(op, error);
     }
-    let body = match fit(&prefix, &prose, &suffix) {
+    let body = match super::body::fit_with_fallback(&prefix, &prose, &suffix, &run.review_verdict) {
         Ok(body) => body,
         Err(err) => return Outcome::failed(op, format!("{err:#}")),
     };

@@ -2390,7 +2390,9 @@ fn native_bodies_fit_at_the_cli_publication_boundary() {
 }
 
 #[test]
-fn native_review_fallback_fits_without_losing_the_reviewed_sha() {
+fn native_review_fallback_fits_without_losing_its_verdict_or_sha() {
+    use safe_outputs::apply::body::MAX_BODY_UNITS;
+
     let mut case = cases()
         .into_iter()
         .find(|case| case["name"] == "review-folded-findings-rerun")
@@ -2405,19 +2407,110 @@ fn native_review_fallback_fits_without_losing_the_reviewed_sha() {
     case["live_guard"] = json!(true);
     case["check_handback"] = json!(true);
     case["attempts"] = json!(1);
-    case["items"][0]["body"] = json!(format!(
-        "VERDICT: CHANGES\nCheck the arithmetic.\n{}",
-        "x".repeat(59_700)
-    ));
-    let got = run_case(None, &case, true);
-    let attempt = &got["attempts"][0];
-    let requests = writes(&attempt["requests"], &["publish"]);
-    assert_eq!(requests.len(), 1, "{}", attempt["publish"]);
-    let body = requests[0]["body"]["body"].as_str().unwrap();
-    assert!(body.starts_with("VERDICT: CHANGES\nCheck the arithmetic."));
-    assert!(body.contains("truncated; full text in the run artifact"));
-    assert_eq!(body.matches(&format!("Reviewed SHA: {head}")).count(), 1);
-    assert!(body.encode_utf16().count() <= 65_536);
+    let publish = |input: &str, verdict: &str, include_finding: bool| {
+        let mut case = case.clone();
+        case["items"][0]["body"] = json!(input);
+        case["env"]["FALLBACK_REVIEW_VERDICT"] = json!(verdict);
+        if !include_finding {
+            case["items"].as_array_mut().unwrap().truncate(1);
+        }
+        let got = run_case(None, &case, true);
+        let attempt = &got["attempts"][0];
+        let requests = writes(&attempt["requests"], &["publish"]);
+        assert_eq!(requests.len(), 1, "{}", attempt["publish"]);
+        let body = requests[0]["body"]["body"].as_str().unwrap();
+        assert_eq!(
+            body.matches(&format!("\nReviewed SHA: {head}\n")).count(),
+            1
+        );
+        assert!(body.encode_utf16().count() <= MAX_BODY_UNITS);
+        body.to_owned()
+    };
+
+    const MULTILINE: &str = "VERDICT: CHANGES\nCheck the arithmetic.";
+    const INLINE: &str = "VERDICT: CHANGES: Check the arithmetic.";
+    const CODE: &str = "VERDICT: CHANGES\n\n    let sum = a + b;\n    assert!(sum > a);";
+    const TRUNCATED: &str = "truncated; full text in the run artifact";
+    assert!(
+        publish(CODE, "CHANGES", true).starts_with(CODE),
+        "indented code was changed"
+    );
+
+    let short = publish(MULTILINE, "", true);
+    assert!(short.starts_with(MULTILINE));
+    // Measure the real footer, folded findings and apply marker, then make
+    // the original rendering fit with just one unit left.
+    let overhead = short.encode_utf16().count() - MULTILINE.encode_utf16().count();
+    let room = MAX_BODY_UNITS - overhead - INLINE.encode_utf16().count() - 1;
+    let edge = format!("{INLINE}{}", "x".repeat(room));
+    let posted = publish(&edge, "CHANGES", true);
+    assert!(
+        posted.starts_with(&edge),
+        "fitting explanation was changed or cut"
+    );
+    assert_eq!(posted.encode_utf16().count(), MAX_BODY_UNITS - 1);
+    // With the new fallback disabled, this is main's native publication
+    // path. The full comment (including its retry marker) must match.
+    assert_eq!(posted, publish(&edge, "", true));
+
+    // Make the authored line itself too long, even if the folded inline
+    // finding is dropped. The reviewed SHA and the rest of the footer stay.
+    let (with_findings, _) = short.split_once("\n\nReviewed SHA:").unwrap();
+    let kept_overhead = short.encode_utf16().count() - with_findings.encode_utf16().count();
+    let code_tail = CODE.strip_prefix("VERDICT: CHANGES").unwrap();
+    let span_tail = format!("\ncontinued`{code_tail}");
+    for (input_prefix, input_tail, verdict, include_finding, retained) in [
+        (
+            format!("{MULTILINE}\n"),
+            "",
+            "CHANGES",
+            true,
+            format!("{MULTILINE}\n\n{TRUNCATED}"),
+        ),
+        (
+            format!("{CODE}\n\n"),
+            "",
+            "CHANGES",
+            true,
+            format!("{CODE}\n\n{TRUNCATED}"),
+        ),
+        (
+            "VERDICT: REJECT: ".to_owned(),
+            "",
+            "CHANGES",
+            false,
+            format!("VERDICT: CHANGES\n\n{TRUNCATED}"),
+        ),
+        (
+            "VERDICT: REJECT: ".to_owned(),
+            code_tail,
+            "CHANGES",
+            true,
+            format!("{CODE}\n\n### Inline findings"),
+        ),
+        (
+            "VERDICT: APPROVE: `".to_owned(),
+            &span_tail,
+            "APPROVE",
+            false,
+            format!("VERDICT: APPROVE{code_tail}\n\n{TRUNCATED}"),
+        ),
+    ] {
+        let room = MAX_BODY_UNITS + 1 - kept_overhead - input_prefix.encode_utf16().count();
+        let long_line = "x".repeat(room);
+        let body = publish(
+            &format!("{input_prefix}{long_line}{input_tail}"),
+            verdict,
+            include_finding,
+        );
+        assert!(
+            body.starts_with(&retained),
+            "wrong prefix after cutting {input_prefix:?}: {:?}",
+            body.chars().take(retained.len()).collect::<String>()
+        );
+        assert!(body.contains(TRUNCATED));
+        assert!(!body.contains(&long_line));
+    }
 }
 
 /// GOT, a run of NAME with `agentic-job publish` before gh-aw's handlers,

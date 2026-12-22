@@ -220,7 +220,8 @@ Use a loopback test forge rather than a real publication token when testing.
 The native `publish` command fits comment, issue, pull request and inline
 review-comment bodies around the text it adds. A fitting body is
 not shortened. On overflow, the publisher cuts at a line boundary and points
-to the full text in the run artifact. The caller's generated issue link stays;
+to the full text in the run artifact. A fallback review keeps its parsed verdict
+and, when present, its reviewed SHA. The caller's generated issue link stays;
 references in the agent's body beyond the cut are not copied. If the rendered
 closing comment would exceed GitHub's limit, the publisher skips it. An issue
 stays open without its reason, but a pull request can still close. Hand-back

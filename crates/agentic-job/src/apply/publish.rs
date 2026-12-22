@@ -99,7 +99,13 @@ fn publish_all(args: &Args) -> Result<bool> {
         upload: super::upload(&args.checked),
         policy: &policy,
     };
-    let run = Run::read(&|name| std::env::var(name).ok())?;
+    let mut run = Run::read(&|name| std::env::var(name).ok())?;
+    // The check job's decision is renderer context, not part of the
+    // request the retry guard names.
+    if let Ok(word @ ("APPROVE" | "CHANGES")) = std::env::var("FALLBACK_REVIEW_VERDICT").as_deref()
+    {
+        run.set_review_verdict(word == "APPROVE");
+    }
     let github = super::github::from_env(super::github::GH_TOKEN_ENV)?;
     let publisher = publisher(github, &args.server, &checked, &run)?;
     let output = std::env::var_os("GITHUB_OUTPUT").map(PathBuf::from);

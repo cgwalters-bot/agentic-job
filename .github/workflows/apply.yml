@@ -922,6 +922,7 @@ jobs:
         env:
           GUARDED_PUSH: ${{ steps.applied.outputs.guarded-push }}
           GUARDED_PUSH_MADE: ${{ steps.applied.outputs.guarded-push-made }}
+          FALLBACK_REVIEW_VERDICT: ${{ fromJSON(inputs.policy).review == 'true' && fromJSON(inputs.check).outputs.verdict || '' }}
           GH_TOKEN: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
           REVIEW_TOKEN: ${{ steps.review-app.outputs.token || secrets.REVIEW_TOKEN }}
           PUBLICATION_TOKEN: ${{ steps.publication-app.outputs.token || secrets.PUBLICATION_TOKEN }}
