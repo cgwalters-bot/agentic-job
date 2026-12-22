@@ -1,1 +1,1 @@
-FROM ghcr.io/cgwalters-forge/secure-host:v0.6.26@sha256:da3c401c11c195b4170fc62a74729f729e95aa263b17718f9c8bcb7b07adeb10
+FROM ghcr.io/cgwalters-forge/secure-host:v0.6.28@sha256:0d03858c8c77887fc4a3563f90e1b690925968e7502fb87af3f834a97b6d2f89
