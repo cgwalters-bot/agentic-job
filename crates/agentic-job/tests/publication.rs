@@ -43,6 +43,9 @@
 // Helpers outside a #[test] function are still test code.
 #![allow(clippy::unwrap_used)]
 
+#[path = "support/doc.rs"]
+mod doc;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -2387,6 +2390,31 @@ fn native_bodies_fit_at_the_cli_publication_boundary() {
             assert!(literal.contains("Use `<details>` in an example."));
         }
     }
+}
+
+#[test]
+fn documented_native_body_fitting_runs_on_loopback() {
+    let guide = std::fs::read_to_string(root().join("docs/safe-outputs.md")).unwrap();
+    let example = doc::example(&guide, "### Fitting native GitHub bodies", "```python\n");
+    let bin = Path::new(env!("CARGO_BIN_EXE_agentic-job"));
+    let inherited = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(
+        [bin.parent().unwrap().to_path_buf()]
+            .into_iter()
+            .chain(std::env::split_paths(&inherited)),
+    )
+    .unwrap();
+    let output = Command::new("python3")
+        .args(["-c", example])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }
 
 #[test]

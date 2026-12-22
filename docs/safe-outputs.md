@@ -200,23 +200,6 @@ apply's applied marker. Two bounds files naming different footers are refused.
 
 ### Fitting native GitHub bodies
 
-To use native publication for comments, for example, set `native_handlers`
-at the top level of the caller's bounds, before any table headers, and enable
-the corresponding output:
-
-```toml
-native_handlers = ["add_comment"]
-
-[github.outputs]
-add_comment = { max = 1 }
-```
-
-For local `agentic-job publish`, pass the compiled `--policy` and a
-`--handlers` JSON file containing the matching handler configuration (for an
-issue comment, `{"add_comment":{"max":1,"target-repo":"owner/repo","target":"7"}}`
-targets issue 7 in `owner/repo`).
-Use a loopback test forge rather than a real publication token when testing.
-
 The native `publish` command fits comment, issue, pull request and inline
 review-comment bodies around the text it adds. A fitting body is
 not shortened. On overflow, the publisher cuts at a line boundary and points
@@ -227,6 +210,161 @@ closing comment would exceed GitHub's limit, the publisher skips it. An issue
 stays open without its reason, but a pull request can still close. Hand-back
 keeps its existing length reserve for pinned gh-aw comments and its link
 reserve: fitting is about body length, not link counts.
+
+To try it locally, build the CLI from the checkout root on Linux:
+
+```sh
+cargo build --locked -p agentic-job --bin agentic-job
+```
+
+Save the example below as `native-fitting.py` and run
+`PATH="$PWD/target/debug:$PATH" python3 native-fitting.py`. It compiles complete
+bounds for one `add_comment`, collects and checks a fallback review for pull
+request 7, and publishes it to a loopback HTTP server. The long explanation
+fits through check, but the deliberately long provenance footer makes the
+rendered comment overflow. The script prints the retained verdict, truncation
+notice and reviewed SHA; it removes its temporary files and stops the server
+on exit. It uses no real credentials or forge. `GITHUB_SERVER_URL` supplies the
+display links; `GITHUB_API_URL` is where the HTTP requests go.
+
+The example starts from check's accepted items. Apply normally takes the
+checked verdict from the check job and passes it as `FALLBACK_REVIEW_VERDICT`.
+For a `workflow_run` review, apply takes the `Reviewed SHA:` line that check
+folded in from the admitted head and moves it into `publish_suffix` before the
+retry guard. Both are trusted context, not fields to accept from the producer.
+The example prepares those inputs locally and skips workflow artifact transfer,
+stale-head validation and retry handling against the fake forge.
+
+```python
+import json
+import os
+import subprocess
+import tempfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+
+repo = "example-" * 4 + "org/" + "example-" * 12 + "repo"
+target = "7"
+head = "a" * 40  # Stand-in for the head admitted by the caller.
+server_url = "https://github.com"
+item_path = f"/repos/{repo}/issues/{target}"
+posted = []
+
+
+class Forge(BaseHTTPRequestHandler):
+    def reply(self, status, payload):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload).encode())
+
+    def do_GET(self):
+        if self.path != item_path:
+            return self.send_error(404)
+        self.reply(200, {"user": {"login": "example-author"}})
+
+    def do_POST(self):
+        if self.path != f"{item_path}/comments":
+            return self.send_error(404)
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        posted.append(payload["body"])
+        self.reply(201, {"id": 1, "html_url": f"{server_url}/{repo}/pull/{target}#issuecomment-1"})
+
+
+with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Forge) as forge:
+    work = Path(tmp)
+    env = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_SERVER_URL": server_url,
+        "GITHUB_API_URL": f"http://127.0.0.1:{forge.server_port}",
+        "GITHUB_REPOSITORY": repo,
+        "GITHUB_REPOSITORY_ID": "77",
+        "GITHUB_RUN_ID": "4242",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_EVENT_NAME": "workflow_run",
+        "GITHUB_JOB": "apply",
+        "GH_AW_JOB_CHECK_RUN_ID": "9001",
+        "GH_AW_WORKFLOW_ID": "agentic-job",
+        "GH_AW_WORKFLOW_NAME": "Local native fitting",
+        "GH_AW_SAFE_OUTPUTS_URLS": "allowed-or-code-region",
+        "GH_AW_ALLOWED_DOMAINS": "github.com",
+        "REVIEW_HEAD": head,
+        "GH_TOKEN": "not-a-token",
+    }
+
+    def run(*args, capture=False):
+        return subprocess.run(
+            ["agentic-job", *args], cwd=work, env=env, check=True,
+            text=True, stdout=subprocess.PIPE if capture else None,
+        ).stdout
+
+    footer = " ".join(["{run_url}"] * 40)
+    (work / "bounds.toml").write_text(f'''\
+hosts = ["github.com"]
+repos = ["{repo}"]
+bases = ["main"]
+max_outputs = 1
+native_handlers = ["add_comment"]
+
+[github.outputs]
+add_comment = {{ max = 1 }}
+
+[provenance]
+footer = "> {footer}"
+''')
+    (work / "policy.json").write_text(run(
+        "policy", "--allow", "bounds.toml", "--repo", repo,
+        "--clone-url", f"{server_url}/{repo}", "--base", "main",
+        "--kind", "analysis", "--outputs", "add_comment", "--max-outputs", "1",
+        capture=True,
+    ))
+
+    (work / "handback").mkdir()
+    (work / "handback/outputs.jsonl").write_text(json.dumps({
+        "type": "add_comment", "item_number": int(target),
+        "body": "VERDICT: CHANGES: " + "Check the arithmetic. " * 2700 + "End of explanation.",
+    }) + "\n")
+    checked = work / "checked"
+    checked.mkdir()
+    run("collect", "--policy", "policy.json", "--outputs", "handback", "--collected", "collected.json")
+    env["FALLBACK_REVIEW_VERDICT"] = run(
+        "review", "verdict", "--collected", "collected.json", "--target", target,
+        "--report", "verdict-refusal.json", capture=True,
+    ).strip()
+    run("check", "--policy", "policy.json", "--outputs", "handback", "--collected", "collected.json",
+        "--comment-repo", repo, "--comment-target", target, "--report", "checked/report.json")
+    report = json.loads((checked / "report.json").read_text())
+    (work / "accepted.json").write_text(json.dumps({"items": report["items"], "errors": []}))
+
+    folded = json.loads(run("review", "fold", "accepted.json", "--head", head, capture=True))
+    [comment] = folded["items"]
+    suffix = f"\n\nReviewed SHA: {head}"
+    assert comment["body"].endswith(suffix)
+    comment["body"] = comment["body"][:-len(suffix)]
+    comment["publish_suffix"] = suffix
+    (work / "agent_output.json").write_text(json.dumps(folded))
+    (work / "handlers.json").write_text(json.dumps({
+        "add_comment": {"max": 1, "target-repo": repo, "target": target},
+    }))
+
+    thread = Thread(target=forge.serve_forever)
+    thread.start()
+    try:
+        run("publish", "--policy", "policy.json", "--outputs", "agent_output.json",
+            "--handlers", "handlers.json", "--checked", "checked", "--server", server_url,
+            "--remainder", "remainder.json", "--made", "made.jsonl", "--errors", "errors.json")
+    finally:
+        forge.shutdown()
+        thread.join()
+
+    [body] = posted
+    assert body.startswith("VERDICT: CHANGES\n")
+    assert "truncated; full text in the run artifact" in body
+    assert body.count(suffix) == 1
+    assert "End of explanation." not in body
+    print(body.split("\n\n> ", 1)[0])
+```
 
 ### Caller-bound publisher roles
 
