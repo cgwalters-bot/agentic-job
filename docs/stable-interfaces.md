@@ -108,6 +108,7 @@ every input's type, default and description, and every secret and output;
 
 The run TOML's `setup.prefer-path` is an opt-in for
 [caller-installed runtimes](sandbox.md#use-a-caller-installed-runtime).
+When enabled, managed setup neither validates nor installs `setup.agents` specs.
 The reusable workflow's installation defaults are unchanged.
 
 The shipped dispatch workflow's `scripted-packages` input is for its

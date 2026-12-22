@@ -368,9 +368,10 @@ impl Setup {
                 "setup.npm: {spec:?} is not NAME@VERSION with an exact version"
             );
         }
-        if !self.agents.is_empty() {
+        let managed_agents = self.managed_agents();
+        if !managed_agents.is_empty() {
             let pinned = crate::sandbox::setup::agents::pinned()?;
-            for spec in &self.agents {
+            for spec in managed_agents {
                 ensure!(
                     pinned.contains(spec),
                     "setup.agents: {spec:?} is not a pinned agent (pinned: {})",
@@ -623,15 +624,14 @@ mod tests {
     }
 
     #[test]
-    fn managed_setup_installs_pins_unless_the_caller_opts_out() {
-        let pins = crate::sandbox::setup::agents::pinned().unwrap();
-        let mut setup = Setup {
-            agents: pins.clone(),
-            ..Setup::default()
-        };
-        assert_eq!(setup.managed_agents(), pins);
-        setup.prefer_path = true;
-        assert!(setup.managed_agents().is_empty());
+    fn host_config_ignores_stale_pins_only_with_prefer_path() {
+        for prefer_path in [false, true] {
+            let config = Config::parse(&format!(
+                "[setup]\nagents = ['opencode-ai@0.0.0']\nprefer-path = {prefer_path}\n"
+            ))
+            .unwrap();
+            assert_eq!(config.check_host().is_ok(), prefer_path);
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! `sandbox setup` refuses what it cannot do as asked, and has changed
 //! nothing when it does: the removed sandbox user's keys
 //! (agentic-job#2989), a setup script, and a host whose world-write
-//! policy is not loaded.
+//! policy is not loaded. `sandbox prepare` installs pins unless the
+//! caller opts into supplying the runtime on PATH.
 //!
 //! This runs setup as root through sudo: it is for a machine that is
 //! thrown away, BEFORE `sandbox setup` has run there. CI's `sandbox` job
@@ -17,6 +18,8 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use agentic_job::sandbox::setup::agents;
+
 const BIN: &str = env!("CARGO_BIN_EXE_agentic-job");
 
 /// What setup makes first, and so must not exist after a refusal.
@@ -28,13 +31,13 @@ const REMOVED_USER: &str = "runner-sandbox";
 /// What `exit::ERROR` is.
 const ERROR: i32 = 2;
 
-/// Runs `sandbox setup` with `config` as root; its exit code and what it
-/// wrote to standard error.
-fn setup(config: &str) -> (Option<i32>, String) {
+/// Runs a `sandbox` subcommand with `config` as root; its exit code and
+/// what it wrote to standard error.
+fn sandbox(subcommand: &str, config: &str) -> (Option<i32>, String) {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), config).unwrap();
     let output = Command::new("sudo")
-        .args(["-n", "--", BIN, "sandbox", "setup", "--config"])
+        .args(["-n", "--", BIN, "sandbox", subcommand, "--config"])
         .arg(file.path())
         .stdin(Stdio::null())
         .output()
@@ -80,7 +83,7 @@ fn setup_refuses_what_it_cannot_do_and_changes_nothing() {
     let wrong: Vec<String> = cases
         .iter()
         .filter_map(|(config, want)| {
-            let (code, stderr) = setup(config);
+            let (code, stderr) = sandbox("setup", config);
             let refused = code == Some(ERROR) && stderr.contains(want);
             let untouched = !Path::new(CONFIG_DIR).exists();
             (!refused || !untouched)
@@ -94,4 +97,36 @@ fn setup_refuses_what_it_cannot_do_and_changes_nothing() {
         .status()
         .unwrap();
     assert!(!made.success(), "a refused setup made {REMOVED_USER}");
+}
+
+#[test]
+#[ignore = "runs preparation as root with registry access on CI's disposable sandbox host"]
+fn prepare_installs_pins_unless_the_caller_prefers_path() {
+    let root = Path::new(agents::ROOT);
+    assert!(!root.exists(), "managed agents already installed here");
+    let spec = agents::pinned()
+        .unwrap()
+        .into_iter()
+        .find(|spec| spec.starts_with("opencode-ai@"))
+        .expect("the native OpenCode pin");
+
+    // Run the skipped installation first, while the install tree is empty.
+    // Omit [agent]: there are no settings to write, so the tests in this
+    // harness can run independently of one another before sandbox setup.
+    let config = format!("[host.prepared]\n[setup]\nagents = [{spec:?}]\n");
+    let (code, stderr) = sandbox("prepare", &format!("{config}prefer-path = true\n"));
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!root.exists(), "prepare installed a managed runtime");
+
+    let (code, stderr) = sandbox("prepare", &config);
+    assert_eq!(code, Some(0), "{stderr}");
+    let installed = Path::new(agents::BIN_DIR)
+        .join("opencode")
+        .canonicalize()
+        .unwrap();
+    assert!(
+        installed.is_file() && installed.starts_with(root.join(&spec)),
+        "{} is not in the managed install for {spec}",
+        installed.display()
+    );
 }

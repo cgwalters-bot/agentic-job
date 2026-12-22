@@ -82,19 +82,36 @@ prefer-path = true
 ```
 
 `setup.prefer-path` is off by default. When enabled, preparation ignores
-`setup.agents` instead of installing those pins. Leave `setup.npm` empty
-unless you need its separate installer. `run` looks for `opencode` or
-`claude-agent-acp` on the effective PATH and reports a missing executable;
-it does not verify the installation or fall back to a built-in install.
+`setup.agents`: it neither validates the specs against its pins nor installs
+them. Leave `setup.npm` empty unless you need its separate installer.
+`run` checks that `opencode` or `claude-agent-acp` is on the effective PATH.
+It does not compare versions, verify the installation, or fall back to a
+managed install if the executable is missing.
 Every PATH component must be absolute, with no empty components. Keep the
-search directories and installation unwritable by the runner user. The
-caller owns the runtime and its supply chain; the existing `pinned-agents
-install` command is one way to provision it. Vibe still uses its managed
-virtual environment.
+search directories and installation unwritable by the runner user. The caller
+owns the runtime and its supply chain ([threat model](../THREAT_MODEL.md#caller-provided-agent-runtimes)).
+Vibe still uses its managed virtual environment.
+
+For example, in a trusted Linux x86-64 glibc image build with Rust, Git,
+a C toolchain, and write access to `/opt`, build the installer from a reviewed
+revision of this repository and install the OpenCode spec it pins:
+
+```sh
+git clone https://github.com/cgwalters-forge/agentic-job.git agentic-job-source &&
+  git -C agentic-job-source checkout --detach dd3ef9e65557468f189795d546e2360f1e6c8391 &&
+  cargo run --manifest-path agentic-job-source/Cargo.toml --locked -p agentic-job \
+    --bin pinned-agents -- install /opt/caller-agents opencode-ai@1.18.35
+```
+
+The installer links `opencode` in `/opt/caller-agents/bin`, the first
+directory in the PATH example above. If you use another source revision,
+choose a spec from that revision's
+[`agents.toml`](../crates/agentic-job/src/sandbox/setup/agents.toml).
 
 Leaving `npm` empty in the composed workflow is not the same as leaving
-`setup.npm` empty on a standalone host. The workflow can still select a
-pinned package that replaces or shadows the caller's executable. See
+`setup.npm` empty on a standalone host. When `prefer-path` is off, the
+workflow can still select a pinned package that replaces or shadows the
+caller's executable. See
 [agent adapters](harness.md#agent-adapters) for the supported agents.
 
 When `[session] listen = false` (the default), work that needs a later turn
