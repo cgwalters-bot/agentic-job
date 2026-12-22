@@ -25,6 +25,18 @@ For runner isolation, see the secure-host threat models for the
 The operator must approve adding a risk to this list or declaring it out of
 scope instead of pursuing another fix.
 
+### Writes to GitHub's Artifact Service
+
+At the current time, we do not attempt to limit writes to the GitHub artifact service.
+Eventually we may have the secure-host step support filtering, but right now GitHub
+projects a credential for this by default, and dropping access to it would require
+us to basically run in a container (like GH-AW) or another user, etc. which would
+undermine a core principle of this project.
+
+We hope that eventually GitHub changes things to ensure that only particular
+workflow jobs get the ability to upload artifacts by making it part of the `permissions`
+set given to the job's `GH_TOKEN`.
+
 ### Notifier review attribution
 
 With the [fork notifier fallback](https://github.com/cgwalters-forge/agentic-job/pull/5966),
