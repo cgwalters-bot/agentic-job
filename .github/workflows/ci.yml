@@ -307,6 +307,8 @@ jobs:
           probe run config_write_access_check_refuses_eperm 'executed configuration write-access fault assertions'
       # fmt, clippy and tests, as `just check` runs them locally.
       - run: just check
+        env:
+          FINDING_UPLOAD_FIXTURES: ${{ runner.temp }}/finding/${{ github.run_attempt }}
       # The vendored prices are what their models.dev commit holds. Renovate
       # moves only the commit, and cannot run this, so its pull request
       # fails here until `just models-dev` is run and pushed. Networked, so
@@ -346,6 +348,26 @@ jobs:
       - run: node --test workflow/fix-handler.test.cjs workflow/apply.test.cjs
         env:
           GH_AW_JS: ${{ github.workspace }}/gh-aw/actions/setup/js
+      - name: Prepare finding upload fixtures
+        run: python3 workflow/finding-upload-fixture.py "$RUNNER_TEMP/finding/$GITHUB_RUN_ATTEMPT"
+      # Replay the production upload steps in the generated workspace action.
+      # A $/ reference cannot load a generated action, and actionlint 1.7.12
+      # (including the base branch's ingress check) cannot parse $/ yet.
+      - uses: ./finding-upload-action # zizmor: ignore[self-repository] Generated from run/action.yml above.
+        with:
+          job-dir: ${{ runner.temp }}/finding/${{ github.run_attempt }}/encrypted
+      - uses: ./finding-upload-action # zizmor: ignore[self-repository] Generated from run/action.yml above.
+        with:
+          job-dir: ${{ runner.temp }}/finding/${{ github.run_attempt }}/withheld
+      - uses: ./finding-upload-action # zizmor: ignore[self-repository] Generated from run/action.yml above.
+        with:
+          job-dir: ${{ runner.temp }}/finding/${{ github.run_attempt }}/unflagged
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: finding-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/downloaded-findings
+      - name: Verify finding upload contents
+        run: python3 workflow/finding-upload-fixture.py "$RUNNER_TEMP/finding/$GITHUB_RUN_ATTEMPT" "$RUNNER_TEMP/downloaded-findings"
 
   # Real pinned Vibe, generated configuration and ACP session against a
   # loopback broker. Read-only job token; no model key or privileged setup.

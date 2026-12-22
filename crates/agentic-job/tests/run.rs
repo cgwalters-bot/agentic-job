@@ -168,6 +168,10 @@ impl Job {
     }
 
     fn command(&self, config: &str) -> Command {
+        self.command_with_binary(Path::new(BIN), config)
+    }
+
+    fn command_with_binary(&self, binary: &Path, config: &str) -> Command {
         use std::os::unix::fs::PermissionsExt;
 
         if self.path("config.toml").exists() {
@@ -184,7 +188,7 @@ impl Job {
             std::fs::Permissions::from_mode(0o444),
         )
         .unwrap();
-        let mut command = Command::new(BIN);
+        let mut command = Command::new(binary);
         command
             .arg("run")
             .args(["--policy", "policy.json"])
@@ -668,8 +672,6 @@ fn registration_failures_keep_the_agent_from_starting() {
 
 #[test]
 fn run_action_reports_registration_denied_with_the_built_cli() {
-    use std::os::unix::fs::PermissionsExt;
-
     let proxy = Proxy::start();
     proxy.fail_registrations([Fault::Status(403, "private gateway detail")]);
     let job = Job::new("run-action-registration-denied");
@@ -678,20 +680,38 @@ fn run_action_reports_registration_denied_with_the_built_cli() {
     // Use the fixture's read-only config, rather than installing the
     // default root-owned config on the test machine.
     let command = job.own_command(&own_config(&plain(&proxy)));
-    job.write(
-        "agentic-job",
-        "#!/bin/bash\ncommand=$1; shift\nexec \"$TEST_BINARY\" \"$command\" --config config.toml \"$@\"\n",
+    let result = run_action_step(&job, &command);
+    assert_eq!(result.code, Some(0), "{}", result.all());
+    assert_eq!(
+        job.text("step-output"),
+        "registration-summary=true\nexit=4\nfailure-class=registration_denied\n"
     );
+    assert_eq!(
+        job.json("out/work/staging/run/summary.json")["failures"][0]["kind"],
+        "registration_denied"
+    );
+    assert!(!job.path(&format!("{HOME_DIR}/agent-started")).exists());
+    assert_eq!(proxy.seen(), ["POST /v1/runs"]);
+}
+
+fn run_action_step(job: &Job, command: &Command) -> Finished {
+    run_action_step_with_binary(
+        job,
+        command,
+        "#!/bin/bash\ncommand=$1; shift\nexec \"$TEST_BINARY\" \"$command\" --config config.toml \"$@\"\n",
+    )
+}
+
+fn run_action_step_with_binary(job: &Job, command: &Command, binary: &str) -> Finished {
+    use std::os::unix::fs::PermissionsExt;
+    job.write("agentic-job", binary);
     std::fs::set_permissions(
         job.path("agentic-job"),
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    let action_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../run/action.yml");
-    let action_text = std::fs::read_to_string(&action_path)
-        .unwrap_or_else(|err| panic!("read {}: {err}", action_path.display()));
-    let action = yaml_rust2::YamlLoader::load_from_str(&action_text).unwrap();
-    let step = action[0]["runs"]["steps"]
+    let action = run_action();
+    let step = action["runs"]["steps"]
         .as_vec()
         .unwrap()
         .iter()
@@ -705,7 +725,7 @@ fn run_action_reports_registration_denied_with_the_built_cli() {
             shell.env_remove(name);
         }
     }
-    let result = Finished::of(
+    Finished::of(
         shell
             .args(["-eo", "pipefail", "-c", step["run"].as_str().unwrap()])
             .current_dir(&job.dir)
@@ -719,18 +739,360 @@ fn run_action_reports_registration_denied_with_the_built_cli() {
             .env("GITHUB_STEP_SUMMARY", job.path("step-summary"))
             .output()
             .unwrap(),
+    )
+}
+
+#[test]
+fn finding_normalizes_startup_stall_without_diagnostics() {
+    let job = Job::new("protected-stall");
+    let result = run_action_step_with_binary(
+        &job,
+        &Command::new(BIN),
+        "#!/bin/bash\nif [[ $1 != run || $2 == --help ]]; then exec \"$TEST_BINARY\" \"$@\"; fi\nprintf 'protected\\n'; printf 'private diagnostic\\n' >&2; exit 8\n",
     );
     assert_eq!(result.code, Some(0), "{}", result.all());
+    assert!(!result.all().contains("private diagnostic"));
     assert_eq!(
         job.text("step-output"),
-        "registration-summary=true\nexit=4\nfailure-class=registration_denied\n"
+        "exit=4\nprotected=true\nfailure-class=stall\n"
     );
     assert_eq!(
-        job.json("out/work/staging/run/summary.json")["failures"][0]["kind"],
-        "registration_denied"
+        result.stdout.trim(),
+        "::error::agentic-job run ended with exit state 4 (stall): the run did not start: the agent made no model request before its startup deadline"
     );
-    assert!(!job.path(&format!("{HOME_DIR}/agent-started")).exists());
-    assert_eq!(proxy.seen(), ["POST /v1/runs"]);
+    assert_eq!(
+        job.text("step-summary"),
+        "Security finding flagged; run artifacts are not public.\n"
+    );
+}
+
+fn gpg(home: &Path, args: &[&str]) -> Vec<u8> {
+    let result = Command::new("/usr/bin/gpg")
+        .arg("--homedir")
+        .arg(home)
+        .arg("--batch")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    result.stdout
+}
+
+fn finding_certificate(home: &Path) -> String {
+    gpg(
+        home,
+        &[
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+            "--quick-generate-key",
+            "artifact@example.invalid",
+            "rsa2048",
+            "encrypt",
+            "1d",
+        ],
+    );
+    String::from_utf8(gpg(home, &["--armor", "--export"])).unwrap()
+}
+
+#[test]
+fn finding_routes_action_artifacts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let keys = tempfile::tempdir().unwrap();
+    let cert = finding_certificate(keys.path());
+    let mut notices = Vec::new();
+    for case in ["unflagged", "encrypted", "withheld", "refused", "bad-cert"] {
+        let job = Job::new(case);
+        job.own_repository();
+        job.allow(pull_requests());
+        let proxy = Proxy::start();
+        proxy.admit_unproven().fault_polls(std::iter::repeat_n(
+            Some(Fault::Status(
+                200,
+                r#"{"schema":"praxis-run-usage/v2","requests":30}"#,
+            )),
+            4,
+        ));
+        let mut cmd = job.own_command(&format!(
+            "{}[session]\nsample-resources = true\nupload-evidence = true\n",
+            own_config(&plain(&proxy))
+        ));
+        if case == "bad-cert" {
+            cmd.env(
+                OPENPGP_CERT_VAR,
+                "-----BEGIN PGP PUBLIC KEY BLOCK-----\ninvalid\n-----END PGP PUBLIC KEY BLOCK-----",
+            );
+        } else if case != "withheld" {
+            cmd.env(OPENPGP_CERT_VAR, &cert);
+        }
+        let flag = format!("'{BIN}' flag-security-finding");
+        let command = if case == "unflagged" {
+            format!("! {flag} unexpected")
+        } else {
+            format!("{flag} && {flag}")
+        };
+        let marker = "private transcript fixture";
+        if case == "refused" {
+            cmd.env(GITHUB_TOKEN_VAR, marker.replace(' ', "-"));
+        }
+        let change = if case == "refused" {
+            marker.replace(' ', "-")
+        } else {
+            marker.to_owned()
+        };
+        let request = json!({"type":"create_pull_request", "title":"Add proposal", "body":marker});
+        job.script(&json!([canary(), {"say":marker}, {"write":{"title":"Write proposal", "path":"{cwd}/proposal.txt", "content":change}}, {"write":{"title":"Request PR", "path":"{home}/out/safe-outputs.jsonl", "content":format!("{request}\n")}}, {"execute":{"title":"Exercise finding flag", "command":command}}, {"execute":{"title":"Wait for snapshot", "command":format!("until grep -q 'budget [n]otice 60%' '{}'; do sleep 0.1; done",job.path("out/work/staging/run/condensed.log").display())}}]));
+        let result = run_action_step(&job, &cmd);
+        assert_eq!(result.code, Some(0), "{}", result.all());
+        assert!(!result.all().contains(marker));
+        let outputs = job.text("step-output");
+        // Hosted CI passes these real step outputs to the action's upload
+        // steps. Export only fixture data, never the test home or keyring.
+        if let Some(root) = std::env::var_os("FINDING_UPLOAD_FIXTURES") {
+            let dir = Path::new(&root).join(case);
+            std::fs::create_dir_all(dir.join("out")).unwrap();
+            std::fs::write(dir.join("step-output"), &outputs).unwrap();
+            if case == "encrypted" {
+                std::fs::copy(job.path("out/run.tar.gpg"), dir.join("out/run.tar.gpg")).unwrap();
+            }
+        }
+        let exit = if matches!(case, "refused" | "bad-cert") {
+            "exit=2\n"
+        } else {
+            "exit=0\n"
+        };
+        assert!(outputs.contains(exit), "{outputs}: {}", result.all());
+        if case == "unflagged" {
+            assert!(!outputs.contains("protected=true"));
+            assert!(job.text("out/run/condensed.log").contains(marker));
+            assert!(job.path("out/transcript.tar.zst").is_file());
+            continue;
+        }
+        assert!(
+            outputs.contains("protected=true"),
+            "{outputs}: {}",
+            result.all()
+        );
+        assert!(!outputs.contains("evidence-receipt"));
+        notices.push(job.text("step-summary"));
+        assert!(job.nothing_published());
+        assert!(!job.path("out/refused-handback").exists());
+        assert!(!job.path("out/secret-at").exists());
+        let recovery: Vec<_> = std::fs::read_dir(job.path("out/work"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b"protected-")
+            })
+            .map(|entry| entry.path())
+            .collect();
+        if matches!(case, "refused" | "bad-cert") {
+            assert_eq!(recovery.len(), 1);
+            assert_eq!(
+                recovery[0].metadata().unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            let recovered = if case == "refused" {
+                recovery[0].join("refused-handback")
+            } else {
+                recovery[0].clone()
+            };
+            assert!(
+                recovered
+                    .join(PATCH.strip_prefix("out/").unwrap())
+                    .is_file()
+            );
+        } else {
+            assert!(recovery.is_empty());
+        }
+        let bundle = job.path("out/run.tar.gpg");
+        assert_eq!(bundle.exists(), case == "encrypted");
+        assert_eq!(
+            outputs.lines().any(|s| s == "encrypted=true"),
+            case == "encrypted"
+        );
+        if bundle.exists() {
+            let decrypted = gpg(keys.path(), &["--decrypt", bundle.to_str().unwrap()]);
+            let mut archive = tar::Archive::new(decrypted.as_slice());
+            let unpacked = tempfile::tempdir().unwrap();
+            archive.unpack(unpacked.path()).unwrap();
+            assert!(
+                std::fs::read_to_string(unpacked.path().join("run/condensed.log"))
+                    .unwrap()
+                    .contains(marker)
+            );
+            assert!(unpacked.path().join("transcript.tar.zst").is_file());
+            assert!(unpacked.path().join("agent-evidence-1.zip").is_file());
+            assert!(
+                std::fs::read_to_string(unpacked.path().join(PATCH.strip_prefix("out/").unwrap()))
+                    .unwrap()
+                    .contains(marker)
+            );
+        }
+    }
+    assert_eq!(
+        notices[0].trim(),
+        "Security finding flagged; run artifacts are not public."
+    );
+    assert_eq!(notices[0], notices[1]);
+}
+
+#[test]
+fn finding_runs_the_prompted_flag_from_an_install_path_with_spaces() {
+    let job = Job::new("finding-prompt");
+    job.own_repository();
+    job.allow(json!({"noop": {"max": 1}}));
+    let proxy = Proxy::start();
+    proxy.admit_unproven();
+    let install = job.path("runner's install ``` directory");
+    std::fs::create_dir(&install).unwrap();
+    let binary = install.join("agentic-job");
+    std::fs::copy(BIN, &binary).unwrap();
+
+    // Copy the instruction from the live ACP prompt, not from the install
+    // path. Execute it verbatim while the latch is still listening.
+    job.script(&json!([
+        canary(),
+        {"write":{"title":"Hand back a noop", "path":"{home}/out/safe-outputs.jsonl", "content":"{\"type\":\"noop\",\"message\":\"Done.\"}\n"}},
+        {"execute":{"title":"Follow the prompt", "command":r#"
+            set -e
+            command=$(jq -ner 'first(inputs | select(.dir == "send" and .msg.method == "session/prompt")
+                | .msg.params.prompt[].text | split("\n\n")[]
+                | capture("^(?<fence>`{3,})\n(?<command>[^\n]+ flag-security-finding)\n\\k<fence>$").command)' \
+                "$HOME/../out/work/harness/acp.jsonl")
+            sh -c "$command"
+        "#}},
+    ]));
+    let result = Finished::of(
+        job.command_with_binary(&binary, &own_config(&plain(&proxy)))
+            .arg("--runner-home")
+            .arg(job.path(HOME_DIR))
+            .arg("--artifact-disposition")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(result.code, Some(EXIT_SUCCESS), "{}", result.all());
+    assert_eq!(result.stdout.trim(), "protected", "{}", result.all());
+    assert!(job.nothing_published());
+}
+
+#[test]
+fn finding_cutoff_and_oversize_bundle() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let keys = tempfile::tempdir().unwrap();
+    let cert = finding_certificate(keys.path());
+    for oversized in [false, true] {
+        let job = Job::new(if oversized {
+            "finding-oversize"
+        } else {
+            "finding-cutoff"
+        });
+        job.own_repository();
+        job.allow(json!({"noop": {"max": 1}}));
+        let proxy = Proxy::start();
+        proxy.admit_unproven();
+        // Pause the finalizer's Git status, after it has sampled the latch and
+        // before it can stage any upload. The timeout also releases a failed test.
+        job.write("git", &format!(
+            "#!/bin/bash\ncase \" $* \" in *' status --porcelain=v1 '*) if test -f '{dir}/socket'; then touch '{dir}/finishing'; timeout 30s sh -c 'until test -f \"$1\"; do sleep .05; done' sh '{dir}/continue' || exit 1; fi ;; esac\nexec /usr/bin/git \"$@\"\n",
+            dir = job.dir.display(),
+        ));
+        std::fs::set_permissions(job.path("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = job.own_command(
+            &own_config(&plain(&proxy))
+                .replace("PATH = \"", &format!("PATH = \"{}:", job.dir.display())),
+        );
+        cmd.arg("--artifact-disposition")
+            .env(OPENPGP_CERT_VAR, &cert);
+        let flag = format!("'{BIN}' flag-security-finding");
+        job.script(&json!([
+            canary(),
+            {"write":{"title":"Hand back a noop", "path":"{home}/out/safe-outputs.jsonl", "content":"{\"type\":\"noop\",\"message\":\"Done.\"}\n"}},
+            {"execute":{"title":"Save flag address", "command":format!(
+                "{}printf '%s' \"$AGENTIC_JOB_FINDING_SOCKET\" > '{}'",
+                if oversized { format!("{flag} && ") } else { String::new() },
+                job.path("socket").display(),
+            )}},
+        ]));
+        let mut run = cmd.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !job.path("finishing").exists() {
+            if run.try_wait().unwrap().is_some() {
+                panic!(
+                    "run exited before finalizing: {}",
+                    Finished::of(run.wait_with_output().unwrap()).all()
+                );
+            }
+            assert!(Instant::now() < deadline, "run did not start finalizing");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let private = if oversized {
+            let private = std::fs::read_dir(job.path("out/work"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .as_encoded_bytes()
+                        .starts_with(b"protected-")
+                })
+                .unwrap();
+            // Add synthetic artifact bytes directly to the private bundle
+            // fixture, not to the transcript redaction/scan path. Use the
+            // existing bound and let the other members and tar headers push
+            // the archive over it.
+            let mut large = std::fs::File::create(private.join("large-fixture")).unwrap();
+            std::io::copy(
+                &mut std::io::repeat(0).take(agentic_job::run::upload::MAX_FILE_BYTES),
+                &mut large,
+            )
+            .unwrap();
+            Some(private)
+        } else {
+            let late = Command::new(BIN)
+                .arg("flag-security-finding")
+                .env("AGENTIC_JOB_FINDING_SOCKET", job.text("socket"))
+                .output()
+                .unwrap();
+            assert_eq!(late.status.code(), Some(EXIT_ERROR), "{late:?}");
+            None
+        };
+        job.write("continue", "");
+        let result = Finished::of(run.wait_with_output().unwrap());
+        assert!(!job.path("out/run.tar.gpg").exists());
+        if let Some(private) = private {
+            assert_eq!(result.code, Some(EXIT_ERROR), "{}", result.all());
+            assert!(
+                result.stderr.contains("run bundle exceeds artifact bound"),
+                "{}",
+                result.all()
+            );
+            assert_eq!(result.stdout.trim(), "protected");
+            assert!(job.nothing_published());
+            assert!(private.join("transcript.tar.zst").is_file());
+        } else {
+            assert_eq!(result.code, Some(EXIT_SUCCESS), "{}", result.all());
+            assert_eq!(result.stdout.trim(), "public");
+            assert!(job.path("out/transcript.tar.zst").is_file());
+        }
+    }
+}
+
+fn run_action() -> yaml_rust2::Yaml {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../run/action.yml");
+    yaml_rust2::YamlLoader::load_from_str(&std::fs::read_to_string(path).unwrap())
+        .unwrap()
+        .remove(0)
 }
 
 #[test]

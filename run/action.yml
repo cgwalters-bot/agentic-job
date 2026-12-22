@@ -40,7 +40,8 @@ inputs:
     description: >-
       An armored public OpenPGP certificate, not a secret, that the agent may encrypt a suspected
       security finding to: `run` puts it in a file of the agent's home and names that file in
-      SECURITY_OPENPGP_CERT_FILE. Empty for neither
+      SECURITY_OPENPGP_CERT_FILE. The harness encrypts flagged run artifacts to the original
+      certificate, or withholds them if empty
     default: ""
   inference-api-key:
     description: >-
@@ -305,7 +306,30 @@ runs:
         # Retained binaries predate private output. Neither their condensed
         # stdout nor their unstructured stderr is suitable for the job log.
         evidence_help=$("$binary" upload-evidence --help 2>/dev/null) || evidence_help=
-        if [[ "$evidence_help" != *--receipt* ]]; then
+        protected=false
+        if [[ "$run_help" == *--artifact-disposition* ]]; then
+          # Keep diagnostics private until the supervisor (not a marker in
+          # the checkout) positively releases them. No receipt fails closed.
+          log=$(mktemp)
+          exec 3>"$log" 4<"$log"
+          rm "$log"
+          receipt=$("$binary" "$@" --artifact-disposition 2>&3 3>&- 4<&-) || state=$?
+          case "${receipt%%$'\n'*}" in
+            public) cat <&4 >&2 ;;
+            preflight) protected=true; cat <&4 >&2 ;;
+            protected)
+              protected=true
+              echo 'Security finding flagged; run artifacts are not public.' >> "$GITHUB_STEP_SUMMARY"
+              [[ "$receipt" != $'protected\nencrypted' ]] || echo 'encrypted=true' >> "$GITHUB_OUTPUT" ;;
+            *) protected=true ;;
+          esac
+          receipt=${receipt#public}
+          receipt=${receipt#$'\n'}
+          entry='[0-9]+:[0-9]+:[a-f0-9]{64}'
+          if [[ "$protected" == false && "$receipt" =~ ^$entry(,$entry)*$ ]]; then
+            echo "evidence-receipt=$receipt" >> "$GITHUB_OUTPUT"
+          fi
+        elif [[ "$evidence_help" != *--receipt* ]]; then
           if [ "${UPLOAD_EVIDENCE:-}" = true ]; then
             echo '::warning::Evidence snapshots skipped: this binary does not support deferred evidence upload.'
           fi
@@ -326,9 +350,6 @@ runs:
             6) state=4; registration=registration_denied ;;
           esac
         fi
-        if [ -n "$registration" ] && [ -f "$JOB_DIR/out/work/staging/run/summary.json" ]; then
-          echo 'registration-summary=true' >> "$GITHUB_OUTPUT"
-        fi
         class=$registration
         if [ "$startup_codes" = true ]; then
           case "$state" in
@@ -336,7 +357,15 @@ runs:
             8) state=4; class=stall ;;
           esac
         fi
+        if [ "$protected" = false ] && [ -n "$registration" ] && [ -f "$JOB_DIR/out/work/staging/run/summary.json" ]; then
+          echo 'registration-summary=true' >> "$GITHUB_OUTPUT"
+        fi
         echo "exit=$state" >> "$GITHUB_OUTPUT"
+        if [ "$protected" = true ]; then
+          echo 'protected=true' >> "$GITHUB_OUTPUT"
+          # Stall comes from the supervisor's exit code, not a summary file.
+          [ "$class" = stall ] || exit 0
+        fi
         # Only fixed kinds reach workflow outputs and annotations. An exit-4
         # annotation must precede the visibility check and artifact uploads:
         # the outage that stopped the clone can also stop those steps.
@@ -356,6 +385,7 @@ runs:
           echo "::error::agentic-job run ended with exit state 4 ($class): the run did not start: $reason"
         fi
         [ -z "$class" ] || echo "failure-class=$class" >> "$GITHUB_OUTPUT"
+        [ "$protected" = false ] || exit 0
         # summary.md can include agent prose and failed tool output. It stays
         # in the artifact; only fixed classes and numeric counts go to Actions.
         [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "Run exit state: $state${class:+ ($class)}" >> "$GITHUB_STEP_SUMMARY"
@@ -489,26 +519,37 @@ runs:
           echo "::warning::GitHub rate-limits the visibility check of $limited: checking every repository again in ${delay}s"
           sleep "$delay"
         done
+    - name: Upload finalized ciphertext
+      if: ${{ steps.run.outputs.protected == 'true' && steps.run.outputs.encrypted == 'true' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.settings.outputs.artifact_prefix }}protected-run
+        path: ${{ inputs.job-dir }}/out/run.tar.gpg
+        retention-days: 30
+        if-no-files-found: error
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      if: ${{ steps.run.outputs.registration-summary == 'true' }}
+      if: ${{ steps.run.outputs.protected != 'true' && steps.run.outputs.registration-summary == 'true' }}
       with:
         name: ${{ steps.settings.outputs.artifact_prefix }}registration-failure-${{ github.run_attempt }}
         path: ${{ inputs.job-dir }}/out/work/staging/run/summary.json
         retention-days: 90
         if-no-files-found: error
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: ${{ steps.run.outputs.protected != 'true' }}
       with:
         name: ${{ steps.settings.outputs.artifact_prefix }}agent-run
         path: ${{ inputs.job-dir }}/out/run/
         retention-days: 90
         if-no-files-found: ignore
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: ${{ steps.run.outputs.protected != 'true' }}
       with:
         name: ${{ steps.settings.outputs.artifact_prefix }}agent-transcript
         path: ${{ inputs.job-dir }}/out/transcript.tar.zst
         retention-days: 30
         if-no-files-found: ignore
     - id: safe-outputs
+      if: ${{ steps.run.outputs.protected != 'true' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ steps.settings.outputs.artifact_prefix }}safe-outputs
@@ -516,7 +557,7 @@ runs:
         retention-days: 30
         if-no-files-found: ignore
     - name: Upload optional resource snapshots
-      if: ${{ steps.settings.outputs.upload_evidence == 'true' && steps.run.outputs.evidence-receipt != '' }}
+      if: ${{ steps.run.outputs.protected != 'true' && steps.settings.outputs.upload_evidence == 'true' && steps.run.outputs.evidence-receipt != '' }}
       continue-on-error: true
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       env:

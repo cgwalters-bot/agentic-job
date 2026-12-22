@@ -37,6 +37,23 @@ We hope that eventually GitHub changes things to ensure that only particular
 workflow jobs get the ability to upload artifacts by making it part of the `permissions`
 set given to the job's `GH_TOKEN`.
 
+### Flagged run artifacts
+
+The [finding flag](docs/harness.md) prevents accidental disclosure after an
+agent reports a finding. Only holders of the private key for the caller's
+certificate can decrypt the uploaded bundle. Without a certificate the
+action withholds the artifacts. Run metadata and a fixed notice remain
+public. The flag does not retract safe outputs the agent chose to publish;
+an agent can still disclose details in a public safe output.
+
+For artifact upload authority shared with processes running as the runner UID,
+see [Writes to GitHub's Artifact Service](#writes-to-githubs-artifact-service).
+
+Egress is open. A hostile agent or local process can forge step outputs or
+files, signal another run's latch, or send a finding directly over the network.
+These are outside this protection. Defense against hostile agents waits until
+egress is filtered.
+
 ### Notifier review attribution
 
 With the [fork notifier fallback](https://github.com/cgwalters-forge/agentic-job/pull/5966),

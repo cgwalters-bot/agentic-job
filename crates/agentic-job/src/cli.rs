@@ -38,6 +38,8 @@ pub enum Command {
     SecureHost(secure_host::Command),
     /// Run the agent in the sandbox and take what it hands back
     Run(run::Args),
+    /// Protect all artifacts of the current run; this cannot be undone
+    FlagSecurityFinding,
     /// Upload staged resource snapshots after the primary artifacts are safe
     UploadEvidence(run::evidence::Upload),
     /// Talk to a session run's agent over its endpoint
@@ -127,6 +129,7 @@ impl Command {
             Self::Sandbox(command) => command.run(),
             Self::SecureHost(command) => command.run(),
             Self::Run(args) => run::run(args),
+            Self::FlagSecurityFinding => run::finding::flag().map(|()| Exit::Success),
             Self::UploadEvidence(args) => {
                 args.run();
                 Ok(Exit::Success)

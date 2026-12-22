@@ -44,6 +44,7 @@ pub mod clone;
 pub mod egress;
 pub mod enter;
 pub mod evidence;
+pub mod finding;
 pub mod gate;
 pub mod handback;
 pub mod inference;
@@ -64,7 +65,7 @@ pub mod upload;
 pub(crate) use session_markdown::SUMMARY_BYTES;
 
 use std::future::Future;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -194,6 +195,9 @@ pub struct Args {
     /// for registration, 7 for a failed clone, and 8 for no model request.
     #[arg(long)]
     pub startup_exit_codes: bool,
+    /// Report the artifact route on stdout to the bundled run action
+    #[arg(long)]
+    pub artifact_disposition: bool,
 }
 
 /// Everything a run is, checked before anything is started or spent.
@@ -242,6 +246,7 @@ struct Plan {
     /// The caller's OpenPGP certificate's file, which the sandbox's
     /// variable names, or its removal where there is none.
     openpgp_cert: agent::HomeFile,
+    finding: finding::Latch,
     /// This binary, which the agent's launcher runs.
     exe: String,
     work: PathBuf,
@@ -960,6 +965,7 @@ impl Plan {
             child: child.is_some(),
         })?;
         let mut sandbox = Sandbox::own(&config, home)?;
+        let finding = finding::Latch::new(&mut sandbox)?;
         // Checked here, before anything of the agent's, and written with
         // the agent's other files.
         let openpgp_cert = openpgp_cert()?;
@@ -1011,6 +1017,7 @@ impl Plan {
             task,
             sandbox,
             openpgp_cert,
+            finding,
             exe: clone::utf8(&exe)?.to_owned(),
             work,
             out: args.out.clone(),
@@ -1150,8 +1157,14 @@ impl Plan {
             )
         });
         let tools = self.mcp.as_ref().map_or_else(String::new, brief::mcp);
+        let flag_command = format!(
+            "'{}' flag-security-finding",
+            self.exe.replace('\'', "'\\''")
+        );
+        // A shell-quoted path can still contain Markdown delimiters.
+        let flag_fence = crate::event::context::fence_for(&flag_command);
         let prompt = format!(
-            "You start at the target repository root: {}. Use relative paths from there; do not repeatedly cd back to it.\n\n{EDIT_TOOLS}\n\n{child}{tools}{context}{}",
+            "You start at the target repository root: {}. Use relative paths from there; do not repeatedly cd back to it.\n\n{EDIT_TOOLS}\n\nIf the run touches a security finding, run this command without adding arguments to protect all run artifacts. Do not include details in public requests.\n\n{flag_fence}\n{flag_command}\n{flag_fence}\n\n{child}{tools}{context}{}",
             cwd.display(),
             self.prompt(&checkout)?
         );
@@ -1474,7 +1487,13 @@ impl Plan {
     /// ([`enter`]): they run programs of the agent's choosing (a filter
     /// of its checkout's git configuration, for one). Once STOPPED is set
     /// no further command is started and nothing is published.
-    fn finish(&self, session: &Session, settled: &Settled, stopped: &AtomicBool) -> Result<bool> {
+    fn finish(
+        &self,
+        session: &Session,
+        settled: &Settled,
+        stopped: &AtomicBool,
+        destination: &Path,
+    ) -> Result<bool> {
         let staging = &self.staging;
         let harness_dir = self.work.join(HARNESS_DIR);
         let runner = Stoppable {
@@ -1645,7 +1664,7 @@ impl Plan {
             .redact_handback_with_public(&session.redactor, &session.public_base)
             .inspect_err(|err| {
                 eprintln!("error: hand-back redaction failed (handback_redaction)");
-                if staging.record_refusal(&self.out, err).is_err() {
+                if staging.record_refusal(destination, err).is_err() {
                     eprintln!("warning: could not record staging refusal");
                 }
             })?;
@@ -1780,7 +1799,7 @@ impl Plan {
                 "error: staging gate refused publication ({})",
                 upload::refusal_code(&err)
             );
-            if staging.record_refusal(&self.out, &err).is_err() {
+            if staging.record_refusal(destination, &err).is_err() {
                 eprintln!("warning: could not record staging refusal");
             }
             return Err(err);
@@ -1795,7 +1814,7 @@ impl Plan {
             .into_iter()
             .collect();
         staging
-            .publish_with(&self.out, stopped, &resources)
+            .publish_with(destination, stopped, &resources)
             .inspect_err(|_| {
                 eprintln!("error: could not publish staged results (staging_publish)")
             })?;
@@ -1898,8 +1917,9 @@ impl Signals {
     /// the report, which `postmortem::print` writes at the very end.
     async fn or<T>(&mut self, work: impl Future<Output = T>) -> Result<T, &'static str> {
         let name = tokio::select! {
-            done = work => return Ok(done),
+            biased;
             name = self.next() => name,
+            done = work => return Ok(done),
         };
         if name == "SIGTERM"
             && let Some(report) = self.report.take()
@@ -2064,6 +2084,24 @@ async fn supervise(plan: Plan, args: &Args) -> Result<Exit> {
     // The results of a session that ended are taken now: the agent's
     // process group is gone and the run's usage is final. Git runs in
     // the agent's checkout for it, as the agent.
+    let flagged = plan.finding.flagged();
+    if args.artifact_disposition {
+        println!("{}", if flagged { "protected" } else { "public" });
+    }
+    if flagged {
+        eprintln!("Security finding flagged; run artifacts are not public.");
+    }
+    // finish moves the gated results (or a refused hand-back) here. Keep
+    // the directory for private recovery if finalization does not complete.
+    let private = flagged
+        .then(|| {
+            tempfile::Builder::new()
+                .prefix("protected-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(&plan.work)
+                .map(tempfile::TempDir::keep)
+        })
+        .transpose()?;
     let (stage, published) = match stage {
         Stage::Ended(session) => {
             let standing = match &settled {
@@ -2083,7 +2121,8 @@ async fn supervise(plan: Plan, args: &Args) -> Result<Exit> {
             let stopped = Arc::new(AtomicBool::new(false));
             let mut finishing = tokio::task::spawn_blocking({
                 let (plan, stopped) = (Arc::clone(&plan), Arc::clone(&stopped));
-                move || plan.finish(&session, &standing, &stopped)
+                let destination = private.as_deref().unwrap_or(plan.out.as_path()).to_owned();
+                move || plan.finish(&session, &standing, &stopped, &destination)
             });
             let finished = signals.or(&mut finishing).await;
             if finished.is_err() {
@@ -2186,18 +2225,41 @@ async fn supervise(plan: Plan, args: &Args) -> Result<Exit> {
             exit.code()
         );
     }
-    if matches!(published, Some(Ok(())))
-        && let Some(evidence) = evidence
-        && evidence.stage(&args.out).is_err()
-    {
-        eprintln!("warning: evidence refused (stage_write)");
+    if matches!(published, Some(Ok(()))) {
+        if let Some(private) = private {
+            if let Some(cert) = &plan.openpgp_cert.content {
+                let ciphertext = match signals
+                    .or(finding::encrypt(private.clone(), evidence, cert, &args.out))
+                    .await
+                {
+                    Ok(result) => result?,
+                    Err(name) => {
+                        eprintln!("error: stopped by {name}");
+                        return Ok(Exit::Failure);
+                    }
+                };
+                ciphertext.persist_noclobber(args.out.join(finding::BUNDLE))?;
+                if args.artifact_disposition {
+                    println!("encrypted");
+                }
+            }
+            std::fs::remove_dir_all(private)?;
+        } else if let Some(evidence) = evidence
+            && evidence.stage(&args.out).is_err()
+        {
+            eprintln!("warning: evidence refused (stage_write)");
+        }
     }
     ensure!(!internal_error, "the session ended in an internal error");
     Ok(exit)
 }
 
 pub fn run(args: &Args) -> Result<Exit> {
-    let plan = Plan::load(args)?;
+    let plan = Plan::load(args).inspect_err(|_| {
+        if args.artifact_disposition {
+            println!("preflight");
+        }
+    })?;
     if plan.agent.model.is_some() {
         eprintln!("warning: {}", plan.kind.model_deprecation());
     }

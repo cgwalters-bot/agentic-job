@@ -55,7 +55,7 @@ pub const REFUSED_DIR: &str = "refused-handback";
 const STAGING_DIR: &str = "staging";
 const TRANSCRIPT_DIR: &str = "transcript";
 /// The largest file that is published.
-pub(super) const MAX_FILE_BYTES: u64 = 1 << 30;
+pub const MAX_FILE_BYTES: u64 = 1 << 30;
 /// The largest hand-back file that public-base evidence may exempt lines of.
 const MAX_BASE_BYTES: u64 = 1 << 20;
 /// zstd's default level.
@@ -139,10 +139,11 @@ fn published(out: &Path) -> [PathBuf; 3] {
 /// uploaded from there must be this run's and have passed this run's
 /// gate.
 pub fn refuse_earlier_results(out: &Path) -> Result<()> {
-    for path in published(out)
-        .into_iter()
-        .chain([out.join(SECRET_AT_FILE), out.join(REFUSED_DIR)])
-    {
+    for path in published(out).into_iter().chain([
+        out.join(SECRET_AT_FILE),
+        out.join(REFUSED_DIR),
+        out.join(super::finding::BUNDLE),
+    ]) {
         ensure!(
             std::fs::symlink_metadata(&path).is_err(),
             "{} exists: --out must not hold the results of an earlier run",

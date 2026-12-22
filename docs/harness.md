@@ -9,6 +9,30 @@ The built-in adapters handle agent-specific launch, configuration and inference
 setup. Speaking ACP alone isn't enough: `run` only supports the adapters listed
 below, not arbitrary ACP servers.
 
+To keep a finding out of public run artifacts, the agent can call
+`agentic-job flag-security-finding` with no arguments. Once flagged, the run
+cannot revert to plaintext publication. After the usual staging checks, the
+harness bundles the artifacts (including hand-back files and optional resource
+snapshots). The calling workflow passes the operator's public certificate in
+the `run` action's `security-openpgp-cert` input. Encryption needs `/usr/bin/gpg`.
+Look for `run.tar.gpg` in
+the `protected-run` artifact (with the run's artifact prefix). The harness
+withholds the bundle without a certificate or if the aggregate tar or ciphertext
+exceeds its size limit, even when each artifact fits its own limit. Both routes
+leave the same notice in the job summary. Standalone callers set
+`SECURITY_OPENPGP_CERT` instead: `agentic-job run` prints the notice on stderr
+and stages the encrypted bundle under `--out`, but never uploads it. Unflagged
+runs keep their usual artifacts.
+
+To try this locally on Linux without forge or inference credentials, run the
+[fake-agent example](../crates/agentic-job/tests/run.rs) from the repository root.
+It runs the action's shell step against a local Git repository and checks the
+staged artifacts, including decrypting a bundle to a temporary directory:
+
+```sh
+cargo test --locked -p agentic-job --test run finding_routes_action_artifacts -- --exact
+```
+
 ## Agents
 
 ### Agent adapters

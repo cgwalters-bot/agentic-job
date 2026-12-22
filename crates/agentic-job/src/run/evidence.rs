@@ -262,6 +262,13 @@ pub struct Pending {
 }
 
 impl Pending {
+    pub(super) fn bundle(self, artifacts: &Path) -> Result<()> {
+        for (n, zip) in self.snapshots {
+            std::fs::write(artifacts.join(format!("{NAME}{n}.zip")), zip)?;
+        }
+        Ok(())
+    }
+
     /// Only this receipt, not filenames discovered in the output tree, authorizes
     /// a later upload. It covers the exact ZIP bytes collected in memory.
     pub fn stage(self, out: &Path) -> Result<()> {
