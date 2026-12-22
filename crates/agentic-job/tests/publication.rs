@@ -57,6 +57,10 @@ use agentic_job::check::BASE_COMMIT_HEADER;
 use serde_json::{Map, Value, json};
 use yaml_rust2::{Yaml, YamlLoader};
 
+#[path = "support/workflow_expression.rs"]
+mod workflow_expression;
+use workflow_expression::{Expr, evaluate, expression};
+
 const GH_AW_VAR: &str = "AGENTIC_JOB_TEST_GH_AW";
 const GITHUB_SCRIPT_VAR: &str = "AGENTIC_JOB_TEST_GITHUB_SCRIPT";
 /// Set to rewrite the golden files instead of comparing with them.
@@ -1300,8 +1304,9 @@ fn native_policy(case: &Value) -> Value {
 
 /// Replaces gh-aw's directory TMP with this attempt's download of check's
 /// outputs: the items, the configuration, the report and the patch, and
-/// for NATIVE the policy routing types to `agentic-job publish`.
-fn fresh_tmp(scratch: &Scratch, case: &Value, tmp: &Path, native: bool) {
+/// for NATIVE the policy routing types to `agentic-job publish`. Returns
+/// check's verdict output (empty if the case does not run `review verdict`).
+fn fresh_tmp(scratch: &Scratch, case: &Value, tmp: &Path, native: bool) -> String {
     if tmp.exists() {
         std::fs::remove_dir_all(tmp).unwrap();
     }
@@ -1335,12 +1340,14 @@ fn fresh_tmp(scratch: &Scratch, case: &Value, tmp: &Path, native: bool) {
         std::fs::copy(entry.path(), tmp.join(entry.file_name())).unwrap();
     }
     if case["check_handback"] == true {
-        check_handback(case, tmp);
+        check_handback(case, tmp)
+    } else {
+        String::new()
     }
 }
 
 /// Use check's actual upload, not the recorded/injected items used for parity.
-fn check_handback(case: &Value, tmp: &Path) {
+fn check_handback(case: &Value, tmp: &Path) -> String {
     let out = tmp.join("handback");
     std::fs::create_dir(&out).unwrap();
     let seed_report = read_json(&tmp.join("report.json"));
@@ -1379,6 +1386,24 @@ fn check_handback(case: &Value, tmp: &Path) {
     };
     run("collect", &[]);
     let report = tmp.join("report.json");
+    let verdict = if case["check_verdict"] == true {
+        let got = Command::new(env!("CARGO_BIN_EXE_agentic-job"))
+            .args(["review", "verdict", "--collected"])
+            .arg(tmp.join("collected.json"))
+            .args(["--target", "7", "--report"])
+            .arg(&report)
+            .output()
+            .unwrap();
+        assert!(
+            got.status.success(),
+            "{} review verdict: {}",
+            case["name"],
+            String::from_utf8_lossy(&got.stderr)
+        );
+        String::from_utf8(got.stdout).unwrap().trim_end().to_owned()
+    } else {
+        String::new()
+    };
     run(
         "check",
         &[
@@ -1403,6 +1428,7 @@ fn check_handback(case: &Value, tmp: &Path) {
         json!({"items": report["items"], "errors": []}).to_string(),
     )
     .unwrap();
+    verdict
 }
 
 /// The forge's starting state: the repositories, then the case's
@@ -1501,6 +1527,8 @@ fn publish_steps(
     forge: &Forge,
     env: &[(String, String)],
     tmp: &Path,
+    case: &Value,
+    verdict: &str,
 ) -> Value {
     forge.state().step = "publish".into();
     let (exit, outputs, ..) = bash_step(doc, scratch, ROUTE_STEP, env, str::to_owned);
@@ -1510,6 +1538,23 @@ fn publish_steps(
     }
     let mut env = env.to_vec();
     env.push(("GH_TOKEN".into(), TOKEN.into()));
+    // Supply check's output as a reusable workflow input, not as an
+    // environment variable. Only the publish step's mapping can forward it.
+    let key = "FALLBACK_REVIEW_VERDICT";
+    let binding = &step(doc, PUBLISH_STEP)["env"][key];
+    if binding.as_str().is_some_and(|text| text.contains("${{")) {
+        let context = [
+            (
+                "fromJSON(inputs.policy).review",
+                Expr::Text((case["review"] == true).to_string()),
+            ),
+            (
+                "fromJSON(inputs.check).outputs.verdict",
+                Expr::text(verdict),
+            ),
+        ];
+        env.push((key.into(), evaluate(expression(binding), &context).render()));
+    }
     let server = format!("file://{}", scratch.path("server").display());
     let (exit, outputs, annotations, _) = bash_step(doc, scratch, PUBLISH_STEP, &env, |script| {
         // Git's server alone, as gh-aw's handlers have it: the bare
@@ -1595,7 +1640,7 @@ fn own_author_replacement_and_dispute_have_one_publication_result() {
     );
     assert_eq!(scratch.git(&fork, &["rev-parse", "feature"]), original);
 
-    fresh_tmp(&scratch, &case, &tmp, true);
+    let verdict = fresh_tmp(&scratch, &case, &tmp, true);
     let report_path = tmp.join("report.json");
     let mut report = read_json(&report_path);
     report["patch"]["commit_files"] = json!([["first"], ["second"]]);
@@ -1659,7 +1704,7 @@ fn own_author_replacement_and_dispute_have_one_publication_result() {
     }
     assert_eq!(guard["guarded-push"], replacement);
     assert_eq!(guard["guarded-push-made"], "true");
-    let result = publish_steps(doc, &scratch, &forge, &env, &tmp);
+    let result = publish_steps(doc, &scratch, &forge, &env, &tmp, &case, &verdict);
     assert_eq!(result["exit"], 0, "{result:#}");
     for (key, value) in [
         ("processed_count", "2"),
@@ -1904,7 +1949,7 @@ fn run_case(paths: Option<&Paths>, case: &Value, native: bool) -> Value {
             );
         }
         forge.state().attempt = attempt;
-        fresh_tmp(&scratch, case, &tmp, native);
+        let verdict = fresh_tmp(&scratch, case, &tmp, native);
         let mut env = base.clone();
         env.push(("GITHUB_RUN_ATTEMPT".into(), attempt.to_string()));
         if let Some(evidence) = case.get("test_evidence") {
@@ -2009,7 +2054,8 @@ fn run_case(paths: Option<&Paths>, case: &Value, native: bool) -> Value {
                     steps.insert("project".into(), json!({ "exit": exit }));
                 }
                 if native && exit == 0 {
-                    let published = publish_steps(doc, &scratch, &forge, &env, &tmp);
+                    let published =
+                        publish_steps(doc, &scratch, &forge, &env, &tmp, case, &verdict);
                     if published["routed"] == true {
                         env.push((
                             "GH_AW_AGENT_OUTPUT".into(),
@@ -2055,7 +2101,7 @@ fn run_case(paths: Option<&Paths>, case: &Value, native: bool) -> Value {
         // The recorded project fields' step, which agentic-job's waits for.
         let project = recorded_guard["attempts"][index]["project"]["exit"].as_i64();
         if paths.is_none() && native && steps["guard"]["exit"] == 0 && project.unwrap_or(0) == 0 {
-            let published = publish_steps(doc, &scratch, &forge, &env, &tmp);
+            let published = publish_steps(doc, &scratch, &forge, &env, &tmp, case, &verdict);
             steps.insert("publish".into(), published);
         }
         let requests = std::mem::take(&mut forge.state().requests);
@@ -2435,17 +2481,23 @@ fn native_review_fallback_fits_without_losing_its_verdict_or_sha() {
     case["live_guard"] = json!(true);
     case["check_handback"] = json!(true);
     case["attempts"] = json!(1);
-    let publish = |input: &str, verdict: &str, include_finding: bool| {
+    let publish = |input: &str, check_verdict: bool, include_finding: bool| {
         let mut case = case.clone();
         case["items"][0]["body"] = json!(input);
-        case["env"]["FALLBACK_REVIEW_VERDICT"] = json!(verdict);
+        case["check_verdict"] = json!(check_verdict);
         if !include_finding {
             case["items"].as_array_mut().unwrap().truncate(1);
         }
         let got = run_case(None, &case, true);
         let attempt = &got["attempts"][0];
+        assert_eq!(attempt["publish"]["exit"], 0, "{}", attempt["publish"]);
         let requests = writes(&attempt["requests"], &["publish"]);
         assert_eq!(requests.len(), 1, "{}", attempt["publish"]);
+        assert_eq!(requests[0]["method"], "POST");
+        assert_eq!(
+            requests[0]["path"],
+            format!("/repos/{REPO}/issues/7/comments")
+        );
         let body = requests[0]["body"]["body"].as_str().unwrap();
         assert_eq!(
             body.matches(&format!("\nReviewed SHA: {head}\n")).count(),
@@ -2460,26 +2512,26 @@ fn native_review_fallback_fits_without_losing_its_verdict_or_sha() {
     const CODE: &str = "VERDICT: CHANGES\n\n    let sum = a + b;\n    assert!(sum > a);";
     const TRUNCATED: &str = "truncated; full text in the run artifact";
     assert!(
-        publish(CODE, "CHANGES", true).starts_with(CODE),
+        publish(CODE, true, true).starts_with(CODE),
         "indented code was changed"
     );
 
-    let short = publish(MULTILINE, "", true);
+    let short = publish(MULTILINE, false, true);
     assert!(short.starts_with(MULTILINE));
     // Measure the real footer, folded findings and apply marker, then make
     // the original rendering fit with just one unit left.
     let overhead = short.encode_utf16().count() - MULTILINE.encode_utf16().count();
     let room = MAX_BODY_UNITS - overhead - INLINE.encode_utf16().count() - 1;
     let edge = format!("{INLINE}{}", "x".repeat(room));
-    let posted = publish(&edge, "CHANGES", true);
+    let posted = publish(&edge, true, true);
     assert!(
         posted.starts_with(&edge),
         "fitting explanation was changed or cut"
     );
     assert_eq!(posted.encode_utf16().count(), MAX_BODY_UNITS - 1);
-    // With the new fallback disabled, this is main's native publication
-    // path. The full comment (including its retry marker) must match.
-    assert_eq!(posted, publish(&edge, "", true));
+    // Supplying the checked verdict must not change a fitting comment,
+    // including its retry marker.
+    assert_eq!(posted, publish(&edge, false, true));
 
     // Make the authored line itself too long, even if the folded inline
     // finding is dropped. The reviewed SHA and the rest of the footer stay.
@@ -2487,39 +2539,34 @@ fn native_review_fallback_fits_without_losing_its_verdict_or_sha() {
     let kept_overhead = short.encode_utf16().count() - with_findings.encode_utf16().count();
     let code_tail = CODE.strip_prefix("VERDICT: CHANGES").unwrap();
     let span_tail = format!("\ncontinued`{code_tail}");
-    for (input_prefix, input_tail, verdict, include_finding, retained) in [
+    for (input_prefix, input_tail, include_finding, retained) in [
         (
             format!("{MULTILINE}\n"),
             "",
-            "CHANGES",
             true,
             format!("{MULTILINE}\n\n{TRUNCATED}"),
         ),
         (
             format!("{CODE}\n\n"),
             "",
-            "CHANGES",
             true,
             format!("{CODE}\n\n{TRUNCATED}"),
         ),
         (
             "VERDICT: REJECT: ".to_owned(),
             "",
-            "CHANGES",
             false,
             format!("VERDICT: CHANGES\n\n{TRUNCATED}"),
         ),
         (
             "VERDICT: REJECT: ".to_owned(),
             code_tail,
-            "CHANGES",
             true,
             format!("{CODE}\n\n### Inline findings"),
         ),
         (
             "VERDICT: APPROVE: `".to_owned(),
             &span_tail,
-            "APPROVE",
             false,
             format!("VERDICT: APPROVE{code_tail}\n\n{TRUNCATED}"),
         ),
@@ -2528,7 +2575,7 @@ fn native_review_fallback_fits_without_losing_its_verdict_or_sha() {
         let long_line = "x".repeat(room);
         let body = publish(
             &format!("{input_prefix}{long_line}{input_tail}"),
-            verdict,
+            true,
             include_finding,
         );
         assert!(
