@@ -66,6 +66,32 @@ to `run --runner-home` with a clean environment and caller overrides from
 | Caller-installed OpenCode or Claude on a standalone host | Install in a trusted step before hardening and before credentials arrive, never from the target checkout. Leave `setup.agents` and `setup.npm` unset or empty in the standalone configuration. Put the executable on the effective `PATH` (`/usr/local/bin:/usr/bin:/bin` by default, overridden by `host.env.PATH`). Protect the search directories, executable, symlink targets and dependencies from changes by the runner user. |
 | External runner image | Install the agent and its dependencies in the image, including an `env` that supports `-C` (such as GNU `env`). For Claude, a trusted build step must produce `/etc/claude-code/managed-settings.json` from the same run configuration; keep the file unwritable by the runner. For Vibe, provide the virtual environment at `/opt/agentic-job/vibe`, the same path managed setup uses. |
 
+#### Use a caller-installed runtime
+
+Install OpenCode or Claude ACP and its dependencies in a trusted workflow
+step or prebuilt image before hardening and before credentials arrive. Do
+not install from the target checkout. Give both `run` and `sandbox prepare`
+the same settings (use `config --host --prepared` to project the prepare file):
+
+```toml
+[host.env]
+PATH = "/opt/caller-agents/bin:/usr/local/bin:/usr/bin:/bin"
+
+[setup]
+prefer-path = true
+```
+
+`setup.prefer-path` is off by default. When enabled, preparation ignores
+`setup.agents` instead of installing those pins. Leave `setup.npm` empty
+unless you need its separate installer. `run` looks for `opencode` or
+`claude-agent-acp` on the effective PATH and reports a missing executable;
+it does not verify the installation or fall back to a built-in install.
+Every PATH component must be absolute, with no empty components. Keep the
+search directories and installation unwritable by the runner user. The
+caller owns the runtime and its supply chain; the existing `pinned-agents
+install` command is one way to provision it. Vibe still uses its managed
+virtual environment.
+
 Leaving `npm` empty in the composed workflow is not the same as leaving
 `setup.npm` empty on a standalone host. The workflow can still select a
 pinned package that replaces or shadows the caller's executable. See

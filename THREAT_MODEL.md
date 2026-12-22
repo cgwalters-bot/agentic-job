@@ -9,6 +9,13 @@ and workflows on the default branch. Pull request code and agent outputs are
 untrusted. A malicious collaborator with push access, a compromised maintainer,
 and a compromised GitHub are out of scope.
 
+### Caller-provided agent runtimes
+
+When the caller supplies the runtime, it owns the install and its supply
+chain, including transitive dependencies. A runtime found on PATH is not
+proof of a pinned install. The agentic-job package pins apply only when its
+own pinned installer is used, through managed setup or `pinned-agents install`.
+
 For runner isolation, see the secure-host threat models for the
 [crate](crates/secure-host/THREAT-MODEL.md) and the
 [action](secure-host/docs/threat-model.md).

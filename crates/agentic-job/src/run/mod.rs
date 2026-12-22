@@ -929,6 +929,9 @@ impl Plan {
                 home,
             )?;
         }
+        if config.setup.prefer_path && matches!(kind, Kind::Opencode | Kind::Claude) {
+            launch::require_on_path(kind, &enter::agent_path(&config))?;
+        }
         let exe = std::env::current_exe().context("finding this program's own path")?;
         let work = args.out.join(WORK_DIR);
         // Private to the runner's user: the transcript is not redacted

@@ -225,7 +225,7 @@ impl Program for Job {
     }
 
     fn preflight(&self) -> Result<()> {
-        if !self.config.setup.agents.is_empty() {
+        if !self.config.setup.managed_agents().is_empty() {
             agents::check_platform()?;
         }
         Ok(())
@@ -234,7 +234,7 @@ impl Program for Job {
     fn install(&self) -> Result<()> {
         timed("npm", || install_npm(&self.config.setup.npm))?;
         timed("agents", || {
-            for spec in &self.config.setup.agents {
+            for spec in self.config.setup.managed_agents() {
                 agents::check_node(spec)?;
                 let dir = agents::install(
                     spec,

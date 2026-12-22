@@ -680,6 +680,13 @@ the agent is the runner's user and can read whatever that user can. A step that 
 itself at the end of the job can do so only without sudo
 ([what a job has to know](../secure-host/docs/setup.md#what-a-job-has-to-know)).
 
+**Caller-owned runtime step.** For a model-backed version of this example,
+set `setup.prefer-path = true` and the [runtime's PATH](sandbox.md#use-a-caller-installed-runtime)
+in the trusted TOML passed to the policy job, and leave the policy's `npm`
+input empty. Install the runtime in the agent job before `sandbox prepare`,
+or use an image that already provides it. An install step in another job
+cannot provision this job's PATH.
+
 **Your later steps** go after `run`. They run as the runner's user, the
 agent's, without sudo, after the agent's outputs were uploaded. They can
 read what the agent left on the machine, and anything it left running

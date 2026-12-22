@@ -112,6 +112,24 @@ impl Runner for Unconfined {
     }
 }
 
+/// The search path shared by host preparation and the run's agent.
+pub(crate) fn agent_path(config: &Config) -> String {
+    let path = config
+        .sandbox
+        .env
+        .get("PATH")
+        .cloned()
+        .unwrap_or_else(|| crate::sandbox::host::PATH_DIRS.join(":"));
+    // On a prepared managed host, prefer the full CLI to the host-only alias.
+    if config.sandbox.prepared.is_some()
+        && config.sandbox.isolation != crate::config::Isolation::External
+        && let Some((helper_dir, _)) = crate::sandbox::setup::SELF_COPY.rsplit_once('/')
+    {
+        return format!("{helper_dir}:{path}");
+    }
+    path
+}
+
 impl Sandbox {
     /// This process's own user, with HOME, which is made private to it,
     /// as the agent's home. Commands get the variables `[host] env` of
@@ -134,7 +152,6 @@ impl Sandbox {
         let home_text = home.to_str().context("the agent's home is not UTF-8")?;
         let fixed = [
             ("LANG", LANG),
-            ("PATH", &crate::sandbox::host::PATH_DIRS.join(":")),
             ("HOME", home_text),
             ("USER", &user.name),
             ("LOGNAME", &user.name),
@@ -157,20 +174,7 @@ impl Sandbox {
             .chain(ca)
             .chain(config.sandbox.env.clone())
             .collect();
-        // `sandbox prepare` installed the policy binary as the helper.
-        // The image keeps that copy on a prepared host but installs its
-        // host-only alias in /usr/local/bin. On other hosts the helper
-        // may be stale or host-only; leave their command search unchanged.
-        if config.sandbox.prepared.is_some()
-            && config.sandbox.isolation != crate::config::Isolation::External
-        {
-            let helper_dir = Path::new(crate::sandbox::setup::SELF_COPY)
-                .parent()
-                .and_then(Path::to_str)
-                .context("finding the prepared helper's directory")?;
-            let path = &env["PATH"];
-            env.insert("PATH".to_owned(), format!("{helper_dir}:{path}"));
-        }
+        env.insert("PATH".to_owned(), agent_path(config));
         // After the agent, the next check probes.
         crate::sandbox::check::forget_passed()?;
         Ok(Self {

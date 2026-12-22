@@ -20,9 +20,16 @@ use anyhow::{Context, Result, bail};
 /// A package-lock.json of an agent is a few hundred kilobytes.
 const MAX_INPUT_BYTES: u64 = 16 << 20;
 
+const INSTALL_USAGE: &str = "pinned-agents install DIR SPEC";
+const LOCK_USAGE: &str = "pinned-agents lock SPEC NAME=PATH... < package-lock.json";
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [help] if help == "--help" => println!("usage: {INSTALL_USAGE}\n       {LOCK_USAGE}"),
+        [command, help] if command == "install" && help == "--help" => {
+            println!("usage: {INSTALL_USAGE}");
+        }
         [command, dir, spec] if command == "install" => {
             let bin = Path::new(dir).join("bin");
             std::fs::create_dir_all(&bin)?;
@@ -44,9 +51,7 @@ fn main() -> Result<()> {
                 .read_to_string(&mut text)?;
             print!("{}", agents::lock_entry(spec, bin, &text)?);
         }
-        _ => bail!(
-            "usage: pinned-agents install DIR SPEC | pinned-agents lock SPEC NAME=PATH... < package-lock.json"
-        ),
+        _ => bail!("usage: {INSTALL_USAGE} | {LOCK_USAGE}"),
     }
     Ok(())
 }

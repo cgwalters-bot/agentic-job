@@ -157,6 +157,27 @@ fn program(kind: Kind) -> Result<Vec<String>> {
     Ok(agents::builtin(kind.as_str())?.command)
 }
 
+/// Preflight the caller-owned runtime as the same user that will launch it.
+/// Do not run the candidate or inspect its installation.
+pub(super) fn require_on_path(kind: Kind, path: &str) -> Result<()> {
+    let command = program(kind)?;
+    let name = command.first().context("the agent has no program")?;
+    let dirs: Vec<_> = std::env::split_paths(path).collect();
+    ensure!(
+        dirs.iter().all(|dir| dir.is_absolute()),
+        "setup.prefer-path requires absolute, nonempty directories in the agent's PATH"
+    );
+    ensure!(
+        dirs.into_iter().any(|dir| {
+            let candidate = dir.join(name);
+            candidate.is_file()
+                && rustix::fs::access(&candidate, rustix::fs::Access::EXEC_OK).is_ok()
+        }),
+        "{name} not found on the agent's PATH; install it before running"
+    );
+    Ok(())
+}
+
 /// The agent's environment: INHERITED without anything that selects an
 /// agent's provider, credential or configuration, then what the run
 /// configured, the run's GitHub token included.

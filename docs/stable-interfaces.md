@@ -106,6 +106,10 @@ every input's type, default and description, and every secret and output;
 ([removed keys](interface.md#removed-keys-and-runner-mode-refusals)).
 `runner-gate` is off by default ([launch gate](secure-host.md#the-runner-only-launch-gate)).
 
+The run TOML's `setup.prefer-path` is an opt-in for
+[caller-installed runtimes](sandbox.md#use-a-caller-installed-runtime).
+The reusable workflow's installation defaults are unchanged.
+
 The shipped dispatch workflow's `scripted-packages` input is for its
 [scripted CI trial](dispatch.md#giving-runs-a-toolchain), not ordinary runs.
 The review and dispatch `workflow_call` input `hosted-config` selects an

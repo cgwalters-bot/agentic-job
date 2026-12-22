@@ -320,6 +320,8 @@ pub struct Setup {
     /// `NAME@VERSION` as pinned, installed without npm or their scripts
     /// (`sandbox::setup::agents`).
     pub agents: Vec<String>,
+    /// Use caller-installed OpenCode or Claude ACP on PATH instead of `agents`.
+    pub prefer_path: bool,
     /// For toolchains: run as the runner's user, the agent's, in the
     /// agent's home after setup (the reusable workflow's setup-script
     /// step), never by setup and never as root.
@@ -331,6 +333,11 @@ pub struct Setup {
 }
 
 impl Setup {
+    /// Only the built-in installer consumes these pins.
+    pub(crate) fn managed_agents(&self) -> &[String] {
+        if self.prefer_path { &[] } else { &self.agents }
+    }
+
     /// Refuses `setup.tools`, which went with the sandbox user's home.
     pub fn refuse_removed(&self) -> Result<()> {
         ensure!(
@@ -613,6 +620,18 @@ mod tests {
             let err = format!("{:#}", Config::parse(bad).expect_err(bad));
             assert!(err.contains(original) && !err.contains("try "), "{err}");
         }
+    }
+
+    #[test]
+    fn managed_setup_installs_pins_unless_the_caller_opts_out() {
+        let pins = crate::sandbox::setup::agents::pinned().unwrap();
+        let mut setup = Setup {
+            agents: pins.clone(),
+            ..Setup::default()
+        };
+        assert_eq!(setup.managed_agents(), pins);
+        setup.prefer_path = true;
+        assert!(setup.managed_agents().is_empty());
     }
 
     #[test]

@@ -461,6 +461,59 @@ fn external_config(inference: &str) -> String {
     own_config(inference).replace("[sandbox]", "[host]\nisolation = 'external'")
 }
 
+#[test]
+fn run_uses_the_callers_runtime_on_its_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let proxy = Proxy::start();
+    proxy.admit_unproven();
+    for (case, mode, path_suffix, error) in [
+        ("present", Some(0o755), ":/usr/bin:/bin", None),
+        ("missing", None, "", Some("opencode not found")),
+        ("no-execute", Some(0o644), "", Some("opencode not found")),
+        ("empty", Some(0o755), ":", Some("absolute, nonempty")),
+        ("relative", Some(0o755), ":bin", Some("absolute, nonempty")),
+    ] {
+        let job = Job::new(&format!("path-runtime-{case}"));
+        job.own_repository();
+        let bin = job.path("caller-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let marker = job.path("runtime-launched");
+        if let Some(mode) = mode {
+            // A plain executable with no npm layout or package metadata.
+            let executable = bin.join("opencode");
+            std::fs::write(
+                &executable,
+                format!(
+                    "#!/bin/sh\ntest \"$1\" = acp || exit 1\ntouch '{}'\nexec '{}' demo\n",
+                    marker.display(),
+                    env!("CARGO_BIN_EXE_fake-agent")
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let config = format!(
+            "[agent]\nname = 'opencode'\nmodel = 'example'\n\
+             [host]\nisolation = 'external'\nenv.PATH = '{}{path_suffix}'\n\
+             [setup]\nprefer-path = true\n{LIMITS}{NO_PROXY}{}",
+            bin.display(),
+            plain(&proxy)
+        );
+        // The parent process's PATH is not the runtime's PATH.
+        let finished = job.own_run(&config);
+        if let Some(why) = error {
+            assert_eq!(finished.code, Some(EXIT_ERROR), "{case}: {finished:?}");
+            assert!(finished.stderr.contains(why), "{case}: {finished:?}");
+            assert!(!marker.exists());
+            assert!(!job.path("out").exists());
+        } else {
+            assert_eq!(finished.code, Some(EXIT_SUCCESS), "{finished:?}");
+            assert!(marker.exists());
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Delegation {
     Declared,
